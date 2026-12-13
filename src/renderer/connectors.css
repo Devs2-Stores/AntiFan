@@ -23,7 +23,7 @@
   scrollbar-color: #475569 transparent;
 }
 #connectorsDialog .af-modal-body > * { flex-shrink: 0; }
-#connectorsDialog .automations-field { flex-basis: 220px; }
+#connectorsScope { margin: 0; color: var(--connector-muted); }
 #connectorsDialog .automations-input { min-width: 0; border-color: #52647a; }
 #connectorsDialog .automations-input:disabled { opacity: 0.65; }
 #connectorsEndpoint::placeholder { color: var(--connector-muted); }
@@ -33,7 +33,7 @@
   font-size: 12px;
   color: #bae6fd;
 }
-#connectorsProjectId { margin-block-start: -5px; }
+#connectorsStatus .connector-conflict { margin: 6px 0 0; color: #fcd28a; }
 #connectorsMcpNote, #connectorsStatus, #connectorsMessage { color: var(--connector-muted); }
 #connectorsStatus { padding-block: 8px; border-block: 1px solid var(--connector-line); }
 #connectorsStatus strong { font-weight: 600; }

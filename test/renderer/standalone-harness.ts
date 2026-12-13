@@ -295,6 +295,15 @@ export class FakeElement {
   }
 
 
+  /** Unlike insertBefore, an atomic move of a mounted sibling preserves its focused subtree. */
+  public moveBefore(node: FakeElement, reference: FakeElement | null): void {
+    assert.equal(node.parent, this);
+    if (reference) assert.equal(reference.parent, this);
+    if (node === reference) return;
+    this.children.splice(this.children.indexOf(node), 1);
+    this.children.splice(reference ? this.children.indexOf(reference) : this.children.length, 0, node);
+  }
+
   /** Mirrors Node.insertBefore, including the `null` reference = append case. */
   public insertBefore<T extends FakeElement>(node: T, reference: FakeElement | null): T {
     if (!reference) return this.appendChild(node);
@@ -696,6 +705,8 @@ export interface StandaloneHarness {
   showCategoryPicker: (sessionId: string, anchorEl: FakeElement) => void;
   bridgeStatusListeners: Array<(report: unknown) => void>;
   emitBridgeStatus: (report: unknown) => void;
+  /** Main's push that the one Web Hub window opened or closed. */
+  emitWebHubState: (state: unknown) => void;
   renderBridgeChip: (report: unknown) => void;
   renderBridgeBanner: (report: unknown) => void;
   refreshBridgeStatus: () => Promise<void>;
@@ -963,6 +974,7 @@ export function loadStandalone(options: {
   const projectPickerListeners: Array<(payload: unknown) => void> = [];
   const projectInventoryListeners: Array<() => void> = [];
   const bridgeStatusListeners: Array<(report: unknown) => void> = [];
+  const webHubListeners: Array<(state: unknown) => void> = [];
   const runCardListeners: Array<(payload: unknown) => void> = [];
   const bridgeTarget: Record<string, unknown> = {
     getTerminalDelta: async () => null,
@@ -1018,6 +1030,19 @@ export function loadStandalone(options: {
     capsuleGetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     capsuleSetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     openInVSCode: async () => undefined,
+    // The one Web Hub window: open/toggle/close/select plus Main's open-state push.
+    webHub: async (payload?: { op?: string; projectId?: string }) => ({
+      open: payload?.op === 'open',
+      selectedProjectId: payload?.projectId || '',
+      projects: [],
+    }),
+    onWebHubEvent: (listener: (state: unknown) => void) => {
+      webHubListeners.push(listener);
+      return () => {
+        const idx = webHubListeners.indexOf(listener);
+        if (idx >= 0) webHubListeners.splice(idx, 1);
+      };
+    },
     // A project's Web Hub dock/hide; state-shaped so a docked project reads as live.
     projectWeb: async (payload?: { op?: string; projectId?: string }) => {
       const id = payload && payload.projectId ? payload.projectId : '';
@@ -1265,6 +1290,9 @@ export function loadStandalone(options: {
     bridgeStatusListeners,
     emitBridgeStatus: (report: unknown) => {
       for (const listener of [...bridgeStatusListeners]) listener(report);
+    },
+    emitWebHubState: (state: unknown) => {
+      for (const listener of [...webHubListeners]) listener(state);
     },
     renderBridgeChip: (report: unknown) => read<(report: unknown) => void>('renderBridgeChip')(report),
     renderBridgeBanner: (report: unknown) => read<(report: unknown) => void>('renderBridgeBanner')(report),

@@ -3772,7 +3772,7 @@ test("Solo Dev hook keeps the secret, approval-store and app-restart rails for e
   });
 });
 
-test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIFAN_FOR_ME_DIR", async () => {
+test("Legacy private partition guard blocks bash/eval/file tools targeting for-me and Partitions/for-me-owner while allowing valid siblings", async () => {
   await withoutAntifanEnv(async () => {
     const prevForMeEnv = process.env.ANTIFAN_FOR_ME_DIR;
     const prevAppData = process.env.APPDATA;
@@ -3781,36 +3781,46 @@ test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIF
     const root = makeThemeWorkspace();
     try {
       const blockedCommands = [
-        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me"',
-        "ls 'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me'",
-        'Get-ChildItem C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me -Force',
+        'ls "C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\for-me"',
+        "ls 'C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\for-me'",
+        'Get-ChildItem C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\for-me -Force',
         'cd %APPDATA%\\AntiFan\\for-me; dir',
-        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner"',
-        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner-profile-2"',
+        'ls "C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner"',
+        'ls "C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner-profile-2"',
         'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner; dir',
-        'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner-profile-2; dir',
       ];
       for (let i = 0; i < blockedCommands.length; i++) {
-        const res = await runTool(root, `sess-forme-m1-${i}`, "bash", { command: blockedCommands[i] });
+        const res = await runTool(root, `sess-legacy-priv-bash-${i}`, "bash", { command: blockedCommands[i] });
         assert.equal(res?.block, true, `Expected block for: ${blockedCommands[i]}`);
         assert.ok(String(res?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"), `${blockedCommands[i]}: ${res?.reason}`);
       }
-      const evalRes = await runTool(root, "sess-forme-m1-eval", "eval", {
+      const evalRes = await runTool(root, "sess-legacy-priv-eval-dir", "eval", {
         language: "js",
-        code: 'require("node:fs").readdirSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\for-me")',
+        code: 'require("node:fs").readdirSync("C:\\\\Users\\\\testuser\\\\AppData\\\\Roaming\\\\AntiFan\\\\for-me")',
       });
       assert.equal(evalRes?.block, true);
       assert.ok(String(evalRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
 
-      const evalPartRes = await runTool(root, "sess-forme-m1-eval-p2", "eval", {
+      const evalPartRes = await runTool(root, "sess-legacy-priv-eval-part", "eval", {
         language: "js",
-        code: 'require("node:fs").readFileSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\Partitions\\\\for-me-owner-profile-2\\\\Cookies")',
+        code: 'require("node:fs").readFileSync("C:\\\\Users\\\\testuser\\\\AppData\\\\Roaming\\\\AntiFan\\\\Partitions\\\\for-me-owner-2\\\\Cookies")',
       });
       assert.equal(evalPartRes?.block, true);
       assert.ok(String(evalPartRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
 
+      const readRes = await runTool(root, "sess-legacy-priv-read", "read", {
+        path: "C:\\Users\\testuser\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner\\Cookies",
+      });
+      assert.equal(readRes?.block, true);
+      assert.ok(String(readRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
+
+      // Valid siblings & normal project folders remain allowed
       assert.equal(
-        await runBash(root, "sess-forme-worktree-ok", 'ls "C:\\Users\\Admin\\work\\AntiFan\\antifan-for-me-owner-lock"'),
+        await runBash(root, "sess-legacy-priv-sibling-ok", 'ls "C:\\Users\\testuser\\work\\AntiFan\\antifan-for-me-sibling"'),
+        null,
+      );
+      assert.equal(
+        await runBash(root, "sess-legacy-priv-normal-ok", 'ls "C:\\Users\\testuser\\work\\projects\\store-alpha"'),
         null,
       );
     } finally {

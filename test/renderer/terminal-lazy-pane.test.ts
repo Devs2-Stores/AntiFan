@@ -207,4 +207,46 @@ describe('Renderer lazy xterm', () => {
     assert.strictEqual(harness.terminals.length, baseline);
     assert.ok(ackCallsFor(harness, 'bg-1').length > 0);
   });
+
+  it('keeps a freshly minted empty background worker lazy (zero pane, resize, or hydrate IPCs)', async () => {
+    const harness = loadStandalone();
+    await flush();
+
+    const activeRow = { id: 'terminal-2045', name: 'Leader', state: 'running', buffer: 'OMP ready > \n', snapshotThroughSeq: 1, sessionGeneration: 1 };
+    harness.setSessions([activeRow]);
+    harness.setActiveId('terminal-2045');
+    harness.emitSession({ sessions: [activeRow], activeSessionId: 'terminal-2045' });
+    await flush();
+
+    const baselineTerms = harness.terminals.length;
+    harness.apiCallArgs.length = 0;
+
+    // Leader runs terminal.create --no-reuse --workerKind agy: arrives with empty buffer "".
+    const workerRow = { id: 'terminal-2068', name: 'Terminal 2068', state: 'running', role: 'agent', buffer: '', snapshotThroughSeq: 0, sessionGeneration: 1 };
+    harness.emitSession({ sessions: [activeRow, workerRow], activeSessionId: 'terminal-2045' });
+    harness.emitSession({
+      sessions: [activeRow, { ...workerRow, name: 'AntiFan · Worker', workerOf: 'terminal-2045' }],
+      activeSessionId: 'terminal-2045',
+    });
+    harness.emitActivity({ sessionId: 'terminal-2068', data: 'agy starting...\n', seq: 1, generation: 1 });
+    await flush();
+
+    assert.strictEqual(harness.terminals.length, baselineTerms, 'empty background worker must not eagerly create an xterm pane');
+    assert.strictEqual(harness.read<boolean>("rawTerminalPool.has('terminal-2068')"), false);
+    assert.deepStrictEqual(
+      harness.apiCallArgs.filter((c) => c.name === 'resizeTerminalTo' && c.args[0] === 'terminal-2068'),
+      [],
+      'inactive background worker must not issue resizeTerminalTo',
+    );
+    assert.deepStrictEqual(
+      harness.apiCallArgs.filter((c) => c.name === 'getFullBuffer' && c.args[0] === 'terminal-2068'),
+      [],
+      'inactive background worker must not issue getFullBuffer',
+    );
+    assert.deepStrictEqual(
+      harness.apiCallArgs.filter((c) => c.name === 'syncTerminalView' && (c.args[0] as { sessionId?: string })?.sessionId === 'terminal-2068'),
+      [],
+      'inactive background worker must not issue syncTerminalView',
+    );
+  });
 });

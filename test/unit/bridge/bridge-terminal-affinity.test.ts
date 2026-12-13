@@ -463,9 +463,11 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     // never fall back to the construction host the closed hub disposed.
     installTerminalStub({}, { 'term-reopen': 'unassigned' });
     const reopened = new MockTabHost();
+    let resolverEntered = false;
     const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     resolverStub = async () => {
+      resolverEntered = true;
       entered.resolve();
       await gate.promise;
       return { host: reopened as unknown as NativeTabHost };
@@ -473,7 +475,14 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     const mintsBefore = mockHost.createTabCalls.length;
     try {
       const pending = rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-reopen' });
-      await entered.promise;
+      await Promise.race([
+        entered.promise,
+        pending.then((earlyResp) => {
+          if (!resolverEntered) {
+            throw new Error(`startSession settled before resolver ran: ${JSON.stringify(earlyResp)}`);
+          }
+        }),
+      ]);
       assert.strictEqual(mockHost.createTabCalls.length, mintsBefore, 'the construction host minted while the resolver was still answering');
       gate.resolve();
       const resp = await pending;

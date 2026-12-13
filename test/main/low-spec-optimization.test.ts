@@ -36,9 +36,17 @@ describe('Low-Spec Hardware Optimization', () => {
     assert.strictEqual(DISK_CACHE_BYTES, 134_217_728, 'disk cache must be capped at 128 MB');
     assert.strictEqual(MEDIA_CACHE_BYTES, 67_108_864, 'media cache must be capped at 64 MB');
   });
-  it('scales the renderer process cap with host cores, floor 4', () => {
-    const cores = Math.max(1, require('node:os').cpus().length);
-    const expected = cores >= 8 ? Math.min(cores, 16) : 4;
+  it('scales the renderer process cap with host cores and RAM, floor 4', () => {
+    const osMod = require('node:os');
+    const cores = Math.max(1, osMod.cpus().length);
+    const totalMemBytes = osMod.totalmem();
+    const GiB = 1024 ** 3;
+    const ramCap =
+      totalMemBytes <= 8.5 * GiB ? 4
+      : totalMemBytes <= 16.5 * GiB ? 6
+      : totalMemBytes <= 32.5 * GiB ? 10
+      : 16;
+    const expected = Math.max(4, Math.min(cores, ramCap));
     assert.strictEqual(rendererProcessLimit(), expected);
     assert.ok(rendererProcessLimit() >= 4, 'low-spec floor must never drop below 4');
   });

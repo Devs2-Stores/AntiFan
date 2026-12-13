@@ -1,8 +1,16 @@
 #!/usr/bin/env node
+try {
+  if (require.main === module) {
+    require('node:module').enableCompileCache?.();
+  }
+} catch {}
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
 const http = require('node:http');
+const https = require('node:https');
+const HTTP_KEEP_ALIVE_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 15000 });
+const HTTPS_KEEP_ALIVE_AGENT = new https.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 15000 });
 const WS_OPEN = 1;
 let _WebSocketCtor = null;
 function getWebSocket() {
@@ -57,8 +65,8 @@ const SWEEP_VIEWPORTS_PROPERTY = { type: 'array', maxItems: 5, items: { type: 'o
 const PROBE_TAB_PROPERTIES = { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } };
 
 // One sequence step shape, shared by the `actions` argument and its `steps` alias.
-const SEQUENCE_STEP_TYPES = ['navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'screenshot', 'snapshot'];
-const SEQUENCE_STEPS_PROPERTY = { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: SEQUENCE_STEP_TYPES }, action: { type: 'string', enum: SEQUENCE_STEP_TYPES }, url: { type: 'string' }, ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, x: { type: 'number' }, y: { type: 'number' }, text: { type: 'string' }, clear: { type: 'boolean' }, deltaY: { type: 'number' }, key: { type: 'string' }, modifiers: { type: 'array', items: { type: 'string' } }, waitMs: { type: 'number' }, timeoutMs: { type: 'number' }, settleMs: { type: 'number' }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' } }, anyOf: [{ required: ['type'] }, { required: ['action'] }] } };
+const SEQUENCE_STEP_TYPES = ['navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'waitCondition', 'setControl', 'screenshot', 'snapshot'];
+const SEQUENCE_STEPS_PROPERTY = { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: SEQUENCE_STEP_TYPES }, action: { type: 'string', enum: SEQUENCE_STEP_TYPES }, url: { type: 'string' }, ref: { type: 'string' }, selector: { type: 'string' }, locator: { type: 'object' }, x: { type: 'number' }, y: { type: 'number' }, text: { type: 'string' }, clear: { type: 'boolean' }, state: { type: ['boolean', 'string'] }, value: { type: ['string', 'number'] }, deltaY: { type: 'number' }, key: { type: 'string' }, modifiers: { type: 'array' }, waitMs: { type: 'number' }, timeoutMs: { type: 'number' }, urlIncludes: { type: 'string' }, textIncludes: { type: 'string' }, settleMs: { type: 'number' }, format: { type: 'string' }, quality: { type: 'number' }, compact: { type: 'boolean' }, diff: { type: 'boolean' }, maxItems: { type: 'number' }, viewportOnly: { type: 'boolean' }, actionTimeoutMs: { type: 'number' } }, anyOf: [{ required: ['type'] }, { required: ['action'] }] } };
 
 // Definition row shape: [name, description, properties, required?, oneOf?,
 // ambientTargetField?]. The fifth element is either a oneOf list of required
@@ -90,19 +98,19 @@ const definitions = [
   ['anti.inspect.dom', 'Read DOM', { selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.console', 'Read console logs', { tabId: { type: 'string' }, level: { type: 'number' } }, [], [], 'tabId'],
   ['anti.inspect.network', 'Read network logs', { ...PROBE_TAB_PROPERTIES, urlPattern: { type: 'string' }, method: { type: 'string' }, status: { anyOf: [{ type: 'number' }, { type: 'string' }] }, resourceType: { type: 'string' }, sinceSeq: { type: 'number' }, limit: { type: 'number' }, includeHeaders: { type: 'boolean' }, includeBodies: { type: 'boolean', description: 'Refused if true' } }, [], [], 'tabId'],
-  ['anti.screenshot.viewport', 'Viewport shot', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' }, inline: { type: 'boolean', description: 'false=meta only' }, saveTo: { type: 'string', description: 'Path; adds savedTo' } }, [], [], 'tabId'],
-  ['anti.screenshot.full_page', 'Full-page shot', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, leaseToken: { type: 'string' }, expectedUrl: { type: 'string' }, materializeDataSrc: { type: 'boolean' }, inline: { type: 'boolean', description: 'false=meta only' }, saveTo: { type: 'string', description: 'Path; adds savedTo' } }, [], [], 'tabId'],
+  ['anti.screenshot.viewport', 'Viewport shot; inline:false=metadata', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' }, maxWidth: { type: 'number' }, inline: { type: 'boolean' }, skipQuiescence: { type: 'boolean' }, saveTo: { type: 'string', description: 'Returns savedTo' } }, [], [], 'tabId'],
+  ['anti.screenshot.full_page', 'Full page; inline:false=metadata; saveTo returns savedTo', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, maxWidth: { type: 'number' }, leaseToken: { type: 'string' }, expectedUrl: { type: 'string' }, materializeDataSrc: { type: 'boolean' }, inline: { type: 'boolean' }, saveTo: { type: 'string' } }, [], [], 'tabId'],
   ['anti.reference.capture', 'Capture ref DOM', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, screenshot: { type: 'boolean' }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.browser.set_viewport', 'Set viewport', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean' } }, ['width', 'height'], [], 'tabId'],
   ['anti.browser.get_viewport', 'Get viewport', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.agent.cursor.click', 'Click element', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.click', 'Click element', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, actionTimeoutMs: { type: 'number' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.agent.cursor.move', 'Move cursor', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.type', 'Type input.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, text: { type: 'string' }, fromEnv: { type: 'string', description: 'ANTIFAN_SECRET_*' }, secret: { type: 'boolean' }, clear: { type: 'boolean' }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['text'] }, { required: ['fromEnv'] }, { required: ['clear'] }] }, 'tabId'],
+  ['anti.agent.cursor.type', 'Type input.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, text: { type: 'string' }, fromEnv: { type: 'string', description: 'ANTIFAN_SECRET_*' }, secret: { type: 'boolean' }, clear: { type: 'boolean' }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, actionTimeoutMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['text'] }, { required: ['fromEnv'] }, { required: ['clear'] }] }, 'tabId'],
   ['anti.agent.cursor.scroll', 'Scroll tab', { selector: { type: 'string' }, ref: { type: 'string' }, deltaY: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.hover', 'Hover element', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.hover', 'Hover element', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean' }, actionTimeoutMs: { type: 'number' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.agent.cursor.highlight', 'Highlight el', { selector: { type: 'string' }, ref: { type: 'string' }, label: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.agent.cursor.clear', 'Clear overlays', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.set_control', 'Set control.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, state: { anyOf: [{ type: 'boolean' }, { type: 'string' }] }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, ...PROBE_TAB_PROPERTIES }, ['state'], [{ required: ['ref'] }, { required: ['selector'] }, { required: ['locator'] }], 'tabId'],
+  ['anti.agent.set_control', 'Set control.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, state: { anyOf: [{ type: 'boolean' }, { type: 'string' }] }, trusted: { type: 'boolean' }, force: { type: 'boolean' }, actionTimeoutMs: { type: 'number' }, ...PROBE_TAB_PROPERTIES }, ['state'], [{ required: ['ref'] }, { required: ['selector'] }, { required: ['locator'] }], 'tabId'],
   ['anti.browser.dialog', 'Handle dialog', { action: { type: 'string', enum: ['get', 'read', 'accept', 'dismiss'] }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   // Tier-2 device surface: the physical phone, driven directly over WebDriverAgent. These rows are
   // advertised under their catalogue names, so dispatch is unchanged and no routing row is needed.
@@ -134,10 +142,10 @@ const definitions = [
   ['anti.agent.file_upload', 'Upload files.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, viaFileChooser: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
   ['anti.agent.drop', 'Drop files.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
   ['anti.agent.drag', 'Drag pointer', { fromRef: { type: 'string' }, fromSelector: { type: 'string' }, fromX: { type: 'number' }, fromY: { type: 'number' }, toRef: { type: 'string' }, toSelector: { type: 'string' }, toX: { type: 'number' }, toY: { type: 'number' }, steps: { type: 'number' }, force: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.snapshot', 'DOM snapshot', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.browser.evaluate', 'Run page JS (15s def, 29s cap, 30 s max).', { ...EXPECT_URL_PROPERTY, expression: { type: 'string' }, expressionFile: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, allowDegradedSurface: { type: 'boolean' }, timeoutMs: { type: 'number' } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
-  ['anti.browser.evaluate_frame', 'Run iframe JS.', { expression: { type: 'string' }, expressionFile: { type: 'string' }, frameUrl: { type: 'string', minLength: 1 }, frameId: { type: 'number' }, frameIndex: { type: 'number' }, frameSelector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
-  ['anti.browser.extract', 'Extract DOM fields/list/table or GET fetchJson.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fields: { type: 'object', description: 'k->{selector,attr?,all?,within?}' }, list: { type: 'object', description: '{itemSelector,fields,limit?}' }, table: { type: ['string', 'object'] }, fetchJson: { type: 'object' }, strict: { type: 'boolean' }, maxBytes: { type: 'number' }, timeoutMs: { type: 'number' } }, [], { anyOf: [{ required: ['fields'] }, { required: ['list'] }, { required: ['table'] }, { required: ['fetchJson'] }] }, 'tabId'],
+  ['anti.inspect.snapshot', 'DOM snapshot', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' }, diff: { type: 'boolean' }, compact: { type: 'boolean' }, maxItems: { type: 'number' } }, [], [], 'tabId'],
+  ['anti.browser.evaluate', 'Page JS: 15s, cap 29s, 30 s overall', { ...EXPECT_URL_PROPERTY, expression: { type: 'string' }, expressionFile: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, allowDegradedSurface: { type: 'boolean' }, timeoutMs: { type: 'number' } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
+  ['anti.browser.evaluate_frame', 'Run iframe JS', { expression: { type: 'string' }, expressionFile: { type: 'string' }, frameUrl: { type: 'string', minLength: 1 }, frameId: { type: 'number' }, frameIndex: { type: 'number' }, frameSelector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
+  ['anti.browser.extract', 'Extract DOM fields/list/table or GET JSON', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fields: { type: 'object' }, list: { type: 'object' }, table: { type: ['string', 'object'] }, fetchJson: { type: 'object' }, strict: { type: 'boolean' }, maxBytes: { type: 'number' }, timeoutMs: { type: 'number' } }, [], { anyOf: [{ required: ['fields'] }, { required: ['list'] }, { required: ['table'] }, { required: ['fetchJson'] }] }, 'tabId'],
   ['anti.telemetry.record_fallback', 'Log fallback', { primaryTool: { type: 'string' }, fallbackTool: { type: 'string' }, fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'] }, sessionId: { type: 'string' }, targetUrl: { type: 'string' }, errorCode: { type: 'string' }, errorMessage: { type: 'string' }, durationMs: { type: 'number' }, notes: { type: 'string' } }, ['primaryTool', 'fallbackTool', 'fallbackResult']],
   ['anti.inspect.styles', 'Computed CSS', { selector: { type: 'string' }, ref: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.region', 'Region bounds', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
@@ -148,22 +156,22 @@ const definitions = [
   ['anti.layout.compare_candidates', 'Compare CSS', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, scopeSelector: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, css: { type: 'string' } }, required: ['id', 'css'] } }, breakpoints: { type: 'array', items: { type: 'number' } }, settleMs: { type: 'number' }, includeBaseline: { type: 'boolean' } }, ['scopeSelector', 'candidates'], [], 'tabId'],
   ['anti.qa.state_matrix', 'Probe overlays (CLOSE_ESCAPE_FAILED, CLOSE_ESCAPE_UNMEASURED, CLOSE_ESCAPE_FLAKY)', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, triggers: { type: 'array', items: { type: 'object', properties: { selector: { type: 'string' }, panelSelector: { type: 'string' }, closeSelector: { type: 'string' }, kind: { type: 'string', enum: ['drawer', 'modal', 'dropdown', 'megamenu'] } }, required: ['selector'] } }, maxTriggers: { type: 'number' }, settleMs: { type: 'number' }, closeMethods: { type: 'array', items: { type: 'string', enum: ['escape', 'close-button', 'backdrop'] } }, gradeVisualQuality: { type: 'boolean' }, autoPopulate: { type: 'string', enum: ['pdp'] } }, [], [], 'tabId'],
   ['anti.qa.visual_quality', 'Audit contrast/taps', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, mobile: { type: 'boolean' }, skipPageEnd: { type: 'boolean' }, scopeSelector: { type: 'string' }, allowDegradedSurface: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.qa.variant_image_probe', 'Click PDP options and verify variant image.', { ...PROBE_TAB_PROPERTIES, maxValues: { type: 'number' }, productHandle: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.qa.pdp_contract', 'Check PDP contract: variants, qty, ATC, SKU.', { ...PROBE_TAB_PROPERTIES }, [], [], 'tabId'],
+  ['anti.qa.variant_image_probe', 'Click variants and verify PDP image changes', { ...PROBE_TAB_PROPERTIES, maxValues: { type: 'number' }, productHandle: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.qa.pdp_contract', 'Check PDP contract (variants/qty/ATC/SKU)', { ...PROBE_TAB_PROPERTIES }, [], [], 'tabId'],
   ['anti.qa.cart_contract', 'Check cart', { ...PROBE_TAB_PROPERTIES, exerciseCart: { type: 'boolean' }, allowRemove: { type: 'boolean' }, autoSeed: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.qa.menu_depth', 'Probe desktop/mobile menu depth vs expected.', { ...PROBE_TAB_PROPERTIES, expectedMaxDepth: { type: 'number' }, mobile: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.qa.page_structure', 'Classify page sections and check home layout.', { ...PROBE_TAB_PROPERTIES, rules: { type: 'object' }, viewportHeight: { type: 'number' } }, [], [], 'tabId'],
-  ['anti.qa.pick_product', 'Crawl /collections/all to pick a product row.', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'max-variants|long-title|sold-out|no-image' }, sampleLimit: { type: 'number' } }, ['strategy'], [], 'tabId'],
-  ['anti.perf.lighthouse', 'Run Lighthouse in headless Chrome w/ cookies.', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'] }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] } }, outputPath: { type: 'string' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number' }, waitMs: { type: 'number' } }, [], [], 'tabId'],
-  ['anti.perf.lighthouse_result', 'Fetch state and result of a Lighthouse jobId.', { jobId: { type: 'string' }, waitMs: { type: 'number' } }, ['jobId']],
-  ['anti.diagnostics.memory', 'Read AntiFan RAM/CPU, tab PIDs, browser stats & top N procs.', { topN: { type: 'number' } }],
-  ['anti.automation.list', 'List local automations, schedules, and status.', { enabled: { type: 'boolean' } }],
-  ['anti.automation.runs', 'Read local automation run history and run logs.', { automationId: { type: 'string' }, status: { type: 'string', enum: ['ok', 'failed', 'skipped_precheck', 'timeout', 'missed', 'queued'] }, limit: { type: 'number' } }],
-  ['theme.package_check', 'Offline dry-run check of theme folder or zip.', { workspaceRoot: { type: 'string' }, zipPath: { type: 'string' }, expectedBrand: { type: 'string' }, forbiddenWords: { type: 'array', items: { type: 'string' } }, formBefore: { type: 'object' }, formAfter: { type: 'object' }, allowNonTheme: { type: 'boolean' } }],
+  ['anti.qa.menu_depth', 'Check nesting depth of desktop/mobile menus', { ...PROBE_TAB_PROPERTIES, expectedMaxDepth: { type: 'number' }, mobile: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.qa.page_structure', 'Classify page sections and homepage layout', { ...PROBE_TAB_PROPERTIES, rules: { type: 'object' }, viewportHeight: { type: 'number' } }, [], [], 'tabId'],
+  ['anti.qa.pick_product', 'Pick a product from a /collections/all crawl', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'max-variants|long-title|sold-out|no-image' }, sampleLimit: { type: 'number' } }, ['strategy'], [], 'tabId'],
+  ['anti.perf.lighthouse', 'Run Lighthouse headlessly with tab cookies', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'] }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] } }, outputPath: { type: 'string' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number' }, waitMs: { type: 'number' } }, [], [], 'tabId'],
+  ['anti.perf.lighthouse_result', 'Read a Lighthouse result by its async jobId', { jobId: { type: 'string' }, waitMs: { type: 'number' } }, ['jobId']],
+  ['anti.diagnostics.memory', 'Show RAM/CPU usage, tab PIDs and top tasks', { topN: { type: 'number' } }],
+  ['anti.automation.list', 'List local automations and current status', { enabled: { type: 'boolean' } }],
+  ['anti.automation.runs', 'Read automation runs by ID, status or limit', { automationId: { type: 'string' }, status: { type: 'string', enum: ['ok', 'failed', 'skipped_precheck', 'timeout', 'missed', 'queued'] }, limit: { type: 'number' } }],
+  ['theme.package_check', 'Check a theme directory or ZIP file offline', { workspaceRoot: { type: 'string' }, zipPath: { type: 'string' }, expectedBrand: { type: 'string' }, forbiddenWords: { type: 'array', items: { type: 'string' } }, formBefore: { type: 'object' }, formAfter: { type: 'object' }, allowNonTheme: { type: 'boolean' } }],
   ['anti.inspect.page_inventory', 'Page sections', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.style_diff', 'Diff CSS', { selector: { type: 'string' }, comparisonSelector: { type: 'string' }, tabId: { type: 'string' }, comparisonTabId: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } } }, ['selector'], [], 'tabId'],
   ['anti.spec.validate_gate', 'Validate spec', { specTabId: { type: 'string' }, targetTabId: { type: 'string' }, tolerance: { type: 'number' } }, ['specTabId']],
-  ['anti.agent.sequence', 'Run actions.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, actions: SEQUENCE_STEPS_PROPERTY, steps: { ...SEQUENCE_STEPS_PROPERTY }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
+  ['anti.agent.sequence', 'Run actions.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, actions: SEQUENCE_STEPS_PROPERTY, steps: SEQUENCE_STEPS_PROPERTY, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
   ['anti.artifact.read', 'Read artifact', { artifactId: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, ['artifactId']],
   ['anti.artifact.stat', 'Artifact stat', { artifactId: { type: 'string' } }, ['artifactId']],
   ['browser.wait', 'Wait (5s, max 30s; clamped: true).', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, selector: { type: 'string' }, ref: { type: 'string' }, urlPattern: { type: 'string' }, url: { type: 'string' }, minGeneration: { type: 'number' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number' }, timeout: { type: 'number' }, ms: { type: 'number' }, idleWindowMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
@@ -258,23 +266,23 @@ const definitions = [
   ['core.record_skill_version', 'Add skill ver', { skillId: { type: 'string' }, version: { type: 'string' }, failure: { type: 'string' }, fix: { type: 'string' }, production: { type: 'string' } }, ['skillId']],
   ['core.skill_genealogy', 'Skill history', { skillId: { type: 'string' } }, ['skillId']],
   // v4: Enriched Context Pack & Receipt
-  ['core.context_pack_v2', 'Build enriched Context Pack (claims, rules, cases, pitfalls, workarounds, confidence).', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Preferred project root' } }, ['task']],
-  ['core.receipt_v2', 'Issue enriched Decision Receipt.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
+  ['core.context_pack_v2', 'Pack rules + cases', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string' } }, ['task']],
+  ['core.receipt_v2', 'Enriched Decision Receipt', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
   // Terminal PTY sessions: registered under their own names, so dispatch is
   // unchanged and no routing row is needed.
-  ['terminal.write', 'Write child pane (or idle leader-wake [fleet]). Refused theme CLI: POLICY_DENIED REFUSED_THEME_*. Leader: key/keys/message/force/shell/deliveryWaitMs/waitIdleMs/purpose.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Text (\\n submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader; esc last' }, message: { type: 'string', description: 'Leader chat' }, force: { type: 'boolean', description: 'Leader' }, shell: { type: 'boolean', description: 'Leader' }, deliveryWaitMs: { type: 'number', description: '0..7000' }, waitIdleMs: { type: 'number', description: '0..30000' }, purpose: { type: 'string', enum: ['leader-wake'], description: 'Self-wake' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
-  ['terminal.resize', 'Resize a child terminal split pane.', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
-  ['terminal.wait', 'Wait output-match/exit/silence/run-idle. Returns SESSION_SLEEPING, timedOut/lastSeq, or clamped:true at maxTimeoutMs.', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle (<=16)' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Inferred if omitted' }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number', description: 'writtenAt' }, timeoutMs: { type: 'number', description: '<= maxTimeoutMs' } }, []],
-  ['terminal.list', 'List terminal panes (Leader: all + run state/hooksStale/daemonOutdated). includeBuffer:false omits tails.', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'Default true' } }],
-  ['terminal.create', 'Create child pane (reuse:true reuses idle; queues when RAM<2GB).', { cwd: { type: 'string' }, name: { type: 'string', description: 'Leader' }, capsuleId: { type: 'string' }, parentId: { type: 'string' }, initialCols: { type: 'number' }, initialRows: { type: 'number' }, reuse: { type: 'boolean' }, workerKind: { type: 'string', enum: ['agy', 'omp', 'subagent', 'automation', 'shell'] }, queue: { type: 'boolean' } }],
-  ['terminal.close', 'Close child pane or cancel sq-* ticket (removeMintedProject removes scratch).', { sessionId: { type: 'string' }, isSplit: { type: 'boolean' }, removeMintedProject: { type: 'boolean', description: 'Leader' } }, ['sessionId']],
-  ['anti.sheet.extract', 'Extract Google Sheet row or header summary via authenticated GViz CSV.', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.sheet.write_cell', 'Write one Google Sheet cell with Name Box selection and GViz read-back verification (status SAVED_UNCONFIRMED / FORMULA_EDITOR_CONFIRMED / SHEET_PROTECTED_RANGE).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1 cell (e.g. "F12")' }, value: { type: ['string', 'number', 'boolean'] }, expectedPrevious: { type: ['string', 'number', 'boolean'] }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'Default 45000, max 90000' }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'value'], [], 'tabId'],
-  ['anti.sheet.write_range', 'Write up to 100 Google Sheet cells row-by-row via write_cell pipeline (stops on first unconfirmed cell).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'Top-left A1 cell' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } } }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } } }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'values'], [], 'tabId'],
-  ['anti.sheet.find_rows', 'Find Google Sheet rows matching query via authenticated GViz CSV.', { tabId: { type: 'string' }, query: { type: 'string' }, column: { type: 'string', description: 'Column letter or row-1 header' }, gid: { type: 'string' }, exact: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'number', minimum: 1, maximum: 200, description: 'Default 50, max 200' } }, ['query'], [], 'tabId'],
-  ['anti.inspect.layout', 'Inspect bounding boxes, flex/grid layout, and visibility for selectors.', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.font', 'Inspect rendered fonts, fallback chains, and Vietnamese glyph coverage via CDP.', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['browser.set-device-preset', 'Emulate a named responsive device preset (viewport, DPR, mobile UA, and touch) on a tab instead of manual set_viewport calls.', { presetId: { type: 'string' }, tabId: { type: 'string' }, reload: { type: 'boolean' } }, ['presetId'], [], 'tabId'],
+  ['terminal.write', 'Write pane/leader-wake. POLICY_DENIED REFUSED_THEME_*; Leader: key/keys/message/force/shell/deliveryWaitMs/waitIdleMs/purpose', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Text (\\n submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader; esc last' }, message: { type: 'string' }, force: { type: 'boolean' }, shell: { type: 'boolean' }, deliveryWaitMs: { type: 'number', description: '0..7000' }, waitIdleMs: { type: 'number', description: '0..30000' }, purpose: { type: 'string', enum: ['leader-wake'], description: 'Self-wake' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
+  ['terminal.resize', 'Resize child pane', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
+  ['terminal.wait', 'Wait match|exit|silence|run-idle; SESSION_SLEEPING, timedOut/lastSeq, clamped:true at maxTimeoutMs', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle (<=16)' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'] }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number' }, timeoutMs: { type: 'number' } }, []],
+  ['terminal.list', 'List panes (Leader: all+state/hooks). includeBuffer:false omits tails', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'def true' } }],
+  ['terminal.create', 'Create child pane (reuse:true; queues if RAM<2GB)', { cwd: { type: 'string' }, name: { type: 'string', description: 'Leader' }, capsuleId: { type: 'string' }, parentId: { type: 'string' }, initialCols: { type: 'number' }, initialRows: { type: 'number' }, reuse: { type: 'boolean' }, workerKind: { type: 'string', enum: ['agy', 'omp', 'subagent', 'automation', 'shell'] }, queue: { type: 'boolean' } }],
+  ['terminal.close', 'Close child pane or cancel sq-* ticket', { sessionId: { type: 'string' }, isSplit: { type: 'boolean' }, removeMintedProject: { type: 'boolean', description: 'Leader' } }, ['sessionId']],
+  ['anti.sheet.extract', 'Read Sheet row/header via GViz CSV', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.sheet.write_cell', 'Set cell; verify (SAVED_UNCONFIRMED|FORMULA_EDITOR_CONFIRMED|SHEET_PROTECTED_RANGE)', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1' }, value: { type: ['string', 'number', 'boolean'] }, expectedPrevious: { type: ['string', 'number', 'boolean'] }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'def 45s, max 90s' }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'value'], [], 'tabId'],
+  ['anti.sheet.write_range', 'Write <=100 cells from A1 ref; stop if unconfirmed', { tabId: { type: 'string' }, cell: { type: 'string' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } } }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } } }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'values'], [], 'tabId'],
+  ['anti.sheet.find_rows', 'GViz row search by column/header (default 50)', { tabId: { type: 'string' }, query: { type: 'string' }, column: { type: 'string' }, gid: { type: 'string' }, exact: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'number', minimum: 1, maximum: 200 } }, ['query'], [], 'tabId'],
+  ['anti.inspect.layout', 'Inspect layout boxes & visibility', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.font', 'Inspect rendered fonts & VN glyphs', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['browser.set-device-preset', 'Set viewport, DPR, UA + touch', { presetId: { type: 'string' }, tabId: { type: 'string' }, reload: { type: 'boolean' } }, ['presetId'], [], 'tabId'],
   ['browser.list-device-presets', 'List presets', {}],
   ['theme.transaction.begin', 'Begin theme tx', { context: { type: 'object', properties: { storeId: { type: 'string' }, storeDomain: { type: 'string' }, themeId: { type: 'string' }, workspaceRoot: { type: 'string' }, targetTabId: { type: 'string' }, platform: { type: 'string', enum: ['haravan', 'sapo', 'shopify'] } }, required: ['storeId', 'storeDomain', 'themeId', 'workspaceRoot', 'targetTabId', 'platform'] }, policy: { type: 'string', enum: ['HARD_FAIL_ROLLBACK', 'EXPLORATORY_HOLD', 'PERMISSIVE'] }, initialBrowserEpoch: { type: 'number' }, initialDocGen: { type: 'number' } }, ['context']],
   ['theme.transaction.write_cas', 'CAS write file', { workspaceRoot: { type: 'string' }, relativePath: { type: 'string' }, content: { type: 'string' }, expectedSha256: { type: 'string' }, targetTabId: { type: 'string' } }, ['relativePath', 'content']],
@@ -282,7 +290,9 @@ const definitions = [
   ['theme.transaction.settle', 'Settle theme tx', { workspaceRoot: { type: 'string' }, verdict: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'HELD'] }, details: { type: 'object' } }, ['verdict']],
   ['theme.transaction.rollback', 'Rollback tx', { workspaceRoot: { type: 'string' }, reason: { type: 'string' } }],
   ['theme.transaction.resolve_hold', 'Rollback HELD tx', { workspaceRoot: { type: 'string' }, action: { type: 'string', enum: ['rollback'] }, reason: { type: 'string' } }, ['action']],
-  ['anti.project.list', 'List AntiFan projects and match by workspacePath or shopHost.', { query: { type: 'string', description: 'Filter projects by name or path substring' }, workspacePath: { type: 'string', description: 'Workspace path to match owning project' }, shopHost: { type: 'string', description: 'Shop domain/host to match unique shop binding' }, includeUnregistered: { type: 'boolean', description: 'Include capsules without a projectId' } }],
+  ['anti.project.list', 'Find projects by name/path, workspacePath or shopHost', { query: { type: 'string' }, workspacePath: { type: 'string' }, shopHost: { type: 'string' }, includeUnregistered: { type: 'boolean' } }],
+  ['connector.list', 'Discover tools granted app-wide', {}],
+  ['connector.call', 'Call an app-wide connector tool', { provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' } }, ['provider', 'tool']],
 ];
 
 // Deprecated duplicate aliases hidden from tools/list to trim session prompt size while preserving
@@ -649,7 +659,8 @@ function peekBootstrapNonBlocking(env = process.env) {
 const ARTIFACT_AUTH_FAILURE = /unauthorized|invalid or expired attachment secret|attachment_secret_required|inactive or expired attachment record/i;
 
 /**
- * Fetch raw binary artifact bytes over HTTP from BridgeServer using single-header authentication.
+ * Fetch raw binary artifact Buffer over HTTP from BridgeServer using single-header authentication
+ * and the shared keep-alive HTTP agent.
  *
  * The authority may rotate mid-call (`ensureDispatchSocket` autoheals and replaces the process
  * bootstrap), which leaves the `bootstrap` passed in here stale. Without recovery the artifact read
@@ -657,7 +668,7 @@ const ARTIFACT_AUTH_FAILURE = /unauthorized|invalid or expired attachment secret
  * payload until the MCP process itself is restarted, even though the dispatch path already healed.
  * So on an auth-class failure, re-handshake once and retry with the authority the bridge hands back.
  */
-async function fetchArtifactBinary(bootstrap, artifactId) {
+async function fetchArtifactBuffer(bootstrap, artifactId) {
   function fetchChunk(auth, offset = 0, limit = 1024 * 1024) {
     return new Promise((resolve, reject) => {
       const options = {
@@ -665,6 +676,7 @@ async function fetchArtifactBinary(bootstrap, artifactId) {
         port: auth.port,
         path: `/api/artifacts/${encodeURIComponent(artifactId)}?offset=${offset}&limit=${limit}`,
         method: 'GET',
+        agent: HTTP_KEEP_ALIVE_AGENT,
         headers: {
           'x-antifan-attachment-secret': auth.secret,
         },
@@ -674,7 +686,7 @@ async function fetchArtifactBinary(bootstrap, artifactId) {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
         res.on('end', () => {
-          const buffer = Buffer.concat(chunks);
+          const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
           if (res.statusCode !== 200) {
             let errMsg = `Artifact download failed with status ${res.statusCode}`;
             try {
@@ -726,7 +738,7 @@ async function fetchArtifactBinary(bootstrap, artifactId) {
     }
 
     return {
-      data: Buffer.concat(collectedChunks).toString('base64'),
+      buffer: collectedChunks.length === 1 ? collectedChunks[0] : Buffer.concat(collectedChunks),
       mimeType: finalMimeType,
     };
   }
@@ -778,6 +790,14 @@ async function fetchArtifactBinary(bootstrap, artifactId) {
     if (!latest || !latest.secret || latest.secret === initialAuth.secret) throw err;
     return await downloadAll(latest);
   }
+}
+
+async function fetchArtifactBinary(bootstrap, artifactId) {
+  const { buffer, mimeType } = await fetchArtifactBuffer(bootstrap, artifactId);
+  return {
+    data: buffer.toString('base64'),
+    mimeType,
+  };
 }
 
 // An advertised tool name is authoritative whenever the catalogue registers that
@@ -1844,16 +1864,36 @@ function asAllowList(list) {
 // caller pays only for the tools it uses. Opt-in: the default stays the full list. An unknown or unreadable
 // profile resolves to "nothing allowed" (fail closed), reported once on stderr, never to "everything".
 const reportedBadProfiles = new Set();
-function resolveToolProfile() {
+let activeToolProfileOverride = undefined;
+function loadToolProfiles() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(require('node:path').join(__dirname, 'mcp-profiles.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function getActiveToolProfile() {
+  if (activeToolProfileOverride !== undefined) {
+    return activeToolProfileOverride || 'full';
+  }
   const argv = process.argv.find((a) => typeof a === 'string' && a.startsWith('--tool-profile='));
   const raw = String(process.env.ANTIFAN_TOOL_PROFILE || (argv ? argv.slice('--tool-profile='.length) : '')).trim();
-  if (!raw) return undefined;
-  let profiles = null;
-  try {
-    profiles = JSON.parse(fs.readFileSync(require('node:path').join(__dirname, 'mcp-profiles.json'), 'utf8'));
-  } catch {}
+  return raw || 'full';
+}
+function resolveToolProfile() {
+  let raw;
+  if (activeToolProfileOverride !== undefined) {
+    raw = activeToolProfileOverride;
+  } else {
+    const argv = process.argv.find((a) => typeof a === 'string' && a.startsWith('--tool-profile='));
+    raw = String(process.env.ANTIFAN_TOOL_PROFILE || (argv ? argv.slice('--tool-profile='.length) : '')).trim();
+  }
+  if (!raw || raw === 'full') return undefined;
+  const profiles = loadToolProfiles();
   const patterns = [];
   for (const name of raw.split(',').map((s) => s.trim()).filter(Boolean)) {
+    if (name === 'full') return undefined;
     const list = profiles && profiles[name];
     if (!Array.isArray(list) || list.length === 0 || !list.every((p) => typeof p === 'string')) {
       if (!reportedBadProfiles.has(name)) {
@@ -1865,6 +1905,37 @@ function resolveToolProfile() {
     patterns.push(...list);
   }
   return patterns.length > 0 ? patterns : ['!*'];
+}
+async function setToolProfile(profile, targetServer = server) {
+  const prevNames = (await listTools(undefined, undefined, targetServer)).tools.map((t) => t.name);
+  if (profile === undefined || profile === null) {
+    activeToolProfileOverride = undefined;
+  } else if (typeof profile !== 'string') {
+    throw new Error('INVALID_TOOL_PROFILE: profile must be a string, null, or undefined');
+  } else {
+    const trimmed = profile.trim();
+    if (!trimmed || trimmed === 'full') {
+      activeToolProfileOverride = '';
+    } else {
+      const profiles = loadToolProfiles();
+      const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const name of parts) {
+        if (name === 'full') continue;
+        const list = profiles && profiles[name];
+        if (!Array.isArray(list) || list.length === 0 || !list.every((p) => typeof p === 'string')) {
+          throw new Error(`INVALID_TOOL_PROFILE: unknown tool profile '${name}'`);
+        }
+      }
+      activeToolProfileOverride = parts.includes('full') ? '' : parts.join(',');
+    }
+  }
+  const nextNames = (await listTools(undefined, undefined, targetServer)).tools.map((t) => t.name);
+  const changed = prevNames.length !== nextNames.length || prevNames.some((n, i) => n !== nextNames[i]);
+  let notified = false;
+  if (changed && targetServer && typeof targetServer.notifyToolsListChanged === 'function') {
+    notified = await targetServer.notifyToolsListChanged();
+  }
+  return { profile: getActiveToolProfile(), changed, notified, toolCount: nextNames.length };
 }
 
 function resolveAllowedCapabilities() {
@@ -2460,7 +2531,6 @@ const TERMINAL_PAIRING_ERRORS = new Set([
   'PROJECT_MISMATCH',
   'WORKSPACE_MISMATCH',
   'POLICY_DENIED',
-  'FOR_ME_LOCKED',
   'PROJECT_IDENTITY_REQUIRED',
   'SHOP_IDENTITY_MISMATCH',
   'ENVIRONMENT_MISMATCH',
@@ -2514,6 +2584,7 @@ function httpJsonPost(host, port, requestPath, payload, timeoutMs = PAIRING_ATTE
       port: port,
       path: requestPath,
       method: 'POST',
+      agent: HTTP_KEEP_ALIVE_AGENT,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(postData),
@@ -3433,6 +3504,7 @@ function buildStartSessionParams({ pairedExchange, hintTabId, hintProjectId }) {
 }
 
 function applySessionBootstrap(session, candidate, pairedExchange, opts = {}) {
+  const hadTerminalContext = hasAntiFanTerminalContext();
   const resolvedTabId = nonEmptyString(session?.tabId);
   const homeTerminalId = resolveAttachmentHomeTerminal(session) || resolveAttachmentHomeTerminal(pairedExchange);
   const ownerPid = resolveOwnerPid(undefined) ?? (typeof session?.ownerPid === 'number' ? session.ownerPid : undefined);
@@ -3462,6 +3534,9 @@ function applySessionBootstrap(session, candidate, pairedExchange, opts = {}) {
     ...(ownerPid !== undefined ? { ownerPid } : {}),
   };
   currentAuthorityRevision = session.authorityRevision;
+  if (hadTerminalContext !== hasAntiFanTerminalContext() && server && typeof server.isInitialized === 'function' && server.isInitialized()) {
+    void server.notifyToolsListChanged();
+  }
 
   // The healed endpoint may be a different instance than the one this session
   // was pinned to: say so, and rebind to the tab that instance actually gave us
@@ -5429,6 +5504,8 @@ class LiteMcpServer {
     this._notificationHandlers = new Map();
     this._clientCapabilities = undefined;
     this._clientVersion = undefined;
+    this._protocolVersion = undefined;
+    this._initialized = false;
     this.transport = null;
     this.oninitialized = null;
     this.onclose = null;
@@ -5465,6 +5542,28 @@ class LiteMcpServer {
 
   getClientVersion() {
     return this._clientVersion;
+  }
+
+  getProtocolVersion() {
+    return this._protocolVersion;
+  }
+
+  isInitialized() {
+    return this._initialized;
+  }
+
+  async sendNotification(method, params) {
+    if (!this.transport || typeof method !== 'string' || !method) return false;
+    await this._send({
+      jsonrpc: '2.0',
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+    return true;
+  }
+
+  async notifyToolsListChanged() {
+    return this.sendNotification('notifications/tools/list_changed');
   }
 
   async connect(transport) {
@@ -5522,6 +5621,7 @@ class LiteMcpServer {
     const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== undefined;
     if (!hasId) {
       if (message.method === 'notifications/initialized') {
+        this._initialized = true;
         try {
           await Promise.resolve(this.oninitialized?.());
         } catch (err) {
@@ -5560,6 +5660,7 @@ class LiteMcpServer {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
         ? requestedVersion
         : LATEST_PROTOCOL_VERSION;
+      this._protocolVersion = protocolVersion;
       return {
         protocolVersion,
         capabilities: this.getCapabilities(),
@@ -5592,9 +5693,9 @@ class LiteMcpServer {
 let server = null;
 
 function createMcpServer() {
-  const mcpServer = new LiteMcpServer({ name: 'antifan-omp', version: '1.0.0' }, { capabilities: { tools: {} } });
+  const mcpServer = new LiteMcpServer({ name: 'antifan-omp', version: '1.0.0' }, { capabilities: { tools: { listChanged: true } } });
   mcpServer.setRequestHandler('tools/list', (req, extra) => listTools(req, extra, mcpServer));
-  mcpServer.setRequestHandler('tools/call', callTool);
+  mcpServer.setRequestHandler('tools/call', (req, extra) => callTool(req, extra, mcpServer));
   return mcpServer;
 }
 
@@ -5667,8 +5768,8 @@ const PUBLISH_RELAXATIONS = (() => {
   };
   const table = {
     'terminal.write': {
-      key: openEnum('ctrl+c->ctrl-c, escape->esc, return->enter'),
-      keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, 'Legal: ' + spec.items.enum.join(', ')) }),
+      key: openEnum('|'),
+      keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, spec.items.enum.join('|')) }),
     },
     'anti.telemetry.record_fallback': {
       fallbackResult: openEnum(', '),
@@ -5682,6 +5783,7 @@ const PUBLISH_RELAXATIONS = (() => {
       }),
     },
     'anti.agent.sequence': {
+      actions: (spec) => spec,
       steps: () => ({ type: 'array', items: { type: 'object' } }),
     },
     'anti.inspect.console': { level: () => ({ type: ['number', 'string'] }) },
@@ -5694,12 +5796,6 @@ const PUBLISH_RELAXATIONS = (() => {
   }
   return Object.freeze(table);
 })();
-function aliasPropertySpec(kind) {
-  if (kind === 'string|string[]') return { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] };
-  if (kind === 'string[]') return { type: 'array', items: { type: 'string' } };
-  if (kind === 'boolean|string') return { anyOf: [{ type: 'boolean' }, { type: 'string' }] };
-  return { type: 'string' };
-}
 // Some MCP hosts (such as Antigravity / Agy CLI) validate tool names against
 // `^[a-zA-Z0-9_-]{1,64}$` and drop every dotted capability name at session start.
 // Build a collision-free reverse lookup so underscored names can be published to
@@ -5744,9 +5840,6 @@ function publishedTool([name, description, properties, required, forms], useSafe
   for (const [field, relax] of Object.entries(relaxations)) {
     if (published[field]) published[field] = relax(published[field]);
   }
-  for (const [from, to, kind] of aliases) {
-    if (!(from in published)) published[from] = { ...aliasPropertySpec(kind), description: 'alias of ' + to };
-  }
   const requiredFields = Array.isArray(required) ? required : [];
   const aliasedRequired = requiredFields.filter((field) => aliases.some(([, to]) => to === field));
   const publishedRequired = requiredFields.filter((field) => !aliasedRequired.includes(field));
@@ -5757,9 +5850,14 @@ function publishedTool([name, description, properties, required, forms], useSafe
       return names.length > 0 ? field + ' (or ' + names.join(', ') + ')' : field;
     }).join(', ') + '.';
   const annotations = MCP_ANNOTATIONS[name];
+  const baseDesc = typeof description === 'string' ? description.trim() : '';
+  const extraNote = argumentFormsNote(forms) + requiredNote;
+  const fullDesc = extraNote && baseDesc && !/[.!?]$/.test(baseDesc)
+    ? `${baseDesc}.${extraNote}`
+    : `${baseDesc}${extraNote}`;
   return {
     name: useSafeNames ? name.replace(/\./g, '_') : name,
-    description: description + argumentFormsNote(forms) + requiredNote,
+    description: fullDesc,
     inputSchema: {
       type: 'object',
       properties: published,
@@ -5859,9 +5957,26 @@ function wrapEvaluateResult(data) {
   return { ok: true, value: data, valueType: evaluateValueType(data) };
 }
 
-async function callTool(request, extra) {
+const STRUCTURED_CONTENT_MIN_PROTOCOL = '2025-06-18';
+function supportsStructuredContent(protocolVersion) {
+  return typeof protocolVersion === 'string' && protocolVersion >= STRUCTURED_CONTENT_MIN_PROTOCOL;
+}
+function resolveCallProtocolVersion(extra, targetServer) {
+  if (extra && typeof extra.protocolVersion === 'string') return extra.protocolVersion;
+  const active = targetServer || server;
+  if (active && typeof active.getProtocolVersion === 'function') return active.getProtocolVersion();
+  return undefined;
+}
+function attachStructuredContent(response, payload, protocolVersion) {
+  if (supportsStructuredContent(protocolVersion) && isPlainRecord(payload)) {
+    return { ...response, structuredContent: payload };
+  }
+  return response;
+}
+
+async function callTool(request, extra, targetServer) {
   const meta = {};
-  const result = await runCallTool(request, extra, meta);
+  const result = await runCallTool(request, extra, meta, targetServer);
   // The bridge moved this session's bound tab while serving the call. The change travels in the
   // result's `_meta` so the content stays exactly the one payload the capability produced: a
   // trailing text block made an otherwise valid JSON result unparseable for the caller.
@@ -5878,14 +5993,16 @@ async function callTool(request, extra) {
   return result;
 }
 
-async function runCallTool(request, extra, meta) {
+async function runCallTool(request, extra, meta, targetServer) {
   try {
     let bootstrap = getBootstrap();
     const callerRequestId = extra && (typeof extra.requestId === 'string' || typeof extra.requestId === 'number')
       ? String(extra.requestId)
       : undefined;
-    const canonicalName = resolveCanonicalToolName(request.params.name);
-    const data = await invoke(canonicalName, request.params.arguments || {}, callerRequestId, meta);
+    const protocolVersion = resolveCallProtocolVersion(extra, targetServer);
+    const rawName = request.params.name;
+    const canonicalName = resolveCanonicalToolName(rawName);
+    const data = await invoke(rawName, request.params.arguments || {}, callerRequestId, meta);
     if (!bootstrap || !bootstrap.secret) {
       bootstrap = getBootstrap();
     }
@@ -5893,17 +6010,30 @@ async function runCallTool(request, extra, meta) {
     // receipt yet. Surface it as a typed non-error result carrying the identity
     // required to join (re-issue with the same idempotencyKey).
     if (data && typeof data === 'object' && data._type === 'PENDING_CLEANUP') {
-      return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+      return attachStructuredContent(
+        { content: [{ type: 'text', text: JSON.stringify(data) }] },
+        data,
+        protocolVersion
+      );
     }
     // For stat tools, directly return raw ArtifactRef metadata without hydration
     const isStat = canonicalName === 'anti.artifact.stat' ||
       canonicalName === 'artifact.stat' ||
       canonicalName === 'artifact_stat';
     if (isStat) {
-      return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+      return attachStructuredContent(
+        { content: [{ type: 'text', text: JSON.stringify(data) }] },
+        data,
+        protocolVersion
+      );
     }
     if (isEvaluateTool(canonicalName)) {
-      return { content: [{ type: 'text', text: JSON.stringify(wrapEvaluateResult(data)) }] };
+      const wrapped = wrapEvaluateResult(data);
+      return attachStructuredContent(
+        { content: [{ type: 'text', text: JSON.stringify(wrapped) }] },
+        wrapped,
+        protocolVersion
+      );
     }
 
     // Screenshot capabilities return an evidence envelope ({ok, artifactRef,
@@ -5925,21 +6055,26 @@ async function runCallTool(request, extra, meta) {
       if (isImage) {
         const wantsInline = request.params?.arguments?.inline !== false;
         const metadata = imageArtifactMetadata(ref, data);
-        const metadataText = JSON.stringify(metadata, null, 2);
+        const metadataText = JSON.stringify(metadata);
 
         if (!wantsInline) {
-          return {
-            content: [
-              {
-                type: 'text',
-                text: metadataText,
-              },
-            ],
-          };
+          return attachStructuredContent(
+            {
+              content: [
+                {
+                  type: 'text',
+                  text: metadataText,
+                },
+              ],
+            },
+            metadata,
+            protocolVersion
+          );
         }
 
         const artifactPayload = await fetchArtifactBinary(bootstrap, ref.id);
-        return resolveImageArtifactResponse(ref, artifactPayload, metadataText);
+        const imageResp = resolveImageArtifactResponse(ref, artifactPayload, metadataText);
+        return imageResp.isError ? imageResp : attachStructuredContent(imageResp, metadata, protocolVersion);
       }
 
       // If text artifact exceeds 64 KiB, return ArtifactRef metadata to prevent stdio pipe saturation
@@ -5947,43 +6082,53 @@ async function runCallTool(request, extra, meta) {
         ? ref.byteLength
         : (typeof ref.bytes === 'number' ? ref.bytes : (typeof data.byteLength === 'number' ? data.byteLength : null));
       if (byteSize !== null && byteSize >= 65536) {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                _type: 'ArtifactRef',
-                id: ref.id,
-                byteLength: byteSize,
-                sha256: ref.sha256 || data.sha256,
-                mime: ref.mime || data.mime || 'text/plain',
-                message: 'Large payload (>=64KB) preserved as ArtifactRef to prevent stdio buffer saturation. Read via artifact.read or HTTP endpoint.',
-              }, null, 2),
-            },
-          ],
+        const refPayload = {
+          _type: 'ArtifactRef',
+          id: ref.id,
+          byteLength: byteSize,
+          sha256: ref.sha256 || data.sha256,
+          mime: ref.mime || data.mime || 'text/plain',
+          message: 'Large payload (>=64KB) preserved as ArtifactRef to prevent stdio buffer saturation. Read via artifact.read or HTTP endpoint.',
         };
+        return attachStructuredContent(
+          {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(refPayload),
+              },
+            ],
+          },
+          refPayload,
+          protocolVersion
+        );
       }
 
-      // Small text artifact (<64KB)
-      const artifactPayload = await fetchArtifactBinary(bootstrap, ref.id);
-      const textContent = Buffer.from(artifactPayload.data, 'base64').toString('utf8');
-      if (textContent.length >= 65536) {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                _type: 'ArtifactRef',
-                id: ref.id,
-                byteLength: textContent.length,
-                sha256: ref.sha256 || data.sha256,
-                mime: ref.mime || data.mime || 'text/plain',
-                message: 'Large payload (>=64KB) preserved as ArtifactRef to prevent stdio buffer saturation. Read via artifact.read or HTTP endpoint.',
-              }, null, 2),
-            },
-          ],
+      // Small text artifact (<64KB): decode UTF-8 directly from raw Buffer (no base64 round-trip)
+      const artifactPayload = await fetchArtifactBuffer(bootstrap, ref.id);
+      if (artifactPayload.buffer.length >= 65536) {
+        const refPayload = {
+          _type: 'ArtifactRef',
+          id: ref.id,
+          byteLength: artifactPayload.buffer.length,
+          sha256: ref.sha256 || data.sha256,
+          mime: ref.mime || data.mime || 'text/plain',
+          message: 'Large payload (>=64KB) preserved as ArtifactRef to prevent stdio buffer saturation. Read via artifact.read or HTTP endpoint.',
         };
+        return attachStructuredContent(
+          {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(refPayload),
+              },
+            ],
+          },
+          refPayload,
+          protocolVersion
+        );
       }
+      const textContent = artifactPayload.buffer.toString('utf8');
       return { content: [{ type: 'text', text: textContent }] };
     }
 
@@ -5991,10 +6136,12 @@ async function runCallTool(request, extra, meta) {
       throw new Error(JSON.stringify({ code: 'CAPABILITY_ERROR', message: 'Expected ArtifactRef metadata from screenshot capability' }));
     }
 
-    return {
-      ...(actionOutcomeFailed(canonicalName, data) ? { isError: true } : {}),
+    const failed = actionOutcomeFailed(canonicalName, data);
+    const response = {
+      ...(failed ? { isError: true } : {}),
       content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data) }],
     };
+    return failed ? response : attachStructuredContent(response, data, protocolVersion);
   } catch (error) {
     return { isError: true, content: [{ type: 'text', text: failureText(error) }] };
   }
@@ -6130,7 +6277,10 @@ if (require.main === module) {
 module.exports = {
   resolveImageArtifactResponse,
   imageArtifactMetadata,
+  fetchArtifactBuffer,
   fetchArtifactBinary,
+  HTTP_KEEP_ALIVE_AGENT,
+  HTTPS_KEEP_ALIVE_AGENT,
   definitions,
   CAPABILITY_MAP,
   annotateCatalogueMiss,
@@ -6150,6 +6300,7 @@ module.exports = {
   isQuickRetryClose,
   definitiveRefusalCode,
   callTool,
+  supportsStructuredContent,
   READ_SAFE_CAPABILITIES,
   IDEMPOTENT_REPLAY_CAPABILITIES,
   isReplaySafeAcrossAttachment,
@@ -6157,6 +6308,8 @@ module.exports = {
   recordClientFailure,
   bridgeClientFailuresPath,
   listTools,
+  setToolProfile,
+  getActiveToolProfile,
   DEPRECATED_TOOL_ALIASES,
   resolveDeprecatedToolAlias,
   resolveCanonicalToolName,
@@ -6530,6 +6683,8 @@ function shutdown() {
   if (server) {
     try { server.close(); } catch {}
   }
+  try { HTTP_KEEP_ALIVE_AGENT.destroy(); } catch {}
+  try { HTTPS_KEEP_ALIVE_AGENT.destroy(); } catch {}
 }
 
 process.stdin.on('close', shutdown);

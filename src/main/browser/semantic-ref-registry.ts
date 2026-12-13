@@ -14,12 +14,17 @@ import {
   validateTargetVersions,
   formatSemanticSnapshot,
   formatSemanticSnapshotPrompt,
+  formatSemanticSnapshotDiffPrompt,
+  formatElementState,
   validateRawDescriptor,
   RawElementDescriptor,
   SemanticElementDescriptor,
   SemanticSnapshotRecord,
   StorefrontMetadata,
   ElementGlobalRect,
+  SnapshotFormatOptions,
+  SnapshotDiffSummary,
+  DEFAULT_SNAPSHOT_CACHE_TTL_MS,
   MAX_SNAPSHOT_DESCRIPTORS,
   MAX_TOTAL_SERIALIZED_BYTES,
 } from './semantic-ref-types';
@@ -41,6 +46,8 @@ export interface PublishSnapshotParams {
   sequence: number;
   nonce: string;
   rawDescriptors: RawElementDescriptor[];
+  mutationRevision?: number;
+  formatOptions?: SnapshotFormatOptions;
 }
 
 export interface SnapshotPublishResult {
@@ -48,6 +55,7 @@ export interface SnapshotPublishResult {
   formattedText: string;
   count: number;
   refs: string[];
+  diffSummary?: SnapshotDiffSummary;
 }
 
 export interface FindSnapshotParams {
@@ -265,6 +273,7 @@ export class SemanticRefRegistry {
         type: raw.type,
         id: raw.id,
         metadata: raw.metadata,
+        ...(raw.state ? { state: raw.state } : {}),
         ref: refToken,
         refIndex: allocatedRefIndex,
         documentUrl: params.documentUrl.trim(),
@@ -277,7 +286,7 @@ export class SemanticRefRegistry {
       refs.push(refToken);
     }
 
-    const formattedText = formatSemanticSnapshotPrompt(descriptorsList);
+    const canonicalFormattedText = formatSemanticSnapshotPrompt(descriptorsList);
     const snapshotId = `snap-${crypto.randomUUID()}`;
     const record: SemanticSnapshotRecord = {
       targetKey,
@@ -290,17 +299,52 @@ export class SemanticRefRegistry {
       sequence: params.sequence,
       nonce: validNonce,
       createdAt: this.clock(),
+      ...(params.mutationRevision !== undefined ? { mutationRevision: params.mutationRevision } : {}),
       descriptors: descriptorsMap,
-      formattedText,
+      formattedText: canonicalFormattedText,
     };
     this.pendingCollections.delete(targetKey);
     const existingList = this.records.get(targetKey) || [];
+    const previousRecord = existingList[0];
     // Prepend new record (immutable newest first) and keep at most 2 published generations per exact target
     const updatedList = [record, ...existingList].slice(0, 2);
     this.records.set(targetKey, updatedList);
+
+    const fmtOpts = params.formatOptions;
+    if (fmtOpts?.diff === true) {
+      const sameDocPrev =
+        previousRecord &&
+        previousRecord.documentUrl === record.documentUrl &&
+        previousRecord.documentGeneration === record.documentGeneration
+          ? previousRecord
+          : undefined;
+      const prevList = sameDocPrev ? Array.from(sameDocPrev.descriptors.values()) : null;
+      const diffRes = formatSemanticSnapshotDiffPrompt(descriptorsList, prevList, {
+        compact: fmtOpts.compact,
+        maxItems: fmtOpts.maxItems,
+        baseSnapshotId: sameDocPrev?.snapshotId,
+      });
+      return {
+        snapshotId,
+        formattedText: diffRes.formattedText,
+        count: descriptorsList.length,
+        refs,
+        diffSummary: diffRes.summary,
+      };
+    }
+
+    if (fmtOpts?.compact === true || fmtOpts?.maxItems !== undefined) {
+      return {
+        snapshotId,
+        formattedText: formatSemanticSnapshotPrompt(descriptorsList, fmtOpts),
+        count: descriptorsList.length,
+        refs,
+      };
+    }
+
     return {
       snapshotId,
-      formattedText,
+      formattedText: canonicalFormattedText,
       count: descriptorsList.length,
       refs,
     };
@@ -439,6 +483,88 @@ export class SemanticRefRegistry {
     return recordList && recordList.length > 0 ? recordList[0] : undefined;
   }
 
+  public getPreviousRecord(target: TargetIdentifier): SemanticSnapshotRecord | undefined {
+    if (this.isDisposed) return undefined;
+    this.pruneExpiredRecords();
+    const targetKey = makeTargetKey(target.tabId, target.paneId);
+    const recordList = this.records.get(targetKey);
+    return recordList && recordList.length > 1 ? recordList[1] : undefined;
+  }
+
+  /**
+   * Short-TTL cache lookup: returns the newest snapshot record if it was captured within `ttlMs`
+   * and matches the live epoch, document generation, URL, and mutation revision (and `forceFresh` is not set).
+   */
+  public getReusableRecord(
+    target: TargetIdentifier & { mutationRevision?: number; forceFresh?: boolean },
+    ttlMs: number = DEFAULT_SNAPSHOT_CACHE_TTL_MS
+  ): SemanticSnapshotRecord | undefined {
+    if (this.isDisposed || target.forceFresh === true || ttlMs <= 0) return undefined;
+    this.pruneExpiredRecords();
+    const targetKey = makeTargetKey(target.tabId, target.paneId);
+    const recordList = this.records.get(targetKey);
+    const rec = recordList && recordList.length > 0 ? recordList[0] : undefined;
+    if (!rec) return undefined;
+    if (this.clock() - rec.createdAt > ttlMs) return undefined;
+    if (typeof target.browserEpoch === 'number' && rec.browserEpoch !== target.browserEpoch) return undefined;
+    if (typeof target.documentGeneration === 'number' && rec.documentGeneration !== target.documentGeneration) return undefined;
+    if (typeof target.documentUrl === 'string' && target.documentUrl.trim() && rec.documentUrl !== target.documentUrl.trim()) {
+      return undefined;
+    }
+    if (target.mutationRevision !== undefined && rec.mutationRevision !== target.mutationRevision) {
+      return undefined;
+    }
+    return rec;
+  }
+
+  public formatSnapshotView(
+    target: TargetIdentifier,
+    options?: SnapshotFormatOptions
+  ): { formattedText: string; snapshotId: string; count: number; diffSummary?: SnapshotDiffSummary } | null {
+    if (this.isDisposed) return null;
+    this.pruneExpiredRecords();
+    const targetKey = makeTargetKey(target.tabId, target.paneId);
+    const recordList = this.records.get(targetKey);
+    if (!recordList || recordList.length === 0) return null;
+    const current = recordList[0]!;
+    const currentList = Array.from(current.descriptors.values());
+
+    if (options?.diff === true) {
+      const prev = recordList[1];
+      const sameDocPrev =
+        prev &&
+        prev.documentUrl === current.documentUrl &&
+        prev.documentGeneration === current.documentGeneration
+          ? prev
+          : undefined;
+      const diffRes = formatSemanticSnapshotDiffPrompt(
+        currentList,
+        sameDocPrev ? Array.from(sameDocPrev.descriptors.values()) : null,
+        { compact: options.compact, maxItems: options.maxItems, baseSnapshotId: sameDocPrev?.snapshotId }
+      );
+      return {
+        formattedText: diffRes.formattedText,
+        snapshotId: current.snapshotId,
+        count: currentList.length,
+        diffSummary: diffRes.summary,
+      };
+    }
+
+    if (options?.compact === true || options?.maxItems !== undefined) {
+      return {
+        formattedText: formatSemanticSnapshotPrompt(currentList, options),
+        snapshotId: current.snapshotId,
+        count: currentList.length,
+      };
+    }
+
+    return {
+      formattedText: current.formattedText,
+      snapshotId: current.snapshotId,
+      count: currentList.length,
+    };
+  }
+
   public findInSnapshot(params: FindSnapshotParams): SnapshotFindResult {
     if (this.isDisposed) {
       throw new CapabilityError('RUNTIME_DRAINING', 'SemanticRefRegistry has been disposed');
@@ -530,6 +656,10 @@ export class SemanticRefRegistry {
         if (desc.metadata?.framePath) metaParts.push(`frame: "${desc.metadata.framePath}"`);
         if (metaParts.length > 0) {
           snippet += ` (${metaParts.join(', ')})`;
+        }
+        const stateStr = formatElementState(desc.state);
+        if (stateStr) {
+          snippet += ` ${stateStr}`;
         }
 
         matches.push({

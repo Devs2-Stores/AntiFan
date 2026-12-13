@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { TabDevToolsHost, type TabDevToolsContext } from '../../src/main/browser/tab-devtools-host';
-import { CapabilityError, PERSONAL_OWNER_LOCK_CODE, PERSONAL_OWNER_PROJECT_ID } from '../../src/shared/control-plane-contracts';
+import { CapabilityError } from '../../src/shared/control-plane-contracts';
 
 const RUNTIME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-tabdevtools-destroyed-'));
 process.env.ANTIFAN_RUNTIME_DIR = RUNTIME_DIR;
@@ -151,7 +151,6 @@ function createHostContext(options: {
   projectId?: string;
   partition?: string;
   cdpDrainSelfCleanMs?: number;
-  isPersonalOwnerWebContents?: (wc: Electron.WebContents) => boolean;
 }): TabDevToolsContext {
   const tabId = options.tabId ?? 'tab-1';
   const record = {
@@ -179,7 +178,6 @@ function createHostContext(options: {
     createTab: () => 'tab-new',
     withTabAgentWorking: async <T>(_id: string, action: () => Promise<T>) => action(),
     cdpDrainSelfCleanMs: options.cdpDrainSelfCleanMs,
-    isPersonalOwnerWebContents: options.isPersonalOwnerWebContents,
   };
 }
 
@@ -247,7 +245,7 @@ describe('TabDevToolsHost destroyed WebContents & fail-closed guards', () => {
     }
   });
 
-  it('3. isPersonalOwnerWebContents fails closed on destroyed/throwing WebContents while preserving normal and personal-owner behavior', async () => {
+  it('3. destroyed WebContents fails closed while live WebContents re-arms across debugger detach', async () => {
     // 3a. Already destroyed WebContents: armJsDialogs is a clean no-op, sendCdpCommand rejects cleanly (not TypeError).
     const destroyedHarness = createDestroyableWebContents({ id: 103 });
     destroyedHarness.destroy();
@@ -263,62 +261,7 @@ describe('TabDevToolsHost destroyed WebContents & fail-closed guards', () => {
       hostA.dispose();
     }
 
-    // 3b. Race: isDestroyed() === false, wc.session throws `Object has been destroyed` -> fail-closed FOR_ME_LOCKED, no attach.
-    const racingSessionHarness = createDestroyableWebContents({ id: 104 });
-    racingSessionHarness.setSessionThrows(true);
-    const hostB = new TabDevToolsHost(createHostContext({ wc: racingSessionHarness.wc }));
-    try {
-      assert.doesNotThrow(() => hostB.armJsDialogs(racingSessionHarness.wc));
-      assert.strictEqual(racingSessionHarness.attachCount(), 0);
-      await assert.rejects(
-        hostB.sendCdpCommand(racingSessionHarness.wc, 'Runtime.evaluate', { expression: '1' }),
-        (err: unknown) => err instanceof CapabilityError && err.code === 'POLICY_DENIED' && err.details?.reasonCode === PERSONAL_OWNER_LOCK_CODE
-      );
-      assert.strictEqual(racingSessionHarness.attachCount(), 0);
-    } finally {
-      hostB.dispose();
-    }
-
-    // 3c. ctx.isPersonalOwnerWebContents throws `Object has been destroyed` -> fail-closed FOR_ME_LOCKED.
-    const racingCtxHarness = createDestroyableWebContents({ id: 105 });
-    const hostC = new TabDevToolsHost(createHostContext({
-      wc: racingCtxHarness.wc,
-      isPersonalOwnerWebContents: () => {
-        throw destroyedError();
-      },
-    }));
-    try {
-      assert.doesNotThrow(() => hostC.armJsDialogs(racingCtxHarness.wc));
-      assert.strictEqual(racingCtxHarness.attachCount(), 0);
-      await assert.rejects(
-        hostC.sendCdpCommand(racingCtxHarness.wc, 'Runtime.evaluate', { expression: '1' }),
-        (err: unknown) => err instanceof CapabilityError && err.code === 'POLICY_DENIED' && err.details?.reasonCode === PERSONAL_OWNER_LOCK_CODE
-      );
-    } finally {
-      hostC.dispose();
-    }
-
-    // 3d. Live personal-owner tab remains strictly blocked (no regression).
-    const personalHarness = createDestroyableWebContents({
-      id: 106,
-      session: { getStoragePath: () => 'E:\\Work\\.antifan-data\\Partitions\\for-me-owner' },
-    });
-    const hostD = new TabDevToolsHost(createHostContext({
-      wc: personalHarness.wc,
-      projectId: PERSONAL_OWNER_PROJECT_ID,
-    }));
-    try {
-      hostD.armJsDialogs(personalHarness.wc);
-      assert.strictEqual(personalHarness.attachCount(), 0);
-      await assert.rejects(
-        hostD.sendCdpCommand(personalHarness.wc, 'Runtime.evaluate', { expression: '1' }),
-        (err: unknown) => err instanceof CapabilityError && err.code === 'POLICY_DENIED' && err.details?.reasonCode === PERSONAL_OWNER_LOCK_CODE
-      );
-    } finally {
-      hostD.dispose();
-    }
-
-    // 3e. Live normal tab still re-arms cleanly across debugger detach (no regression).
+    // 3b. Live normal tab still re-arms cleanly across debugger detach (no regression).
     const liveHarness = createDestroyableWebContents({ id: 107 });
     const hostE = new TabDevToolsHost(createHostContext({ wc: liveHarness.wc }));
     try {
@@ -326,7 +269,7 @@ describe('TabDevToolsHost destroyed WebContents & fail-closed guards', () => {
       assert.strictEqual(liveHarness.attachCount(), 1);
       liveHarness.emitDetach('canceled_by_user');
       await nextImmediate();
-      assert.strictEqual(liveHarness.attachCount(), 2, 'live non-personal tab should still re-arm after detach');
+      assert.strictEqual(liveHarness.attachCount(), 2, 'live tab should still re-arm after detach');
     } finally {
       hostE.dispose();
     }

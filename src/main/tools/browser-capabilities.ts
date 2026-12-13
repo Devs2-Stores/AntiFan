@@ -9,7 +9,6 @@ import { BrowserControlPort, BrowserWaitCondition, BrowserWaitParams, buildRefLo
 import { LIST_TAB_FIELDS, isLocalFileNavigationUrl, isLocalDocumentTarget, type BrowserWaitResult, type CheckedEvalResult } from './browser-control-port';
 import { CapabilityCatalogue } from './capability-catalogue';
 import { resolveCallerWorkspaceRoot } from './file-capabilities';
-import { assertPathNotPersonalOwner } from '../security/personal-owner-lock';
 import { PlatformDetector } from '../qa/scanners/platform-detector';
 import { loadOrBootstrapBaseline, evaluateSettingsRatchet, type SettingsFinding } from '../qa/settings-ratchet';
 import { LiquidErrorScanner } from '../qa/scanners/liquid-error-scanner';
@@ -64,6 +63,7 @@ import { ReceiptStore } from '../session/receipt-store';
 import { VerificationCircuitBreaker } from '../verification/circuit-breaker';
 import { DEADLINES } from '../../shared/deadline-chain';
 import { DEFAULT_SWEEP_BREAKPOINTS } from '../browser/sweep-viewports';
+import { transformFormattedSnapshot } from '../browser/semantic-ref-types';
 
 /** Time the platform grants a cancelled QA run to tear down after its policy timeout; the run lock outlives the policy by this much. */
 const QA_RUN_LOCK_GRACE_MS = 30_000;
@@ -669,9 +669,12 @@ interface AgentTypeParams {
   clear?: boolean;
   trusted?: boolean;
   force?: boolean;
+  actionTimeoutMs?: number;
   tabId?: string;
   paneId?: 'desktop' | 'mobile';
 }
+
+const ACTION_TIMEOUT_PROPERTY = { type: 'number', description: 'Actionability auto-wait timeout in ms (200-10000, default 1500)' };
 
 function agentTypeInputSchema(): Record<string, unknown> {
   return {
@@ -687,6 +690,7 @@ function agentTypeInputSchema(): Record<string, unknown> {
       clear: { type: 'boolean', description: 'Select the field content and delete it before typing; with clear:true and no text (or text:"") the field is only emptied' },
       trusted: { type: 'boolean' },
       force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' },
+      actionTimeoutMs: ACTION_TIMEOUT_PROPERTY,
       x: { type: 'number', description: 'Type into the element at this viewport point: a trusted click lands there first and the text goes to the field it focuses. Requires y; cannot be combined with ref/selector/locator' },
       y: { type: 'number', description: 'Vertical CSS pixel of the point for x' },
       tabId: { type: 'string' },
@@ -722,6 +726,7 @@ function agentClickInputSchema(): Record<string, unknown> {
       x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' },
       trusted: { type: 'boolean' },
       force: FORCE_PROPERTY,
+      actionTimeoutMs: ACTION_TIMEOUT_PROPERTY,
       ...expectNavigationProperties(),
       tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] },
     },
@@ -736,6 +741,7 @@ function agentHoverInputSchema(): Record<string, unknown> {
       selector: { type: 'string' }, ref: { type: 'string' }, locator: locatorSchema(),
       x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' },
       force: FORCE_PROPERTY,
+      actionTimeoutMs: ACTION_TIMEOUT_PROPERTY,
       ...expectNavigationProperties(),
       tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] },
     },
@@ -806,6 +812,7 @@ interface SetControlParams {
   state?: boolean | string;
   trusted?: boolean;
   force?: boolean;
+  actionTimeoutMs?: number;
   tabId?: string;
   paneId?: 'desktop' | 'mobile';
 }
@@ -820,6 +827,7 @@ function setControlInputSchema(): Record<string, unknown> {
       state: { description: 'Desired state: true/false or "on"/"off", "true"/"false", "checked"/"unchecked", "yes"/"no", "1"/"0", "selected", "pressed"', anyOf: [{ type: 'boolean' }, { type: 'string' }] },
       trusted: { type: 'boolean' },
       force: FORCE_PROPERTY,
+      actionTimeoutMs: ACTION_TIMEOUT_PROPERTY,
       tabId: { type: 'string' },
       paneId: { type: 'string', enum: ['desktop', 'mobile'] },
     },
@@ -1086,7 +1094,7 @@ export function resolveFrameSelector(params: FrameSelectorParams): string | { fr
   return { selector: params.frameSelector };
 }
 
-const SEQUENCE_ACTION_TYPES = ['navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'screenshot', 'snapshot'];
+const SEQUENCE_ACTION_TYPES = ['navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'waitCondition', 'setControl', 'screenshot', 'snapshot'];
 
 /** Semantic element locator accepted wherever a ref or selector is: at least one of role, name or text is required. */
 function locatorSchema(): Record<string, unknown> {
@@ -1130,14 +1138,28 @@ function sequenceStepsSchema(description?: string): Record<string, unknown> {
         y: { type: 'number' },
         text: { type: 'string' },
         clear: { type: 'boolean' },
+        trusted: { type: 'boolean' },
+        force: FORCE_PROPERTY,
+        actionTimeoutMs: ACTION_TIMEOUT_PROPERTY,
+        state: { anyOf: [{ type: 'boolean' }, { type: 'string' }] },
+        checked: { anyOf: [{ type: 'boolean' }, { type: 'string' }] },
+        selected: { anyOf: [{ type: 'boolean' }, { type: 'string' }] },
+        value: { anyOf: [{ type: 'string' }, { type: 'number' }] },
         deltaY: { type: 'number' },
         key: { type: 'string' },
         modifiers: { type: 'array', items: { type: 'string' } },
         waitMs: { type: 'number', description: 'Pause length for wait steps (1-10000 ms, default 100)' },
-        timeoutMs: { type: 'number', description: 'Navigation budget for navigate steps in milliseconds (1000-60000, default 10000)' },
+        timeoutMs: { type: 'number', description: 'Timeout in ms (navigate: 1000-60000 def 10000; waitCondition: 50-15000 def 3000)' },
+        urlIncludes: { type: 'string', description: 'waitCondition: substring the live URL must include' },
+        textIncludes: { type: 'string', description: 'waitCondition: substring the page text must include' },
         settleMs: { type: 'number' },
         format: { type: 'string', enum: ['jpeg', 'png'] },
         quality: { type: 'number' },
+        maxWidth: { type: 'number' },
+        compact: { type: 'boolean', description: 'snapshot: compact grouped format' },
+        diff: { type: 'boolean', description: 'snapshot: diff against previous snapshot' },
+        maxItems: { type: 'number', description: 'snapshot: max items to include' },
+        viewportOnly: { type: 'boolean', description: 'snapshot: limit to visible viewport elements' },
       },
       anyOf: [{ required: ['type'] }, { required: ['action'] }],
     },
@@ -1728,7 +1750,6 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const resolvedTarget = path.isAbsolute(params.expressionFile)
       ? params.expressionFile
       : path.resolve(rootPath, params.expressionFile);
-    assertPathNotPersonalOwner(resolvedTarget);
     let safePath = confineWorkspaceRoot(resolvedTarget, rootPath);
     // `confineWorkspaceRoot` falls back to the root itself when the candidate
     // escapes it, and a directory is not an expression source either way.
@@ -1871,7 +1892,6 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const resolvedTarget = path.isAbsolute(requested)
       ? requested
       : path.resolve(rootPath, requested);
-    assertPathNotPersonalOwner(resolvedTarget);
     const safePath = confineWorkspaceRoot(resolvedTarget, rootPath);
     // `confineWorkspaceRoot` falls back to the root itself when the candidate
     // escapes it. Writing there is never the caller's intent and a directory
@@ -2065,10 +2085,22 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive' }),
-    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: browser.screenshot is viewport-only; use anti.screenshot.full_page' }, saveTo: SAVE_TO_PROPERTY } },
-    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; saveTo?: string }, context) => {
+    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, maxWidth: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: browser.screenshot is viewport-only; use anti.screenshot.full_page' }, skipQuiescence: { type: 'boolean', description: 'Best-effort viewport capture of a dynamic page, not settled QA evidence' }, saveTo: SAVE_TO_PROPERTY } },
+    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number; fullPage?: boolean; skipQuiescence?: boolean; saveTo?: string }, context) => {
       assertViewportOnlyScreenshot('browser.screenshot', params.fullPage);
-      return captureWithSaveTo(() => browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, { format: params.format, quality: params.quality, fullPage: false }), params.saveTo, context);
+      return captureWithSaveTo(
+        () =>
+          browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, {
+            format: params.format,
+            quality: params.quality,
+            fullPage: false,
+            ...(params.maxWidth !== undefined ? { maxWidth: params.maxWidth } : {}),
+            ...(params.skipQuiescence === true ? { skipQuiescence: true } : {}),
+            ...(params.saveTo !== undefined ? { saveTo: params.saveTo } : {}),
+          }),
+        params.saveTo,
+        context
+      );
     },
   });
   catalogue.register({
@@ -2226,7 +2258,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentClickInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -2344,7 +2376,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentHoverInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -2367,14 +2399,55 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     execute: (params: { tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClear(params, context.browserTarget),
   });
 
+  const snapshotDiffCache = new Map<string, string>();
+  const executeAgentSnapshot = async (
+    params: {
+      tabId?: string;
+      paneId?: 'desktop' | 'mobile';
+      selector?: string;
+      viewportOnly?: boolean;
+      diff?: boolean;
+      compact?: boolean;
+      maxItems?: number;
+    },
+    context: CapabilityRequestContext
+  ) => {
+    const raw = await browser.agentSnapshot(params, context.browserTarget);
+    const cacheKey = `${params.tabId || context.browserTarget?.tabId || 'default'}:${params.paneId || 'desktop'}:${params.selector || ''}:${params.viewportOnly ? '1' : '0'}`;
+    const prevSnapshot = snapshotDiffCache.get(cacheKey);
+    if (raw?.snapshot) {
+      if (snapshotDiffCache.has(cacheKey)) snapshotDiffCache.delete(cacheKey);
+      snapshotDiffCache.set(cacheKey, raw.snapshot);
+      if (snapshotDiffCache.size > 64) {
+        const oldestKey = snapshotDiffCache.keys().next().value;
+        if (oldestKey !== undefined) snapshotDiffCache.delete(oldestKey);
+      }
+    }
+    if (params.diff !== true && params.compact !== true && params.maxItems === undefined) {
+      return raw;
+    }
+    const transformed = transformFormattedSnapshot(raw.snapshot, prevSnapshot, {
+      diff: params.diff,
+      compact: params.compact,
+      maxItems: params.maxItems,
+    });
+    return {
+      snapshot: transformed.formattedText,
+      ...(transformed.diffSummary ? { diffBase: transformed.diffSummary.diffBase, diffSummary: transformed.diffSummary } : {}),
+      ...(transformed.compacted ? { compacted: true } : {}),
+      totalCount: transformed.totalCount,
+      emittedCount: transformed.emittedCount,
+    };
+  };
+
   catalogue.register({
     name: 'browser.agent-snapshot',
-    description: 'Capture agent visual snapshot tree (supports selector and viewportOnly filtering)',
+    description: 'Capture agent visual snapshot tree (supports selector, viewportOnly, diff, compact, maxItems)',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive' }),
-    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' } } },
-    execute: (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; selector?: string; viewportOnly?: boolean }, context) => browser.agentSnapshot(params, context.browserTarget),
+    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' }, diff: { type: 'boolean' }, compact: { type: 'boolean' }, maxItems: { type: 'number' } } },
+    execute: (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; selector?: string; viewportOnly?: boolean; diff?: boolean; compact?: boolean; maxItems?: number }, context) => executeAgentSnapshot(params, context),
   });
   catalogue.register({
     name: 'browser.find',
@@ -2408,7 +2481,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   });
   catalogue.register({
     name: 'browser.agent-sequence',
-    description: 'Execute an atomic multi-step action sequence (navigate, click, type, scroll, hover, pressKey, wait, screenshot, snapshot) in 1 roundtrip with auto-wait and navigation guards',
+    description: 'Execute an atomic multi-step action sequence (navigate, click, type, scroll, hover, pressKey, wait, waitCondition, setControl, screenshot, snapshot) in 1 roundtrip with auto-wait and navigation guards',
     risk: 'write',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
@@ -2467,12 +2540,12 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
 
   catalogue.register({
     name: 'anti.inspect.snapshot',
-    description: 'Capture an accessible semantic snapshot of elements indexed with monotonic @e1..@eN references (supports selector and viewportOnly filtering)',
+    description: 'Capture an accessible semantic snapshot of elements indexed with monotonic @e1..@eN references (supports selector, viewportOnly, diff, compact, maxItems)',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive' }),
-    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' } } },
-    execute: (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; selector?: string; viewportOnly?: boolean }, context) => browser.agentSnapshot(params, context.browserTarget),
+    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' }, diff: { type: 'boolean' }, compact: { type: 'boolean' }, maxItems: { type: 'number' } } },
+    execute: (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; selector?: string; viewportOnly?: boolean; diff?: boolean; compact?: boolean; maxItems?: number }, context) => executeAgentSnapshot(params, context),
   });
   catalogue.register({
     name: 'anti.inspect.find',
@@ -2936,10 +3009,22 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive' }),
-    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: antifan_screenshot is viewport-only; use anti.screenshot.full_page' }, saveTo: SAVE_TO_PROPERTY } },
-    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; saveTo?: string }, context) => {
+    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, maxWidth: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: antifan_screenshot is viewport-only; use anti.screenshot.full_page' }, skipQuiescence: { type: 'boolean', description: 'Best-effort viewport capture of a dynamic page, not settled QA evidence' }, saveTo: SAVE_TO_PROPERTY } },
+    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number; fullPage?: boolean; skipQuiescence?: boolean; saveTo?: string }, context) => {
       assertViewportOnlyScreenshot('antifan_screenshot', params.fullPage);
-      return captureWithSaveTo(() => browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, { format: params.format, quality: params.quality, fullPage: false }), params.saveTo, context);
+      return captureWithSaveTo(
+        () =>
+          browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, {
+            format: params.format,
+            quality: params.quality,
+            fullPage: false,
+            ...(params.maxWidth !== undefined ? { maxWidth: params.maxWidth } : {}),
+            ...(params.skipQuiescence === true ? { skipQuiescence: true } : {}),
+            ...(params.saveTo !== undefined ? { saveTo: params.saveTo } : {}),
+          }),
+        params.saveTo,
+        context
+      );
     },
   });
 
@@ -3001,7 +3086,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentClickInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -3061,7 +3146,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentHoverInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -4553,10 +4638,22 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       timeoutMs: VIEWPORT_CAPTURE_EXECUTION_BUDGET_MS + VIEWPORT_CAPTURE_CANCELLATION_ACK_MS,
       cancellationAckTimeoutMs: VIEWPORT_CAPTURE_CANCELLATION_ACK_MS,
     }),
-    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: anti.screenshot.viewport is viewport-only; use anti.screenshot.full_page' }, inline: { type: 'boolean', description: 'When false, returns only artifact metadata and file path without base64 image data' }, saveTo: SAVE_TO_PROPERTY } },
-    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; inline?: boolean; saveTo?: string }, context) => {
+    inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, maxWidth: { type: 'number' }, fullPage: { type: 'boolean', description: 'Rejected: anti.screenshot.viewport is viewport-only; use anti.screenshot.full_page' }, inline: { type: 'boolean', description: 'When false, returns only artifact metadata and file path without base64 image data' }, skipQuiescence: { type: 'boolean', description: 'Best-effort viewport capture of a dynamic page, not settled QA evidence' }, saveTo: SAVE_TO_PROPERTY } },
+    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number; fullPage?: boolean; inline?: boolean; skipQuiescence?: boolean; saveTo?: string }, context) => {
       assertViewportOnlyScreenshot('anti.screenshot.viewport', params.fullPage);
-      return captureWithSaveTo(() => browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, { format: params.format || 'jpeg', quality: params.quality ?? 85, fullPage: false }), params.saveTo, context);
+      return captureWithSaveTo(
+        () =>
+          browser.screenshot(context.browserTarget as BrowserTarget, context.runId || 'run-unbound', context.attemptId || 'attempt-unbound', params.tabId, params.paneId, {
+            format: params.format,
+            quality: params.quality,
+            fullPage: false,
+            ...(params.maxWidth !== undefined ? { maxWidth: params.maxWidth } : {}),
+            ...(params.skipQuiescence === true ? { skipQuiescence: true } : {}),
+            ...(params.saveTo !== undefined ? { saveTo: params.saveTo } : {}),
+          }),
+        params.saveTo,
+        context
+      );
     },
   });
 
@@ -4580,6 +4677,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         paneId: { type: 'string', enum: ['desktop', 'mobile'] },
         format: { type: 'string', enum: ['png', 'jpeg'], description: 'png (default <= 8000 device px, or whenever saveTo ends in .png) or jpeg; pages > 8000 device px default to JPEG 85 unless format:"png" is set, and very tall pages are tiled and stitched' },
         quality: { type: 'number', description: 'JPEG quality 1-100 (default 85); ignored for png' },
+        maxWidth: { type: 'number', description: 'Optional max output width in pixels (320-3840) for downscaling' },
         leaseToken: { type: 'string', description: 'Evidence-run artifact lease token from artifact.preflight; required while the run holds an exclusive lease' },
         expectedUrl: { type: 'string', description: 'Expected route URL for route identity gate assertion' },
         materializeDataSrc: { type: 'boolean', description: 'Swap lazy data-src/data-srcset into live sources before capture, for loaders that only swap on user interaction (default false: such images fail the imagesSettled gate with CAPTURE_NOT_READY)' },
@@ -4587,7 +4685,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         saveTo: SAVE_TO_PROPERTY,
       },
     },
-    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; leaseToken?: string; expectedUrl?: string; materializeDataSrc?: boolean; inline?: boolean; saveTo?: string }, context) => {
+    execute: async (params: { tabId?: string; paneId?: 'desktop' | 'mobile'; format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number; leaseToken?: string; expectedUrl?: string; materializeDataSrc?: boolean; inline?: boolean; saveTo?: string }, context) => {
       if (params.format !== undefined && params.format !== 'png' && params.format !== 'jpeg') {
         throw new CapabilityError('INVALID_ARGUMENT', `anti.screenshot.full_page format must be 'png' or 'jpeg', got '${String(params.format)}'`);
       }
@@ -4610,6 +4708,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
           materializeDataSrc: params.materializeDataSrc,
           ...(effectiveFormat ? { format: effectiveFormat } : {}),
           ...(params.quality !== undefined ? { quality: params.quality } : {}),
+          ...(params.maxWidth !== undefined ? { maxWidth: params.maxWidth } : {}),
           ...(params.saveTo !== undefined ? { saveTo: params.saveTo } : {}),
         }
       ), params.saveTo, context);
@@ -4623,7 +4722,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentClickInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentClick(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -4653,7 +4752,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: agentHoverInputSchema(),
-    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
+    execute: (params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => browser.agentHover(params, context.browserTarget, context.signal),
   });
 
   catalogue.register({
@@ -4706,7 +4805,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
 
   catalogue.register({
     name: 'anti.agent.sequence',
-    description: 'Execute an atomic multi-step action sequence (navigate, click, type, scroll, hover, pressKey, wait, screenshot, snapshot) in 1 roundtrip with auto-wait and navigation guards',
+    description: 'Execute an atomic multi-step action sequence (navigate, click, type, scroll, hover, pressKey, wait, waitCondition, setControl, screenshot, snapshot) in 1 roundtrip with auto-wait and navigation guards',
     risk: 'write',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),

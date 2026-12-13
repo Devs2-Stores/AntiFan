@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer, clipboard } from 'electron';
-import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, NOTIFICATION_CHANNELS, PERSONAL_OWNER_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
+import {
+  AUTOMATION_CHANNELS,
+  BRIDGE_CHANNELS,
+  CAPSULE_CRUD_CHANNELS,
+  FOLDER_GROUP_CHANNELS,
+  GIT_WORKTREE_CHANNELS,
+  LEADER_NEEDS_YOU_CHANNELS,
+  NOTIFICATION_CHANNELS,
+  PROJECT_WINDOW_CHANNELS,
+  TERMINAL_CHANNELS,
+} from '../shared/contracts';
 import type {
   AutomationCreateIpcRequest,
   AutomationRunsIpcQuery,
@@ -8,9 +18,9 @@ import type {
   CapsuleBrief,
   CapsuleBriefResult,
   DesktopNotificationConfig,
+  LeaderNeedsYouAnswerRequest,
+  LeaderNeedsYouItem,
   NotificationFocusTargetPayload,
-  PersonalOwnerLockUiState,
-  PersonalOwnerTtlMinutes,
   ProjectAppearanceRequest,
   ProjectAppearanceResult,
   ProjectOpenListResult,
@@ -20,6 +30,8 @@ import type {
   ProjectWebEvent,
   ProjectWebRequest,
   ProjectWebState,
+  WebHubRequest,
+  WebHubState,
   ProjectRemoveRequest,
   ProjectRenameResult,
   ProjectRemoveResult,
@@ -36,6 +48,8 @@ import type {
   OpenTerminalDocumentResult,
   TerminalLeaderSetResult,
 } from '../shared/contracts';
+import type { FolderGroup, ScannedProjectCandidate } from '../main/project/folder-groups';
+import type { GitWorktreeInfo } from '../main/project/git-worktree-service';
 
 /**
  * Read the host OS release string (`major.minor.build`) for xterm `windowsPty`.
@@ -84,8 +98,18 @@ const api = {
     ipcRenderer.on(PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED, handler);
     return () => ipcRenderer.removeListener(PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED, handler);
   },
-  // The manager's pinned Web tab: dock/move/hide/detach a project's Web Hub, and Main's pushes
-  // (state changed, select this project's Web tab).
+  connectors: (request: unknown): Promise<unknown> =>
+    ipcRenderer.invoke(PROJECT_WINDOW_CHANNELS.CONNECTORS, request),
+  // The one window that manages every project's Web Hub. Both the toolbar button and a Web tab
+  // click go here; the hub borrows the selected project's pages, so nothing reloads.
+  webHub: (request: WebHubRequest): Promise<WebHubState> =>
+    ipcRenderer.invoke(PROJECT_WINDOW_CHANNELS.WEBHUB, request),
+  onWebHubEvent: (cb: (state: WebHubState) => void) => {
+    const handler = (_e: unknown, state: WebHubState): void => cb(state);
+    ipcRenderer.on(PROJECT_WINDOW_CHANNELS.WEBHUB_EVENT, handler);
+    return () => ipcRenderer.removeListener(PROJECT_WINDOW_CHANNELS.WEBHUB_EVENT, handler);
+  },
+  // The manager's pinned Web tab, still used for docking a project's Web Hub into this window.
   projectWeb: (request: ProjectWebRequest): Promise<ProjectWebState> =>
     ipcRenderer.invoke(PROJECT_WINDOW_CHANNELS.PROJECT_WEB, request),
   onProjectWebEvent: (cb: (event: ProjectWebEvent) => void) => {
@@ -191,6 +215,53 @@ const api = {
     ipcRenderer.invoke(AUTOMATION_CHANNELS.RUN_NOW, { id, withPrecheck: options?.withPrecheck === true }),
   automationRuns: (query?: AutomationRunsIpcQuery) =>
     ipcRenderer.invoke(AUTOMATION_CHANNELS.RUNS, query ?? {}),
+  // Custom Folder Groups, Bulk Register & Safe Capsule CRUD
+  listFolderGroups: (): Promise<{ ok: boolean; groups: FolderGroup[] }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.LIST),
+  createFolderGroup: (input: { name: string; color?: string }): Promise<{ ok: boolean; group?: FolderGroup; error?: string }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.CREATE, input),
+  renameFolderGroup: (groupId: string, name: string): Promise<{ ok: boolean; group?: FolderGroup; error?: string }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.RENAME, { groupId, name }),
+  deleteFolderGroup: (groupId: string): Promise<{ ok: boolean; deleted?: boolean; error?: string }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.DELETE, { groupId }),
+  setFolderGroupCollapsed: (groupId: string, collapsed: boolean): Promise<{ ok: boolean; group?: FolderGroup; error?: string }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.SET_COLLAPSED, { groupId, collapsed }),
+  assignProjectToFolderGroup: (groupId: string | null, memberId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.ASSIGN_PROJECT, { groupId, memberId }),
+  scanAndRegisterFolderGroup: (payload?: {
+    rootDir?: string;
+    groupName?: string;
+    groupId?: string;
+    dryRun?: boolean;
+    maxDepth?: number;
+  }): Promise<{
+    ok: boolean;
+    rootDir?: string;
+    group?: FolderGroup;
+    candidates?: ScannedProjectCandidate[];
+    registeredCount?: number;
+    skippedCount?: number;
+    canceled?: boolean;
+    error?: string;
+  }> => ipcRenderer.invoke(FOLDER_GROUP_CHANNELS.SCAN_AND_REGISTER, payload ?? {}),
+  renameCapsule: (capsuleId: string, name: string): Promise<{ ok: boolean; capsule?: unknown; error?: string }> =>
+    ipcRenderer.invoke(CAPSULE_CRUD_CHANNELS.RENAME, { capsuleId, name }),
+  relocateCapsule: (capsuleId: string, newPath?: string): Promise<{ ok: boolean; capsule?: unknown; canceled?: boolean; error?: string }> =>
+    ipcRenderer.invoke(CAPSULE_CRUD_CHANNELS.RELOCATE, { capsuleId, newPath }),
+  removeCapsule: (capsuleId: string): Promise<{ ok: boolean; removed?: boolean; nextActiveCapsuleId?: string | null; error?: string }> =>
+    ipcRenderer.invoke(CAPSULE_CRUD_CHANNELS.REMOVE, { capsuleId }),
+  // Git Worktree Manager
+  listGitWorktrees: (repoPath: string): Promise<{ ok: boolean; worktrees: GitWorktreeInfo[]; error?: string }> =>
+    ipcRenderer.invoke(GIT_WORKTREE_CHANNELS.LIST_WORKTREES, { repoPath }),
+  createGitWorktree: (repoPath: string, branchName: string, targetDir?: string): Promise<{ ok: boolean; worktree?: unknown; error?: string }> =>
+    ipcRenderer.invoke(GIT_WORKTREE_CHANNELS.CREATE_WORKTREE, { repoPath, branchName, targetDir }),
+  removeGitWorktree: (repoPath: string, worktreePath: string, force?: boolean): Promise<{ ok: boolean; removed?: boolean; code?: string; error?: string }> =>
+    ipcRenderer.invoke(GIT_WORKTREE_CHANNELS.REMOVE_WORKTREE, { repoPath, worktreePath, force: force === true }),
+  // Leader Needs-You 1-Click Approval Cards
+  listLeaderNeedsYou: (): Promise<{ ok: boolean; items: LeaderNeedsYouItem[] }> =>
+    ipcRenderer.invoke(LEADER_NEEDS_YOU_CHANNELS.LIST),
+  answerLeaderNeedsYou: (payload: LeaderNeedsYouAnswerRequest): Promise<{ ok: boolean; delivered?: boolean; error?: string }> =>
+    ipcRenderer.invoke(LEADER_NEEDS_YOU_CHANNELS.ANSWER, payload),
   // Desktop notification config & click-to-focus routing.
   getNotificationConfig: (): Promise<{ ok: boolean; config?: DesktopNotificationConfig; message?: string }> =>
     ipcRenderer.invoke(NOTIFICATION_CHANNELS.GET_CONFIG),
@@ -250,21 +321,6 @@ const api = {
     const h = (_e: unknown, cards: RunCardState[]) => cb(cards);
     ipcRenderer.on(TERMINAL_CHANNELS.RUN_STATE, h);
     return () => ipcRenderer.removeListener(TERMINAL_CHANNELS.RUN_STATE, h);
-  },
-  personalOwnerLock: {
-    getState: (): Promise<PersonalOwnerLockUiState> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.GET_STATE),
-    approve: (requestId: string, ttlMinutes?: PersonalOwnerTtlMinutes): Promise<{ ok: boolean; grant?: unknown }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.APPROVE, { requestId, ttlMinutes }),
-    deny: (requestId: string): Promise<{ ok: boolean }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.DENY, { requestId }),
-    lockNow: (grantId?: string): Promise<{ ok: boolean; revokedCount?: number }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.LOCK_NOW, { grantId }),
-    onStateChanged: (cb: (state: PersonalOwnerLockUiState) => void) => {
-      const h = (_e: unknown, state: PersonalOwnerLockUiState) => cb(state);
-      ipcRenderer.on(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, h);
-      return () => ipcRenderer.removeListener(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, h);
-    },
   },
   hostOs: Object.freeze({
     platform: process.platform,

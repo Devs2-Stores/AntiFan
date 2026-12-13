@@ -56,7 +56,6 @@ function makeCleanFixture() {
   writeText(root, 'docs/ui-architecture.md', '# UI Architecture\nSee `docs/security-model.md`.\n');
   writeText(root, 'docs/mcp-advertised-schema-enforcement.md', '# MCP Schema Enforcement\n');
 
-  writeText(root, 'src/main/security/personal-owner-lock.ts', 'export const FOR_ME = true;\n');
   writeText(
     root,
     'src/main/security/security-policy.ts',
@@ -166,12 +165,12 @@ describe('context-hygiene gate (Giỏ 2 — 2-way tests per rule)', () => {
     assert.ok(red2.violations.some((v) => v.rule === 'R2' && v.code === 'STALE_RULE_CONTRADICTION' && v.file === 'AGENTS.md'));
   });
 
-  test('R3 SAFETY_ALLOWLIST_MISSING: catches deleted For-Me/security file or stripped anchor (RED), passes intact (GREEN)', () => {
+  test('R3 SAFETY_ALLOWLIST_MISSING: catches a deleted safety-allowlisted file or stripped anchor (RED), passes intact (GREEN)', () => {
     const clean = makeCleanFixture();
     assert.equal(runContextHygieneCheck({ repoRoot: clean.root }).ok, true);
 
     const missingFile = makeCleanFixture();
-    fs.rmSync(path.join(missingFile.root, 'src/main/security/personal-owner-lock.ts'));
+    fs.rmSync(path.join(missingFile.root, 'src/omp-hooks/theme-push-policy.ts'));
     const red1 = runContextHygieneCheck({ repoRoot: missingFile.root });
     assert.equal(red1.ok, false);
     assert.ok(red1.violations.some((v) => v.rule === 'R3' && v.code === 'SAFETY_ALLOWLIST_MISSING'));
@@ -302,6 +301,165 @@ describe('context-hygiene gate (Giỏ 2 — 2-way tests per rule)', () => {
     assert.equal(red3.ok, false);
     assert.ok(
       red3.violations.some((v) => v.rule === 'R9' && v.code === 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD' && v.file === 'package.json'),
+    );
+
+    const lateDirectTypecheck = makeCleanFixture();
+    writeText(
+      lateDirectTypecheck.root,
+      'package.json',
+      JSON.stringify({
+        name: 'x',
+        scripts: {
+          typecheck: 'tsc --noEmit && node scripts/build-site-clone-if-stale.mjs',
+          compile: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./',
+        },
+      }),
+    );
+    const red4 = runContextHygieneCheck({ repoRoot: lateDirectTypecheck.root });
+    assert.equal(red4.ok, false);
+    assert.ok(
+      red4.violations.some((v) => v.rule === 'R9' && v.code === 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD' && v.file === 'package.json'),
+    );
+  });
+
+  test('R9 delegated compile-pipeline: verifies actual --dry wave ordering before tsc-gate (GREEN/RED)', () => {
+    const delegatedOk = makeCleanFixture();
+    writeText(
+      delegatedOk.root,
+      'package.json',
+      JSON.stringify({
+        name: 'antifan-fixture',
+        scripts: {
+          typecheck: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./ --noEmit',
+          compile: 'node scripts/compile-pipeline.mjs',
+          'compile:app': 'node scripts/compile-pipeline.mjs --app',
+        },
+      }),
+    );
+    writeText(
+      delegatedOk.root,
+      'scripts/compile-pipeline.mjs',
+      [
+        "const appOnly = process.argv.includes('--app');",
+        "if (process.argv.includes('--dry')) {",
+        "  console.log(`[compile] mode=${appOnly ? 'app' : 'full'} (dry-run)`);",
+        "  console.log('  waveA (parallel):');",
+        "  console.log('    node scripts/build-site-clone-if-stale.mjs');",
+        "  console.log('  waveB (sequential):');",
+        "  console.log(`    node scripts/tsc-gate.mjs -p ${appOnly ? 'tsconfig.app.json' : './'}`);",
+        '}',
+      ].join('\n'),
+    );
+    const okRes = runContextHygieneCheck({ repoRoot: delegatedOk.root });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes.violations));
+
+    // RED 1: delegated script missing
+    const missingPipeline = makeCleanFixture();
+    writeText(
+      missingPipeline.root,
+      'package.json',
+      JSON.stringify({
+        name: 'antifan-fixture',
+        scripts: {
+          typecheck: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./ --noEmit',
+          compile: 'node scripts/compile-pipeline.mjs',
+        },
+      }),
+    );
+    const redMissing = runContextHygieneCheck({ repoRoot: missingPipeline.root });
+    assert.equal(redMissing.ok, false);
+    assert.ok(
+      redMissing.violations.some((v) => v.rule === 'R9' && v.file === 'package.json' && v.message.includes('missing pipeline')),
+    );
+
+    // RED 2: comment-only mention in compile-pipeline.mjs (not scheduled in --dry)
+    const commentOnly = makeCleanFixture();
+    writeText(
+      commentOnly.root,
+      'package.json',
+      JSON.stringify({
+        name: 'antifan-fixture',
+        scripts: {
+          typecheck: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./ --noEmit',
+          compile: 'node scripts/compile-pipeline.mjs',
+        },
+      }),
+    );
+    writeText(
+      commentOnly.root,
+      'scripts/compile-pipeline.mjs',
+      [
+        '// scripts/build-site-clone-if-stale.mjs (commented out)',
+        "console.log('  waveA (parallel):');",
+        "console.log('    node scripts/build-super-core-if-stale.mjs');",
+        "console.log('  waveB (sequential):');",
+        "console.log('    node scripts/tsc-gate.mjs -p ./');",
+      ].join('\n'),
+    );
+    const redComment = runContextHygieneCheck({ repoRoot: commentOnly.root });
+    assert.equal(redComment.ok, false);
+    assert.ok(
+      redComment.violations.some((v) => v.rule === 'R9' && v.file === 'package.json' && v.message.includes('does not schedule')),
+    );
+
+    // RED 3: scheduled AFTER tsc-gate (waveC after waveB)
+    const lateWave = makeCleanFixture();
+    writeText(
+      lateWave.root,
+      'package.json',
+      JSON.stringify({
+        name: 'antifan-fixture',
+        scripts: {
+          typecheck: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./ --noEmit',
+          compile: 'node scripts/compile-pipeline.mjs',
+        },
+      }),
+    );
+    writeText(
+      lateWave.root,
+      'scripts/compile-pipeline.mjs',
+      [
+        "console.log('  waveB (sequential):');",
+        "console.log('    node scripts/tsc-gate.mjs -p ./');",
+        "console.log('  waveC (parallel):');",
+        "console.log('    node scripts/build-site-clone-if-stale.mjs');",
+      ].join('\n'),
+    );
+    const redLate = runContextHygieneCheck({ repoRoot: lateWave.root });
+    assert.equal(redLate.ok, false);
+    assert.ok(
+      redLate.violations.some((v) => v.rule === 'R9' && v.file === 'package.json' && v.message.includes('before tsc-gate')),
+    );
+
+    // RED 4: compile:app drops build-site-clone-if-stale while compile keeps it
+    const appDrops = makeCleanFixture();
+    writeText(
+      appDrops.root,
+      'package.json',
+      JSON.stringify({
+        name: 'antifan-fixture',
+        scripts: {
+          typecheck: 'node scripts/build-site-clone-if-stale.mjs && node scripts/tsc-gate.mjs -p ./ --noEmit',
+          compile: 'node scripts/compile-pipeline.mjs',
+          'compile:app': 'node scripts/compile-pipeline.mjs --app',
+        },
+      }),
+    );
+    writeText(
+      appDrops.root,
+      'scripts/compile-pipeline.mjs',
+      [
+        "const appOnly = process.argv.includes('--app');",
+        "console.log('  waveA (parallel):');",
+        "if (!appOnly) console.log('    node scripts/build-site-clone-if-stale.mjs');",
+        "console.log('  waveB (sequential):');",
+        "console.log('    node scripts/tsc-gate.mjs -p ./');",
+      ].join('\n'),
+    );
+    const redApp = runContextHygieneCheck({ repoRoot: appDrops.root });
+    assert.equal(redApp.ok, false);
+    assert.ok(
+      redApp.violations.some((v) => v.rule === 'R9' && v.file === 'package.json' && v.message.includes('compile:app')),
     );
   });
 

@@ -3,12 +3,10 @@
  * 100% parity with Antigravity Desktop IPC surface.
  */
 import { contextBridge, ipcRenderer } from 'electron';
-import { PERSONAL_OWNER_CHANNELS, PROJECT_WINDOW_CHANNELS } from '../shared/contracts';
+import { PROJECT_WINDOW_CHANNELS } from '../shared/contracts';
 import type {
   CloseRefusalNotice,
   ForceCloseWindowResult,
-  PersonalOwnerLockUiState,
-  PersonalOwnerTtlMinutes,
   ProjectAppearanceRequest,
   ProjectAppearanceResult,
   ProjectOpenListResult,
@@ -284,23 +282,6 @@ const toolbarApi = {
     return () => {
       ipcRenderer.removeListener(CHANNELS.PHONE_STATUS, handler);
     };
-  },
-  personalOwnerLock: {
-    getState: (): Promise<PersonalOwnerLockUiState> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.GET_STATE),
-    approve: (requestId: string, ttlMinutes?: PersonalOwnerTtlMinutes): Promise<{ ok: boolean; grant?: unknown }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.APPROVE, { requestId, ttlMinutes }),
-    deny: (requestId: string): Promise<{ ok: boolean }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.DENY, { requestId }),
-    lockNow: (grantId?: string): Promise<{ ok: boolean; revokedCount?: number }> =>
-      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.LOCK_NOW, { grantId }),
-    onStateChanged: (callback: (state: PersonalOwnerLockUiState) => void) => {
-      const handler = (_event: unknown, state: PersonalOwnerLockUiState) => callback(state);
-      ipcRenderer.on(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, handler);
-      return () => {
-        ipcRenderer.removeListener(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, handler);
-      };
-    },
   },
 };
 

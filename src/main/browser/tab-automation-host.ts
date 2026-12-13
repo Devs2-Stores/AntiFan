@@ -7,8 +7,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { SplitPaneId } from '../../shared/contracts';
-import { CapabilityError } from '../../shared/control-plane-contracts';
-import { isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
+import { CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, type ArtifactRef } from '../../shared/control-plane-contracts';
 import { dialogOfError, isDialogOpenError } from './js-dialog-tracker';
 import { AGENT_BROWSER_SCRIPT, sanitizeHighlightColor } from './agent-browser';
 import { SemanticRefRegistry, makeTargetKey, SnapshotFindResult } from './semantic-ref-registry';
@@ -22,6 +21,9 @@ import {
   buildLocatorResolveScript,
   parseLocatorResolution,
   parseElementLocator,
+  parseControlStateInput,
+  clampActionTimeoutMs,
+  buildActionErrorRecovery,
   type ElementLocator,
   type LocatorResolution,
   buildIsolatedCollectorScript,
@@ -33,8 +35,8 @@ import {
   buildInspectRegionIsolatedScript,
   buildInspectFontIsolatedScript,
 } from './scripts/advanced-inspection-scripts';
-import type { ElementGlobalRect, SemanticElementDescriptor, RendererActionRequest } from './semantic-ref-types';
-import { generateCollectionNonce, validateCollectionEnvelope } from './semantic-ref-types';
+import type { ElementGlobalRect, SemanticElementDescriptor, RendererActionRequest, SnapshotFormatOptions } from './semantic-ref-types';
+import { generateCollectionNonce, validateCollectionEnvelope, transformFormattedSnapshot } from './semantic-ref-types';
 import type { NativeTabRecord } from './native-tab-host';
 import type { TabDevToolsHost } from './tab-devtools-host';
 import { withEvalCeiling } from './eval-ceiling';
@@ -54,7 +56,18 @@ import { buildCdpKeyEvents } from './keyboard-normalizer';
  * consult this gate, so a trajectory step can still be delivered through an
  * overlay; do not read a fail-closed guarantee into that path.
  */
-const BLOCKING_PREFLIGHT_CODES: Record<string, true> = { TARGET_OBSCURED: true, TARGET_ZERO_SIZE: true };
+const BLOCKING_PREFLIGHT_CODES: Record<string, true> = {
+  TARGET_OBSCURED: true,
+  TARGET_ZERO_SIZE: true,
+  TARGET_OFFSCREEN: true,
+  ELEMENT_DISABLED: true,
+  ELEMENT_NOT_VISIBLE: true,
+  ELEMENT_NOT_ACTIONABLE: true,
+  REF_NOT_FOUND: true,
+  REF_STALE: true,
+  REF_DETACHED: true,
+  REF_DOCUMENT_MUTATED: true,
+};
 
 /**
  * DOM events a click that reached the page produces. The trusted click is verified by a capture
@@ -84,12 +97,16 @@ const clickProbeReadScript = (disarm: boolean): string => `(() => {
     const p = window.__antifanClickProbe;
     if (!p) return null;
     const seen = p.seen;
-    ${disarm ? 'p.off(); delete window.__antifanClickProbe;' : ''}
+    if (seen > 0 || ${disarm ? 'true' : 'false'}) { p.off(); delete window.__antifanClickProbe; }
     return seen;
   } catch { return null; }
 })()`;
 /** How long the page gets, after the release was acknowledged, to run its handlers before a click counts as dropped. */
 const CLICK_PROBE_SETTLE_MS = 40;
+/** Short surface linger so warm bursts of background actions reuse the painting surface without per-call churn. */
+const INPUT_SURFACE_LINGER_MS = 1500;
+/** Main-process grace window before reading back a CDP-typed field (never subject to Chromium's hidden-tab timer clamp). */
+const TRUSTED_TYPE_READBACK_GRACE_MS = 16;
 
 /** The reason reported when the WebContents is gone after an action dispatched. */
 const NAVIGATED_DURING_ACTION = 'Document navigated during action execution';
@@ -104,6 +121,11 @@ const NAVIGATED_STEP_LOAD_WAIT_MS = 5_000;
 /** Read-back polls after a control click, for frameworks that apply the new state a frame later. */
 const CONTROL_READBACK_ATTEMPTS = 4;
 const CONTROL_READBACK_INTERVAL_MS = 120;
+/** Sequence `waitCondition` polling bounds: default 3000 ms, capped at 15000 ms, polled every 100 ms. */
+const WAIT_CONDITION_DEFAULT_TIMEOUT_MS = 3_000;
+const WAIT_CONDITION_MIN_TIMEOUT_MS = 50;
+const WAIT_CONDITION_MAX_TIMEOUT_MS = 15_000;
+const WAIT_CONDITION_POLL_INTERVAL_MS = 100;
 
 /** Why the document an action was aimed at is no longer the live one; `undefined` while it still is. */
 type DocumentDrift = () => string | undefined;
@@ -193,7 +215,7 @@ export function navigationLoadStateFor(waitUntil: NavigationWaitUntil): 'committ
 }
 
 export interface SequenceActionItem {
-  type: 'navigate' | 'click' | 'type' | 'scroll' | 'hover' | 'pressKey' | 'wait' | 'screenshot' | 'snapshot' | 'awaitNetwork' | 'dismissModals';
+  type: 'navigate' | 'click' | 'type' | 'scroll' | 'hover' | 'pressKey' | 'wait' | 'waitCondition' | 'setControl' | 'screenshot' | 'snapshot' | 'awaitNetwork' | 'dismissModals';
   url?: string;
   ref?: string;
   selector?: string;
@@ -203,20 +225,85 @@ export interface SequenceActionItem {
   expectNavigation?: boolean;
   /** `click` and `type` with `expectNavigation`: how long to wait for the navigation to start, 100-15000 ms (default 3000). */
   navigationTimeoutMs?: number;
+  /** Opt-in actionability auto-wait timeout in ms (200-10000, default 1500). */
+  actionTimeoutMs?: number;
   x?: number;
   y?: number;
   text?: string;
   clear?: boolean;
+  trusted?: boolean;
+  force?: boolean;
+  /** `setControl`: desired boolean/string state for checkbox/radio/switch/toggle. */
+  state?: boolean | string;
+  /** `setControl`: alias for boolean checked state. */
+  checked?: boolean | string;
+  /** `setControl`: alias for selected state on toggle/option. */
+  selected?: boolean | string;
+  /** `setControl`: direct value to apply to `<select>`, `<input>`, `<textarea>`, or `[contenteditable]`. */
+  value?: string | number;
   deltaY?: number;
   key?: string;
   modifiers?: string[];
   waitMs?: number;
   timeoutMs?: number;
+  /** `waitCondition`: substring the live tab URL must include. */
+  urlIncludes?: string;
+  /** `waitCondition`: substring the visible page text must include. */
+  textIncludes?: string;
   /** `navigate` only: `commit`, `domcontentloaded` or `load` (default). */
   waitUntil?: NavigationWaitUntil;
   settleMs?: number;
   format?: 'png' | 'jpeg';
   quality?: number;
+  maxWidth?: number;
+  /** `snapshot` opt-in formatting flags. */
+  compact?: boolean;
+  diff?: boolean;
+  maxItems?: number;
+  viewportOnly?: boolean;
+}
+
+export interface SequenceScreenshotArtifact {
+  _type: 'ArtifactRef';
+  artifactId: string;
+  id: string;
+  mimeType: 'image/png' | 'image/jpeg';
+  mime: 'image/png' | 'image/jpeg';
+  byteLength: number;
+  sha256: string;
+  path?: string;
+}
+
+export type SequenceScreenshotStager = (input: {
+  data: Buffer;
+  mime: 'image/png' | 'image/jpeg';
+  tabId: string;
+  paneId: SplitPaneId;
+}) => Promise<ArtifactRef | SequenceScreenshotArtifact | Record<string, unknown> | null | undefined> | ArtifactRef | SequenceScreenshotArtifact | Record<string, unknown> | null | undefined;
+
+export interface SequenceArtifactStoreLike {
+  stage?(input: {
+    kind: 'screenshot';
+    mime: string;
+    data: Buffer;
+    runId: string;
+    attemptId: string;
+    projectId: string;
+    workspaceId: string;
+    maxBytes?: number;
+    overflowMode?: 'truncate' | 'reject';
+  }): ArtifactRef;
+  stageAsync?(input: {
+    kind: 'screenshot';
+    mime: string;
+    data: Buffer;
+    runId: string;
+    attemptId: string;
+    projectId: string;
+    workspaceId: string;
+    maxBytes?: number;
+    overflowMode?: 'truncate' | 'reject';
+  }): Promise<ArtifactRef>;
 }
 
 export interface ActionSequenceParams {
@@ -224,6 +311,10 @@ export interface ActionSequenceParams {
   tabId?: string;
   paneId?: SplitPaneId;
   stopOnError?: boolean;
+  /** Optional artifact stager (supplied by BrowserControlPort) to store finalScreenshot as compact ArtifactRef metadata. */
+  stageScreenshotArtifact?: SequenceScreenshotStager;
+  /** Optional ArtifactStore sink fallback when no custom stager callback is provided. */
+  artifactStore?: SequenceArtifactStoreLike;
 }
 
 export interface ActionSequenceResult {
@@ -243,7 +334,7 @@ export interface ActionSequenceResult {
     error?: string;
   }>;
   finalSnapshot?: string;
-  finalScreenshot?: string;
+  finalScreenshot?: string | SequenceScreenshotArtifact;
   reason?: string;
 }
 
@@ -264,6 +355,8 @@ export interface TabAutomationContext {
   getAllTabs: () => IterableIterator<[string, NativeTabRecord]>;
   applyTabThrottling?: () => void;
   tabDevToolsHost?: TabDevToolsHost;
+  stageScreenshotArtifact?: SequenceScreenshotStager;
+  artifactStore?: SequenceArtifactStoreLike;
   getInputScale?: (wc: Electron.WebContents) => number;
   /**
    * Overrides the agent-side eval soft budget (and therefore the derived hard ceiling). Production
@@ -286,14 +379,12 @@ export interface TabAutomationContext {
    * produces no frames, and Chromium delivers a CDP `mouseMoved` (rAF-aligned input) only on the
    * next frame, so every trusted pointer gesture there stalled about 5 s before its first event.
    */
-  withPaintingSurface?: <T>(tabId: string, paneId: SplitPaneId, action: () => Promise<T>) => Promise<T>;
+  withPaintingSurface?: <T>(tabId: string, paneId: SplitPaneId, action: () => Promise<T>, options?: { forcePaintingHost?: boolean; lingerMs?: number }) => Promise<T>;
   navigateAndWait?: (tabId: string, inputUrl: string, wait?: number | NavigationWaitOptions) => Promise<boolean>;
   /** The recorded failure of the tab's last navigation, when the host kept one. */
   getLastNavigationFailure?: (tabId: string) => { cause: string; message: string; timedOut: boolean } | undefined;
   /** Note user/agent interaction on a tab so adaptive screenshot settle stays protective immediately afterwards. */
   noteVisualActivity?: (tabId: string, at?: number) => void;
-  /** True when `wc` belongs to the personal-owner ("For Me") workspace and must remain CDP-free. */
-  isPersonalOwnerWebContents?: (wc: Electron.WebContents) => boolean;
 }
 
 const UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
@@ -389,30 +480,6 @@ export class TabAutomationHost {
 
   constructor(ctx: TabAutomationContext) {
     this.ctx = ctx;
-  }
-
-  private isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
-    if (!wc) return false;
-    if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
-    const sess = (wc as unknown as { session?: Record<string, unknown> }).session;
-    if (!sess) return false;
-    try {
-      const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
-      if (isPersonalOwnerSession(sess as unknown as Electron.Session)) return true;
-    } catch {}
-    try {
-      const rawStoragePath = typeof (sess as { getStoragePath?: () => unknown }).getStoragePath === 'function'
-        ? (sess as { getStoragePath: () => unknown }).getStoragePath()
-        : (sess as { storagePath?: unknown }).storagePath;
-      if (typeof rawStoragePath === 'string') {
-        if (/(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
-          return true;
-        }
-        const tail = rawStoragePath.split(/[\\/]/).filter(Boolean).pop();
-        if (tail && isPersonalOwnerPartitionName(`persist:${tail}`)) return true;
-      }
-    } catch {}
-    return false;
   }
 
   private resolveAutomationTargetId(tabId?: string, actionName = 'Agent action'): string {
@@ -697,6 +764,50 @@ export class TabAutomationHost {
     }
   }
 
+  private async sendCdpInputCommandBatch(
+    wc: Electron.WebContents,
+    commands: ReadonlyArray<{ method: string; params: Record<string, unknown> }>,
+    timeoutMs = 10_000
+  ): Promise<unknown[]> {
+    const scaled = commands.map((cmd) => ({
+      method: cmd.method,
+      params: this.toInputSpace(wc, cmd.method, cmd.params),
+    }));
+    const devTools = this.ctx.tabDevToolsHost as (TabDevToolsHost & {
+      sendCdpCommandBatch?: (
+        target: Electron.WebContents,
+        cmds: ReadonlyArray<{ method: string; params?: Record<string, unknown> }>,
+        timeout?: number
+      ) => Promise<unknown[]>;
+    }) | undefined;
+    if (devTools) {
+      if (typeof devTools.sendCdpCommandBatch === 'function') {
+        return devTools.sendCdpCommandBatch(wc, scaled, timeoutMs);
+      }
+      const out: unknown[] = [];
+      for (const cmd of scaled) {
+        out.push(await devTools.sendCdpCommand(wc, cmd.method, cmd.params, timeoutMs));
+      }
+      return out;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const pending = scaled.map((cmd) => {
+      const p = wc.debugger.sendCommand(cmd.method, cmd.params);
+      p.catch(() => {});
+      return p;
+    });
+    try {
+      return await Promise.race([
+        Promise.all(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`CDP input batch timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private toInputSpace(wc: Electron.WebContents, method: string, params: Record<string, unknown>): Record<string, unknown> {
     const scale = this.ctx.getInputScale?.(wc) ?? 1;
     if (!(scale > 0) || scale === 1) return params;
@@ -720,11 +831,9 @@ export class TabAutomationHost {
     text: string,
     clear?: boolean,
     secret?: boolean,
-    driftGuard?: DocumentDrift
+    driftGuard?: DocumentDrift,
+    isActiveTab = true
   ): Promise<{ success: boolean; data?: unknown; reason?: string; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
-    if (this.isPersonalOwnerWebContents(wc)) {
-      return { success: false, reason: 'Debugger is disabled for personal project "For Me".' };
-    }
     // 1. Focus element and select in isolated world
     const rawRes = await this.executeInIsolatedWorld(wc, focusScript);
     const res = validateActionResponse(rawRes);
@@ -769,32 +878,46 @@ export class TabAutomationHost {
       try {
         const isMac = process.platform === 'darwin';
         const modifierFlag = isMac ? 4 : 2; // Meta (4) on Darwin, Control (2) on Win/Linux
-        await this.sendCdpInputCommand(wc, 'Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          modifiers: modifierFlag,
-          windowsVirtualKeyCode: 65,
-          code: 'KeyA',
-          key: 'a',
-        });
-        await this.sendCdpInputCommand(wc, 'Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          modifiers: modifierFlag,
-          windowsVirtualKeyCode: 65,
-          code: 'KeyA',
-          key: 'a',
-        });
-        await this.sendCdpInputCommand(wc, 'Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          windowsVirtualKeyCode: 8,
-          code: 'Backspace',
-          key: 'Backspace',
-        });
-        await this.sendCdpInputCommand(wc, 'Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          windowsVirtualKeyCode: 8,
-          code: 'Backspace',
-          key: 'Backspace',
-        });
+        await this.sendCdpInputCommandBatch(wc, [
+          {
+            method: 'Input.dispatchKeyEvent',
+            params: {
+              type: 'keyDown',
+              modifiers: modifierFlag,
+              windowsVirtualKeyCode: 65,
+              code: 'KeyA',
+              key: 'a',
+            },
+          },
+          {
+            method: 'Input.dispatchKeyEvent',
+            params: {
+              type: 'keyUp',
+              modifiers: modifierFlag,
+              windowsVirtualKeyCode: 65,
+              code: 'KeyA',
+              key: 'a',
+            },
+          },
+          {
+            method: 'Input.dispatchKeyEvent',
+            params: {
+              type: 'keyDown',
+              windowsVirtualKeyCode: 8,
+              code: 'Backspace',
+              key: 'Backspace',
+            },
+          },
+          {
+            method: 'Input.dispatchKeyEvent',
+            params: {
+              type: 'keyUp',
+              windowsVirtualKeyCode: 8,
+              code: 'Backspace',
+              key: 'Backspace',
+            },
+          },
+        ]);
       } catch (clearErr) {
         return {
           success: false,
@@ -804,7 +927,7 @@ export class TabAutomationHost {
     }
     // 4. Issue CDP Input.insertText exactly once
     try {
-      if (res.rect && typeof res.rect.centerX === 'number' && typeof res.rect.centerY === 'number') {
+      if (isActiveTab && res.rect && typeof res.rect.centerX === 'number' && typeof res.rect.centerY === 'number') {
         wc.executeJavaScript(`(() => {
           try {
             if (typeof window.__antifanAgentMove === 'function') {
@@ -845,7 +968,11 @@ export class TabAutomationHost {
   ): Promise<{ verified: boolean | null; readBack?: string; readBackTruncated?: boolean }> {
     if (secret) return { verified: null };
     try {
-      const parsed = parseFieldReadBack(await this.executeInIsolatedWorld(wc, buildFieldReadBackScript(text, clear)));
+      // Wait the short revert grace window in Node main process (never throttled by Chromium's
+      // 1 Hz hidden-tab timer clamp), then read back after an unthrottled macrotask turn.
+      await new Promise((resolve) => setTimeout(resolve, TRUSTED_TYPE_READBACK_GRACE_MS));
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return { verified: null };
+      const parsed = parseFieldReadBack(await this.executeInIsolatedWorld(wc, buildFieldReadBackScript(text, clear, 0)));
       return {
         verified: parsed.verified,
         ...(parsed.readBack !== undefined ? { readBack: parsed.readBack } : {}),
@@ -893,7 +1020,6 @@ export class TabAutomationHost {
       }
       if (typeof seen !== 'number') return 'unknown';
       if (seen > 0) {
-        if (!last) void this.executeInIsolatedWorld(wc, clickProbeReadScript(true)).catch(() => {});
         return 'delivered';
       }
       if (!last) {
@@ -911,11 +1037,9 @@ export class TabAutomationHost {
     x?: number,
     y?: number,
     presetId?: string,
-    driftGuard?: DocumentDrift
+    driftGuard?: DocumentDrift,
+    isActiveTab = true
   ): Promise<{ success: boolean; data?: unknown; reason?: string; fallbackNeeded?: boolean; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
-    if (this.isPersonalOwnerWebContents(wc)) {
-      return { success: false, fallbackNeeded: false, reason: 'Debugger is disabled for personal project "For Me".' };
-    }
     let clickX = x;
     let clickY = y;
     let rect: { x: number; y: number; width: number; height: number; centerX?: number; centerY?: number } | undefined = undefined;
@@ -992,36 +1116,48 @@ export class TabAutomationHost {
 
       let dispatchStage: 'none' | 'moved' | 'pressed' | 'released' = 'none';
       try {
-        wc.executeJavaScript(`(() => {
-          try {
-            if (typeof window.__antifanAgentClick === 'function') {
-              window.__antifanAgentClick('', ${clickX}, ${clickY}, 'Clicking...', false);
-            } else if (typeof window.__antifanAgentMove === 'function') {
-              window.__antifanAgentMove(${clickX}, ${clickY}, 'Clicking...');
-            }
-          } catch {}
-        })()`).catch(() => {});
+        if (isActiveTab) {
+          wc.executeJavaScript(`(() => {
+            try {
+              if (typeof window.__antifanAgentClick === 'function') {
+                window.__antifanAgentClick('', ${clickX}, ${clickY}, 'Clicking...', false);
+              } else if (typeof window.__antifanAgentMove === 'function') {
+                window.__antifanAgentMove(${clickX}, ${clickY}, 'Clicking...');
+              }
+            } catch {}
+          })()`).catch(() => {});
+        }
 
         // Touch-capable viewports are handled by the page's touch emulation: the trusted path
         // dispatches exactly one mouseMoved -> mousePressed -> mouseReleased and reports
         // `inputType: 'touch'`. A second press/release pair here would double-fire the click and,
         // on a rejected mouseReleased, cross tiers after the press had already landed.
+        // Pipeline mouseMoved + mousePressed in one CDP batch so Blink's MainThreadEventQueue
+        // flushes the rAF-aligned mouseMoved immediately on hidden tabs instead of waiting for
+        // a 1 Hz BeginMainFrame.
         const probeArmed = await this.armClickProbe(wc, Number(clickX), Number(clickY));
-        await this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
-          type: 'mouseMoved',
-          x: clickX,
-          y: clickY,
-        });
         dispatchStage = 'moved';
-
-        await this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: clickX,
-          y: clickY,
-          button: 'left',
-          buttons: 1,
-          clickCount: 1,
-        });
+        await this.sendCdpInputCommandBatch(wc, [
+          {
+            method: 'Input.dispatchMouseEvent',
+            params: {
+              type: 'mouseMoved',
+              x: clickX,
+              y: clickY,
+            },
+          },
+          {
+            method: 'Input.dispatchMouseEvent',
+            params: {
+              type: 'mousePressed',
+              x: clickX,
+              y: clickY,
+              button: 'left',
+              buttons: 1,
+              clickCount: 1,
+            },
+          },
+        ]);
         dispatchStage = 'pressed';
 
         await this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
@@ -1132,11 +1268,12 @@ export class TabAutomationHost {
 
   /**
    * Include focus and actionability checks in the frame hold, not just the CDP input.
-   * Hidden renderers otherwise batch even the 50 ms motion fallback on a one-second clock.
+   * Uses a short linger so warm bursts of background actions reuse the painting surface
+   * instead of paying per-call attach/BrowserWindow/visibilitychange churn.
    */
   private withInputSurface<T>(tabId: string, pane: SplitPaneId, action: () => Promise<T>): Promise<T> {
     if (!this.ctx.withPaintingSurface || this.ctx.getActiveTabId() === tabId) return action();
-    return this.ctx.withPaintingSurface(tabId, pane, action);
+    return this.ctx.withPaintingSurface(tabId, pane, action, { lingerMs: INPUT_SURFACE_LINGER_MS });
   }
 
   private async executeTrustedHover(
@@ -1147,9 +1284,6 @@ export class TabAutomationHost {
     targetSelector?: string,
     driftGuard?: DocumentDrift
   ): Promise<{ success: boolean; data?: unknown; reason?: string; fallbackNeeded?: boolean; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
-    if (this.isPersonalOwnerWebContents(wc)) {
-      return { success: false, fallbackNeeded: false, reason: 'Debugger is disabled for personal project "For Me".' };
-    }
     let hoverX = x;
     let hoverY = y;
     let rect: { x: number; y: number; width: number; height: number; centerX?: number; centerY?: number } | undefined = undefined;
@@ -1351,6 +1485,8 @@ export class TabAutomationHost {
       expectNavigation?: boolean;
       /** With `expectNavigation`: how long to wait for the navigation to start, 100-15000 ms (default 3000). */
       navigationTimeoutMs?: number;
+      /** Opt-in actionability auto-wait timeout in ms (200-10000, default 1500). */
+      actionTimeoutMs?: number;
       /** Text / role locator, used when neither `ref` nor `selector` is given. */
       locator?: unknown;
     }
@@ -1361,6 +1497,7 @@ export class TabAutomationHost {
       return { success: false, reason: `Tab '${targetId}' not found` };
     }
     this.ctx.noteVisualActivity?.(targetId);
+    const resolvedActionTimeoutMs = params.actionTimeoutMs !== undefined ? clampActionTimeoutMs(params.actionTimeoutMs) : undefined;
 
     try {
       // Capture focus before yielding. A foreground switch must never retarget a queued action.
@@ -1435,10 +1572,16 @@ export class TabAutomationHost {
               err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
                 ? err.code
                 : undefined;
-            const metadata =
+            const baseMetadata =
               err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
                 ? (err.details as Record<string, unknown>)
                 : undefined;
+            const recoveryMeta = code
+              ? buildActionErrorRecovery({ code, tabId: targetId, ref: refToken })
+              : undefined;
+            const metadata = baseMetadata || recoveryMeta
+              ? { ...(baseMetadata || {}), ...(recoveryMeta || {}) }
+              : undefined;
             return { success: false, reason, data: code ? { code, ...(metadata ? { metadata } : {}) } : undefined };
           }
 
@@ -1457,8 +1600,10 @@ export class TabAutomationHost {
                 presetId: params.presetId,
                 documentUrl: curUrl,
                 nonce: descriptor.nonce,
+                tabId: targetId,
+                ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
               });
-              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift));
+              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift, this.ctx.getActiveTabId() === targetId));
               if (trustedRes.success) {
                 return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
               }
@@ -1480,6 +1625,8 @@ export class TabAutomationHost {
                 // The focus gate is input-bearing, so it would auto-dismiss popups unless told not to.
                 noAutoDismiss: params.noAutoDismiss || this.isNoAutoDismiss(targetId),
                 presetId: params.presetId,
+                tabId: targetId,
+                ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
               });
               const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedHover(wc, focusScript, params.x, params.y, params.selector, drift));
               if (trustedRes.success) {
@@ -1500,8 +1647,10 @@ export class TabAutomationHost {
                 forTyping: true,
                 documentUrl: curUrl,
                 nonce: descriptor.nonce,
+                tabId: targetId,
+                ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
               });
-              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift));
+              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift, this.ctx.getActiveTabId() === targetId));
               return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
             }
 
@@ -1521,6 +1670,8 @@ export class TabAutomationHost {
               nonce: descriptor.nonce,
               color: action === 'highlight' ? sanitizeHighlightColor(params.color) : undefined,
               label: params.label,
+              tabId: targetId,
+              ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
             });
 
             const drifted = drift();
@@ -1597,8 +1748,14 @@ export class TabAutomationHost {
             })()`);
             return { success: true };
           }
-          await this.ensureAgentBrowserInjected(targetId, effectivePane);
-          if (action === 'scroll') {
+          const isActiveTab = this.ctx.getActiveTabId() === targetId;
+          // Visual cursor/overlay injection is only observable on the presented tab (or explicit highlight).
+          // Skipping it on background tabs avoids re-parsing 35 KB of overlay JS per call and prevents
+          // cursor ripple animations from kicking Blink's 1 Hz hidden BeginMainFrame timer.
+          if (isActiveTab || action === 'highlight') {
+            await this.ensureAgentBrowserInjected(targetId, effectivePane);
+          }
+          if (action === 'scroll' && isActiveTab) {
             wc.executeJavaScript(`(() => {
               try {
                 if (typeof window.__antifanAgentScroll === 'function') {
@@ -1628,10 +1785,12 @@ export class TabAutomationHost {
               presetId: params.presetId,
               documentUrl: wc.getURL(),
               nonce: generateCollectionNonce(),
+              tabId: targetId,
+              ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
             }) : undefined;
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
-            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift));
+            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift, isActiveTab));
             if (trustedRes.success) {
               return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
             }
@@ -1653,6 +1812,8 @@ export class TabAutomationHost {
               noAutoDismiss: params.noAutoDismiss || this.isNoAutoDismiss(targetId),
               presetId: params.presetId,
               nonce: generateCollectionNonce(),
+              tabId: targetId,
+              ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
             }) : undefined;
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
@@ -1678,10 +1839,12 @@ export class TabAutomationHost {
               presetId: params.presetId,
               documentUrl: wc.getURL(),
               nonce: generateCollectionNonce(),
+              tabId: targetId,
+              ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
             });
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
-            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift));
+            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift, isActiveTab));
             return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
           }
 
@@ -1702,6 +1865,8 @@ export class TabAutomationHost {
             presetId: params.presetId,
             documentUrl: wc.getURL(),
             nonce: generateCollectionNonce(),
+            tabId: targetId,
+            ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
           });
           const baseline = this.documentBaseline(wc, targetId, effectivePane);
           const rawRes = action === 'type'
@@ -1753,12 +1918,12 @@ export class TabAutomationHost {
       : this.ctx.getSemanticDocumentGeneration(tabId, paneId);
   }
 
-  public async agentClick(params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
+  public async agentClick(params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
     const res = await this.dispatchAgentAction('click', params);
     return res.success;
   }
 
-  public async agentType(params: { selector?: string; ref?: string; text: string; clear?: boolean; secret?: boolean; trusted?: boolean; force?: boolean; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
+  public async agentType(params: { selector?: string; ref?: string; text: string; clear?: boolean; secret?: boolean; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
     const res = await this.dispatchAgentAction('type', params);
     return res.success;
   }
@@ -1887,15 +2052,16 @@ export class TabAutomationHost {
   private async readControlState(
     targetId: string,
     pane: SplitPaneId,
-    endpoint: { ref?: string; selector?: string }
-  ): Promise<{ ok: true; state: Record<string, unknown> } | { ok: false; reason: string; code?: string }> {
+    endpoint: { ref?: string; selector?: string },
+    actionTimeoutMs?: number
+  ): Promise<{ ok: true; state: Record<string, unknown> } | { ok: false; reason: string; code?: string; metadata?: Record<string, unknown> }> {
     return await this.ctx.runTargetOperation(targetId, pane, async () => {
       const wc = this.ctx.getTabWebContents(targetId, pane);
       if (!wc || wc.isDestroyed()) return { ok: false as const, reason: 'WebContents destroyed', code: 'TARGET_STALE' };
       try {
-        const script = this.buildDragEndpointScript(endpoint, targetId, pane, wc.getURL(), 'probe', undefined, true);
+        const script = this.buildDragEndpointScript(endpoint, targetId, pane, wc.getURL(), 'probe', undefined, true, actionTimeoutMs);
         const res = validateActionResponse(await this.executeInIsolatedWorld(wc, script));
-        if (!res.ok) return { ok: false as const, reason: res.error, code: res.code };
+        if (!res.ok) return { ok: false as const, reason: res.error, code: res.code, ...(res.metadata ? { metadata: res.metadata } : {}) };
         const state = res.metadata && typeof res.metadata.controlState === 'object' && res.metadata.controlState
           ? (res.metadata.controlState as Record<string, unknown>)
           : undefined;
@@ -1903,7 +2069,13 @@ export class TabAutomationHost {
         return { ok: true as const, state };
       } catch (err: unknown) {
         const code = err && typeof err === 'object' && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
-        return { ok: false as const, reason: err instanceof Error ? err.message : String(err), code };
+        const baseMetadata =
+          err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
+            ? (err.details as Record<string, unknown>)
+            : undefined;
+        const recoveryMeta = code ? buildActionErrorRecovery({ code, tabId: targetId, ref: endpoint.ref, selector: endpoint.selector }) : undefined;
+        const metadata = baseMetadata || recoveryMeta ? { ...(baseMetadata || {}), ...(recoveryMeta || {}) } : undefined;
+        return { ok: false as const, reason: err instanceof Error ? err.message : String(err), code, ...(metadata ? { metadata } : {}) };
       }
     });
   }
@@ -1921,6 +2093,7 @@ export class TabAutomationHost {
     state: boolean;
     trusted?: boolean;
     force?: boolean;
+    actionTimeoutMs?: number;
     tabId?: string;
     paneId?: SplitPaneId;
   }): Promise<{ success: boolean; data?: Record<string, unknown>; reason?: string; code?: string }> {
@@ -1929,6 +2102,7 @@ export class TabAutomationHost {
     if (!target) return { success: false, reason: `Tab '${targetId}' not found`, code: 'TARGET_STALE' };
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const pane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
+    const resolvedActionTimeoutMs = params.actionTimeoutMs !== undefined ? clampActionTimeoutMs(params.actionTimeoutMs) : undefined;
 
     const ref = typeof params.ref === 'string' ? params.ref.trim() : '';
     let selector = typeof params.selector === 'string' ? params.selector.trim() : '';
@@ -1952,19 +2126,33 @@ export class TabAutomationHost {
     const endpoint = ref ? { ref } : { selector };
     const withLocator = (data: Record<string, unknown>): Record<string, unknown> => (locatorInfo ? { ...data, locator: locatorInfo } : data);
 
-    const before = await this.readControlState(targetId, pane, endpoint);
-    if (!before.ok) return { success: false, reason: before.reason, code: before.code };
+    const before = await this.readControlState(targetId, pane, endpoint, resolvedActionTimeoutMs);
+    if (!before.ok) {
+      return {
+        success: false,
+        reason: before.reason,
+        code: before.code,
+        ...(before.metadata ? { data: withLocator(before.metadata) } : {}),
+      };
+    }
     const previous = before.state;
     if (typeof previous.checked !== 'boolean' && previous.mixed !== true) {
+      const recoveryMeta = buildActionErrorRecovery({ code: 'ELEMENT_NOT_ACTIONABLE', tabId: targetId, ref: ref || undefined, selector: selector || undefined });
       return {
         success: false,
         reason: `The target exposes no checked, pressed or selected state (${String(previous.reason || 'not a stateful control')}); use click for a plain button`,
         code: 'ELEMENT_NOT_ACTIONABLE',
-        data: withLocator({ requested: params.state, previous }),
+        data: withLocator({ requested: params.state, previous, ...(recoveryMeta || {}) }),
       };
     }
     if (previous.disabled === true) {
-      return { success: false, reason: 'The control is disabled', code: 'ELEMENT_DISABLED', data: withLocator({ requested: params.state, previous }) };
+      const recoveryMeta = buildActionErrorRecovery({ code: 'ELEMENT_DISABLED', tabId: targetId, ref: ref || undefined, selector: selector || undefined, reason: 'disabled' });
+      return {
+        success: false,
+        reason: 'The control is disabled',
+        code: 'ELEMENT_DISABLED',
+        data: withLocator({ requested: params.state, previous, ...(recoveryMeta || {}) }),
+      };
     }
     if (previous.checked === params.state) {
       return { success: true, data: withLocator({ applied: true, changed: false, requested: params.state, previous, observed: previous }) };
@@ -1982,30 +2170,37 @@ export class TabAutomationHost {
       ...(ref ? { ref } : { selector }),
       trusted: params.trusted,
       force: params.force,
+      ...(resolvedActionTimeoutMs !== undefined ? { actionTimeoutMs: resolvedActionTimeoutMs } : {}),
       tabId: targetId,
       paneId: pane,
     });
     if (!click.success) {
       const clickData = click.data && typeof click.data === 'object' ? (click.data as Record<string, unknown>) : {};
+      const clickMetadata = clickData.metadata && typeof clickData.metadata === 'object' ? (clickData.metadata as Record<string, unknown>) : undefined;
       return {
         success: false,
         reason: click.reason || 'Click on the control failed',
         code: typeof clickData.code === 'string' ? clickData.code : undefined,
-        data: withLocator({ requested: params.state, previous, changed: false }),
+        data: withLocator({
+          requested: params.state,
+          previous,
+          changed: false,
+          ...(clickMetadata ? clickMetadata : {}),
+        }),
       };
     }
 
     let observed: Record<string, unknown> = previous;
     for (let attempt = 0; attempt < CONTROL_READBACK_ATTEMPTS; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, CONTROL_READBACK_INTERVAL_MS));
-      const after = await this.readControlState(targetId, pane, endpoint);
+      const after = await this.readControlState(targetId, pane, endpoint, resolvedActionTimeoutMs);
       if (!after.ok) {
         // The control may have been replaced by the click (a framework re-render, a navigation).
         return {
           success: false,
           reason: `Clicked, but the control state could not be read back: ${after.reason}`,
           code: after.code,
-          data: withLocator({ requested: params.state, previous, changed: true, applied: false }),
+          data: withLocator({ requested: params.state, previous, changed: true, applied: false, ...(after.metadata ? after.metadata : {}) }),
         };
       }
       observed = after.state;
@@ -2019,12 +2214,12 @@ export class TabAutomationHost {
     };
   }
 
-  public async agentHover(params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
+  public async agentHover(params: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
     const res = await this.dispatchAgentAction('hover', params);
     return res.success;
   }
 
-  public async agentMove(args: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
+  public async agentMove(args: { selector?: string; ref?: string; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: SplitPaneId }): Promise<boolean> {
     return this.agentHover(args);
   }
 
@@ -2053,6 +2248,367 @@ export class TabAutomationHost {
       return false;
     }
   }
+  /**
+   * Direct form-control value setter used by `setControl` sequence steps when `value` is provided
+   * (covers `<select>`, `<input>`, `<textarea>`, and `[contenteditable]` in one round-trip).
+   */
+  private async setControlValueInSequence(
+    wc: Electron.WebContents,
+    targetId: string,
+    effectivePane: SplitPaneId,
+    action: SequenceActionItem
+  ): Promise<{ success: boolean; data?: Record<string, unknown>; reason?: string }> {
+    const ref = typeof action.ref === 'string' ? action.ref.trim() : '';
+    let selector = typeof action.selector === 'string' ? action.selector.trim() : '';
+    if (!ref && !selector && action.locator !== undefined) {
+      const located = await this.resolveLocator(action.locator, { tabId: targetId, paneId: effectivePane });
+      if (!located.ok) {
+        return { success: false, reason: located.error, data: { code: located.code, matchCount: located.matchCount, candidates: located.candidates } };
+      }
+      selector = located.selector;
+    }
+    if (!ref && !selector) {
+      return { success: false, reason: 'setControl with value requires ref, selector, or locator' };
+    }
+    let descriptor: SemanticElementDescriptor | undefined;
+    if (ref) {
+      try {
+        if (!this.ctx.semanticRefRegistry) {
+          throw new CapabilityError('RUNTIME_DRAINING', 'Ref registry is not available');
+        }
+        descriptor = this.ctx.semanticRefRegistry.resolveRef({
+          tabId: targetId,
+          paneId: effectivePane,
+          browserEpoch: this.ctx.getBrowserEpoch(),
+          documentGeneration: this.ctx.getSemanticDocumentGeneration(targetId, effectivePane),
+          documentUrl: wc.getURL(),
+        }, ref);
+      } catch (err: unknown) {
+        const code = err && typeof err === 'object' && 'code' in err && typeof err.code === 'string' ? err.code : 'REF_STALE';
+        const recovery = buildActionErrorRecovery({ code, tabId: targetId, ref });
+        return {
+          success: false,
+          reason: err instanceof Error ? err.message : String(err),
+          data: { code, ...(recovery ? { metadata: recovery } : {}) },
+        };
+      }
+    }
+    const desiredValue = String(action.value ?? '');
+    const waitBudgetMs = clampActionTimeoutMs(action.actionTimeoutMs);
+    const payloadJson = JSON.stringify({
+      selector: selector || undefined,
+      ref: ref || undefined,
+      descriptor: descriptor ? { path: descriptor.path, id: descriptor.id, fingerprint: descriptor.fingerprint } : undefined,
+      value: desiredValue,
+      waitBudgetMs,
+      tabId: targetId,
+    });
+    const script = `(async () => {
+      try {
+        const cfg = ${payloadJson};
+        function resolveByPath(path) {
+          if (!Array.isArray(path) || path.length === 0) return null;
+          let cur = document;
+          for (let i = 0; i < path.length; i++) {
+            const step = path[i];
+            if (!step || typeof step !== 'object') return null;
+            if (step.kind === 'dom') {
+              const kids = Array.from(cur.children || []);
+              let next = kids[step.index] || null;
+              if (!next && step.id && typeof cur.getElementById === 'function') next = cur.getElementById(step.id);
+              if (!next) return null;
+              cur = next;
+            } else if (step.kind === 'shadow') {
+              if (!cur.shadowRoot) return null;
+              cur = cur.shadowRoot;
+            } else if (step.kind === 'iframe') {
+              try { if (!cur.contentDocument) return null; cur = cur.contentDocument; } catch { return null; }
+            } else return null;
+          }
+          return cur && cur.nodeType === 1 ? cur : null;
+        }
+        function queryDeep(sel, root) {
+          if (!root) return null;
+          try { const hit = root.querySelector(sel); if (hit) return hit; } catch (e) { throw e; }
+          const all = root.querySelectorAll ? Array.from(root.querySelectorAll('*')) : [];
+          for (let i = 0; i < all.length; i++) {
+            if (all[i] && all[i].shadowRoot) {
+              const found = queryDeep(sel, all[i].shadowRoot);
+              if (found) return found;
+            }
+          }
+          return null;
+        }
+        function findTarget() {
+          if (cfg.descriptor) {
+            const byPath = resolveByPath(cfg.descriptor.path);
+            if (byPath && byPath.isConnected) return byPath;
+            const id = cfg.descriptor.id || (cfg.descriptor.fingerprint && cfg.descriptor.fingerprint.id);
+            if (id && typeof document.getElementById === 'function') {
+              const byId = document.getElementById(id);
+              if (byId && byId.isConnected) return byId;
+            }
+            const sel = cfg.descriptor.fingerprint && cfg.descriptor.fingerprint.selector;
+            if (sel) return queryDeep(sel, document);
+          }
+          if (cfg.selector) return queryDeep(cfg.selector, document);
+          return null;
+        }
+        let el = findTarget();
+        const deadline = Date.now() + cfg.waitBudgetMs;
+        while ((!el || !el.isConnected) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+          el = findTarget();
+        }
+        if (!el || !el.isConnected) {
+          return {
+            ok: false,
+            code: 'REF_NOT_FOUND',
+            error: 'setControl target not found: ' + (cfg.ref || cfg.selector || 'unknown'),
+            metadata: {
+              nextCall: { tool: 'anti.inspect.snapshot', args: { tabId: cfg.tabId, diff: true, compact: true } },
+            },
+          };
+        }
+        if (el.disabled === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) {
+          return {
+            ok: false,
+            code: 'ELEMENT_DISABLED',
+            error: 'setControl target is disabled',
+            metadata: {
+              nextCall: { tool: 'anti.inspect.snapshot', args: { tabId: cfg.tabId, diff: true, compact: true } },
+            },
+          };
+        }
+        const tag = String(el.tagName || '').toLowerCase();
+        const inputType = tag === 'input' ? String(el.type || (el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase() : '';
+        const isSensitive = inputType === 'password' || (typeof el.hasAttribute === 'function' && el.hasAttribute('data-antifan-secret'));
+        if (tag === 'select') {
+          const opts = Array.from(el.options || []);
+          const wanted = String(cfg.value);
+          const wantedLower = wanted.trim().toLowerCase();
+          const match = opts.find((o) => String(o.value) === wanted)
+            || opts.find((o) => String(o.textContent || '').trim() === wanted.trim())
+            || opts.find((o) => String(o.textContent || '').trim().toLowerCase() === wantedLower);
+          if (!match) {
+            return {
+              ok: false,
+              code: 'ELEMENT_NOT_ACTIONABLE',
+              error: 'No <option> matching "' + wanted + '" in <select>',
+              metadata: {
+                availableOptions: opts.slice(0, 20).map((o) => ({ value: String(o.value), text: String(o.textContent || '').trim().slice(0, 60) })),
+                nextCall: { tool: 'anti.inspect.snapshot', args: { tabId: cfg.tabId, compact: true } },
+              },
+            };
+          }
+          const prevVal = String(el.value ?? '');
+          match.selected = true;
+          el.value = match.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, applied: true, changed: prevVal !== String(el.value), tag, value: String(el.value), selectedText: String(match.textContent || '').trim() };
+        }
+        if (tag === 'input' || tag === 'textarea') {
+          if (el.readOnly === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-readonly') === 'true')) {
+            return {
+              ok: false,
+              code: 'ELEMENT_NOT_ACTIONABLE',
+              error: 'setControl target is readonly',
+              metadata: { nextCall: { tool: 'anti.inspect.snapshot', args: { tabId: cfg.tabId, compact: true } } },
+            };
+          }
+          const prevVal = String(el.value ?? '');
+          const proto = tag === 'textarea'
+            ? (typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement.prototype : null)
+            : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+          const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+          if (typeof el.focus === 'function') { try { el.focus(); } catch {} }
+          if (setter) setter.call(el, cfg.value);
+          else el.value = cfg.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          const curVal = String(el.value ?? '');
+          return {
+            ok: true,
+            applied: curVal === cfg.value,
+            changed: prevVal !== curVal,
+            tag,
+            ...(isSensitive ? { redacted: true } : { value: curVal }),
+          };
+        }
+        if (el.isContentEditable === true || (typeof el.getAttribute === 'function' && el.getAttribute('contenteditable') !== null && el.getAttribute('contenteditable') !== 'false')) {
+          const prevText = String(el.textContent || '');
+          if (typeof el.focus === 'function') { try { el.focus(); } catch {} }
+          el.textContent = cfg.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, applied: true, changed: prevText !== cfg.value, tag, ...(isSensitive ? { redacted: true } : { value: String(el.textContent || '') }) };
+        }
+        return {
+          ok: false,
+          code: 'ELEMENT_NOT_ACTIONABLE',
+          error: 'setControl with value requires <select>, <input>, <textarea>, or [contenteditable]; got <' + tag + '>',
+          metadata: { nextCall: { tool: 'anti.inspect.snapshot', args: { tabId: cfg.tabId, compact: true } } },
+        };
+      } catch (err) {
+        return { ok: false, code: 'EXECUTION_ERROR', error: err && err.message ? err.message : String(err) };
+      }
+    })()`;
+    const raw = await this.executeInIsolatedWorld(wc, script);
+    const res = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    if (!res || res.ok !== true) {
+      return {
+        success: false,
+        reason: typeof res?.error === 'string' ? res.error : 'setControl value update failed',
+        data: res ? { ...(typeof res.code === 'string' ? { code: res.code } : {}), ...(res.metadata && typeof res.metadata === 'object' ? { metadata: res.metadata } : {}) } : undefined,
+      };
+    }
+    return { success: true, data: res };
+  }
+
+  /**
+   * Real condition-based polling for `waitCondition` sequence steps:
+   * supports `selector`, `urlIncludes`, and `textIncludes` (AND semantics when combined),
+   * default 3000 ms, capped at 15000 ms, polled every 100 ms.
+   */
+  private async waitForSequenceCondition(
+    wc: Electron.WebContents,
+    action: SequenceActionItem
+  ): Promise<{ success: boolean; data: Record<string, unknown>; reason?: string }> {
+    const selector = typeof action.selector === 'string' && action.selector.trim() ? action.selector.trim() : undefined;
+    const urlIncludes = typeof action.urlIncludes === 'string' && action.urlIncludes.length > 0 ? action.urlIncludes : undefined;
+    const textIncludes = typeof action.textIncludes === 'string' && action.textIncludes.length > 0 ? action.textIncludes : undefined;
+    if (!selector && !urlIncludes && !textIncludes) {
+      return {
+        success: false,
+        data: { matched: false },
+        reason: 'waitCondition requires at least one of selector, urlIncludes, or textIncludes',
+      };
+    }
+    const rawTimeout = typeof action.timeoutMs === 'number' && Number.isFinite(action.timeoutMs)
+      ? action.timeoutMs
+      : WAIT_CONDITION_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = Math.max(WAIT_CONDITION_MIN_TIMEOUT_MS, Math.min(WAIT_CONDITION_MAX_TIMEOUT_MS, Math.floor(rawTimeout)));
+    const conditions = {
+      ...(selector ? { selector } : {}),
+      ...(urlIncludes ? { urlIncludes } : {}),
+      ...(textIncludes ? { textIncludes } : {}),
+    };
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+
+    const probeScript = (selector || textIncludes)
+      ? `(() => {
+          const sel = ${JSON.stringify(selector ?? null)};
+          const txt = ${JSON.stringify(textIncludes ?? null)};
+          let selectorOk = !sel;
+          let textOk = !txt;
+          if (sel) {
+            function findDeep(s, root) {
+              if (!root) return null;
+              const hit = root.querySelector ? root.querySelector(s) : null;
+              if (hit) return hit;
+              const all = root.querySelectorAll ? Array.from(root.querySelectorAll('*')) : [];
+              for (let i = 0; i < all.length; i++) {
+                if (all[i] && all[i].shadowRoot) {
+                  const nested = findDeep(s, all[i].shadowRoot);
+                  if (nested) return nested;
+                }
+              }
+              return null;
+            }
+            try {
+              const el = findDeep(sel, document);
+              if (el && el.isConnected !== false) {
+                let visible = true;
+                try {
+                  const st = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+                  if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0)) {
+                    visible = false;
+                  }
+                } catch {}
+                selectorOk = visible;
+              } else {
+                selectorOk = false;
+              }
+            } catch (e) {
+              return { invalidSelector: true, error: e && e.message ? e.message : String(e) };
+            }
+          }
+          if (txt) {
+            const bodyText = (document.body && typeof document.body.innerText === 'string' && document.body.innerText)
+              || (document.body && typeof document.body.textContent === 'string' && document.body.textContent)
+              || (document.documentElement && typeof document.documentElement.textContent === 'string' && document.documentElement.textContent)
+              || '';
+            textOk = bodyText.includes(txt);
+          }
+          return { selectorOk, textOk };
+        })()`
+      : undefined;
+
+    for (;;) {
+      if (wc.isDestroyed()) {
+        return {
+          success: false,
+          data: { matched: false, timedOut: false, elapsedMs: Date.now() - startedAt, timeoutMs, conditions },
+          reason: 'WebContents destroyed during waitCondition',
+        };
+      }
+      const currentUrl = wc.getURL();
+      const urlOk = !urlIncludes || currentUrl.includes(urlIncludes);
+      let domOk = true;
+      if (urlOk && probeScript) {
+        try {
+          const probe = await this.executeInIsolatedWorld(wc, probeScript);
+          const rec = probe && typeof probe === 'object' ? (probe as Record<string, unknown>) : null;
+          if (rec?.invalidSelector === true) {
+            return {
+              success: false,
+              data: { matched: false, timedOut: false, elapsedMs: Date.now() - startedAt, timeoutMs, url: currentUrl, conditions },
+              reason: `Invalid selector in waitCondition "${selector}": ${String(rec.error || 'SyntaxError')}`,
+            };
+          }
+          domOk = Boolean(rec && rec.selectorOk === true && rec.textOk === true);
+        } catch {
+          domOk = false;
+        }
+      }
+      if (urlOk && domOk) {
+        return {
+          success: true,
+          data: {
+            matched: true,
+            elapsedMs: Date.now() - startedAt,
+            timeoutMs,
+            url: currentUrl,
+            conditions,
+          },
+        };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const descParts = [
+          ...(selector ? [`selector=${JSON.stringify(selector)}`] : []),
+          ...(urlIncludes ? [`urlIncludes=${JSON.stringify(urlIncludes)}`] : []),
+          ...(textIncludes ? [`textIncludes=${JSON.stringify(textIncludes)}`] : []),
+        ];
+        return {
+          success: false,
+          data: {
+            matched: false,
+            timedOut: true,
+            elapsedMs: Date.now() - startedAt,
+            timeoutMs,
+            url: currentUrl,
+            conditions,
+          },
+          reason: `waitCondition timed out after ${timeoutMs}ms waiting for ${descParts.join(' & ')}`,
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(WAIT_CONDITION_POLL_INTERVAL_MS, remaining)));
+    }
+  }
+
   public async executeActionSequence(params: ActionSequenceParams): Promise<ActionSequenceResult> {
     const rawActions = params?.actions;
     if (!Array.isArray(rawActions) || rawActions.length === 0) {
@@ -2078,8 +2634,15 @@ export class TabAutomationHost {
     let initialUrl = wc.getURL();
     let initialGen = this.ctx.getSemanticDocumentGeneration(targetId, effectivePane);
     let finalSnapshot: string | undefined;
-    let finalScreenshot: string | undefined;
+    let finalScreenshot: string | SequenceScreenshotArtifact | undefined;
 
+    const needsInputSurface = rawActions.some((step) => {
+      if (!step || typeof step !== 'object') return false;
+      const t = step.type;
+      return t === 'click' || t === 'type' || t === 'hover' || t === 'pressKey' || t === 'setControl' || t === 'screenshot' || t === 'snapshot';
+    });
+
+    const runSteps = async (): Promise<ActionSequenceResult> => {
     for (let i = 0; i < rawActions.length; i++) {
       const action = rawActions[i];
       if (!action || typeof action !== 'object') {
@@ -2096,7 +2659,7 @@ export class TabAutomationHost {
         const curUrl = wc.isDestroyed() ? '' : wc.getURL();
         const curGen = this.ctx.getSemanticDocumentGeneration(targetId, effectivePane);
         if (curUrl !== initialUrl || curGen !== initialGen) {
-          if (action.type === 'click' || action.type === 'type' || action.type === 'hover' || action.type === 'scroll') {
+          if (action.type === 'click' || action.type === 'type' || action.type === 'hover' || action.type === 'scroll' || action.type === 'setControl') {
             return {
               success: true,
               executedCount: i,
@@ -2160,6 +2723,9 @@ export class TabAutomationHost {
               locator: action.locator,
               x: action.x,
               y: action.y,
+              trusted: action.trusted,
+              force: action.force,
+              actionTimeoutMs: action.actionTimeoutMs,
               expectNavigation: action.expectNavigation,
               navigationTimeoutMs: action.navigationTimeoutMs,
               tabId: targetId,
@@ -2177,6 +2743,9 @@ export class TabAutomationHost {
               locator: action.locator,
               text: action.text || '',
               clear: action.clear,
+              trusted: action.trusted,
+              force: action.force,
+              actionTimeoutMs: action.actionTimeoutMs,
               expectNavigation: action.expectNavigation,
               navigationTimeoutMs: action.navigationTimeoutMs,
               tabId: targetId,
@@ -2193,6 +2762,7 @@ export class TabAutomationHost {
               selector: action.selector,
               ref: action.ref,
               locator: action.locator,
+              actionTimeoutMs: action.actionTimeoutMs,
               tabId: targetId,
               paneId: effectivePane,
             });
@@ -2208,12 +2778,45 @@ export class TabAutomationHost {
               locator: action.locator,
               x: action.x,
               y: action.y,
+              force: action.force,
+              actionTimeoutMs: action.actionTimeoutMs,
               tabId: targetId,
               paneId: effectivePane,
             });
             stepSuccess = res.success;
             stepData = res.data;
             if (!res.success) stepError = res.reason || 'Hover failed';
+            break;
+          }
+          case 'setControl': {
+            if (action.value !== undefined) {
+              const res = await this.setControlValueInSequence(wc, targetId, effectivePane, action);
+              stepSuccess = res.success;
+              stepData = res.data;
+              if (!res.success) stepError = res.reason || 'setControl failed';
+            } else {
+              const rawState = action.state !== undefined ? action.state : (action.checked !== undefined ? action.checked : action.selected);
+              if (rawState === undefined) {
+                stepSuccess = false;
+                stepError = 'setControl step requires state, checked, selected, or value';
+              } else {
+                const desired = parseControlStateInput(rawState);
+                const res = await this.setControl({
+                  ref: action.ref,
+                  selector: action.selector,
+                  locator: action.locator,
+                  state: desired,
+                  trusted: action.trusted,
+                  force: action.force,
+                  actionTimeoutMs: action.actionTimeoutMs,
+                  tabId: targetId,
+                  paneId: effectivePane,
+                });
+                stepSuccess = res.success;
+                stepData = res.data;
+                if (!res.success) stepError = res.reason || 'setControl failed';
+              }
+            }
             break;
           }
           case 'pressKey': {
@@ -2253,14 +2856,108 @@ export class TabAutomationHost {
             stepData = { waitedMs: waitMs };
             break;
           }
+          case 'waitCondition': {
+            const condRes = await this.waitForSequenceCondition(wc, action);
+            stepSuccess = condRes.success;
+            stepData = condRes.data;
+            if (!condRes.success) {
+              stepError = condRes.reason || 'waitCondition failed';
+            } else if (!wc.isDestroyed()) {
+              // Caller explicitly waited for a live condition (e.g. post-click URL or DOM arrival);
+              // advance the sequence baseline so subsequent selector/locator steps do not trip break-on-navigate.
+              initialUrl = wc.getURL();
+              initialGen = this.ctx.getSemanticDocumentGeneration(targetId, effectivePane);
+            }
+            break;
+          }
           case 'screenshot': {
             const format = action.format || 'jpeg';
             const quality = action.quality ?? 85;
             if (this.ctx.tabDevToolsHost) {
-              const shot = await this.ctx.tabDevToolsHost.captureScreenshot(undefined, targetId, effectivePane, { format, quality });
+              const shot = await this.ctx.tabDevToolsHost.captureScreenshot(undefined, targetId, effectivePane, {
+                format,
+                quality,
+                ...(typeof action.maxWidth === 'number' ? { maxWidth: action.maxWidth } : {}),
+              });
               stepSuccess = !!shot;
-              stepData = { captured: true, byteLength: shot.length };
-              finalScreenshot = shot;
+              const decodedBuf = shot ? Buffer.from(shot, 'base64') : Buffer.alloc(0);
+              const detectedMime: 'image/png' | 'image/jpeg' =
+                decodedBuf.length >= 4 && decodedBuf[0] === 0x89 && decodedBuf[1] === 0x50 && decodedBuf[2] === 0x4e && decodedBuf[3] === 0x47
+                  ? 'image/png'
+                  : decodedBuf.length >= 3 && decodedBuf[0] === 0xff && decodedBuf[1] === 0xd8 && decodedBuf[2] === 0xff
+                  ? 'image/jpeg'
+                  : format === 'png'
+                  ? 'image/png'
+                  : 'image/jpeg';
+              let stagedArtifact: SequenceScreenshotArtifact | undefined;
+              if (shot && decodedBuf.length > 0) {
+                const stager = params.stageScreenshotArtifact ?? this.ctx.stageScreenshotArtifact;
+                const store = params.artifactStore ?? this.ctx.artifactStore;
+                try {
+                  let rawStaged: ArtifactRef | SequenceScreenshotArtifact | Record<string, unknown> | null | undefined;
+                  if (typeof stager === 'function') {
+                    rawStaged = await stager({
+                      data: decodedBuf,
+                      mime: detectedMime,
+                      tabId: targetId,
+                      paneId: effectivePane,
+                    });
+                  } else if (store && (typeof store.stageAsync === 'function' || typeof store.stage === 'function')) {
+                    const stageInput = {
+                      kind: 'screenshot' as const,
+                      mime: detectedMime,
+                      data: decodedBuf,
+                      runId: 'sequence-run',
+                      attemptId: `sequence-${Date.now()}`,
+                      projectId: CONTROL_PLANE_DEFAULT_PROJECT_ID,
+                      workspaceId: 'workspace-unbound',
+                      maxBytes: 8 * 1024 * 1024,
+                      overflowMode: 'reject' as const,
+                    };
+                    rawStaged = typeof store.stageAsync === 'function'
+                      ? await store.stageAsync(stageInput)
+                      : store.stage!(stageInput);
+                  }
+                  if (rawStaged && typeof rawStaged === 'object') {
+                    const rec = rawStaged as Record<string, unknown>;
+                    const artifactId =
+                      typeof rec.artifactId === 'string' && rec.artifactId
+                        ? rec.artifactId
+                        : typeof rec.id === 'string' && rec.id
+                        ? rec.id
+                        : '';
+                    if (artifactId) {
+                      const rawMime = typeof rec.mimeType === 'string' ? rec.mimeType : typeof rec.mime === 'string' ? rec.mime : detectedMime;
+                      const normalizedMime: 'image/png' | 'image/jpeg' = rawMime === 'image/png' ? 'image/png' : 'image/jpeg';
+                      stagedArtifact = {
+                        _type: 'ArtifactRef',
+                        artifactId,
+                        id: artifactId,
+                        mimeType: normalizedMime,
+                        mime: normalizedMime,
+                        byteLength: typeof rec.byteLength === 'number' ? rec.byteLength : decodedBuf.length,
+                        sha256: typeof rec.sha256 === 'string' ? rec.sha256 : '',
+                        ...(typeof rec.path === 'string' && rec.path ? { path: rec.path } : {}),
+                      };
+                    }
+                  }
+                } catch {
+                  // Fallback to legacy string payload if artifact staging fails.
+                }
+              }
+              if (stagedArtifact) {
+                stepData = {
+                  captured: true,
+                  staged: true,
+                  artifactId: stagedArtifact.artifactId,
+                  byteLength: stagedArtifact.byteLength,
+                  mimeType: stagedArtifact.mimeType,
+                };
+                finalScreenshot = stagedArtifact;
+              } else {
+                stepData = { captured: true, byteLength: decodedBuf.length || shot.length, mimeType: detectedMime };
+                finalScreenshot = shot;
+              }
             } else {
               stepSuccess = false;
               stepError = 'DevToolsHost unavailable for screenshot';
@@ -2268,9 +2965,33 @@ export class TabAutomationHost {
             break;
           }
           case 'snapshot': {
-            const snap = await this.agentSnapshot(targetId, effectivePane);
+            const hasFormatOpts = action.compact === true || action.diff === true || action.maxItems !== undefined;
+            const formatOptions: SnapshotFormatOptions | undefined = hasFormatOpts
+              ? {
+                  ...(action.compact === true ? { compact: true } : {}),
+                  ...(action.diff === true ? { diff: true } : {}),
+                  ...(typeof action.maxItems === 'number' && Number.isFinite(action.maxItems) ? { maxItems: action.maxItems } : {}),
+                }
+              : undefined;
+            const prevSnapshotText = hasFormatOpts ? finalSnapshot : undefined;
+            const rawSnap = await this.agentSnapshot(targetId, effectivePane, action.selector, action.viewportOnly, formatOptions);
+            let snap = rawSnap;
+            // Only apply fallback post-formatting when a caller/test overrode `agentSnapshot` without honoring formatOptions.
+            const alreadyFormatted = rawSnap.includes('[diff:') || rawSnap.includes('# section "');
+            if (hasFormatOpts && this.agentSnapshot !== TabAutomationHost.prototype.agentSnapshot && rawSnap && !alreadyFormatted) {
+              const transformed = transformFormattedSnapshot(rawSnap, prevSnapshotText, formatOptions);
+              if (transformed.totalCount > 0) {
+                snap = transformed.formattedText;
+              }
+            }
             stepSuccess = !!snap;
-            stepData = { snapshotLength: snap.length };
+            stepData = {
+              snapshotLength: snap.length,
+              ...(action.compact === true ? { compact: true } : {}),
+              ...(action.diff === true ? { diff: true } : {}),
+              ...(action.viewportOnly === true ? { viewportOnly: true } : {}),
+              ...(typeof action.maxItems === 'number' ? { maxItems: action.maxItems } : {}),
+            };
             finalSnapshot = snap;
             break;
           }
@@ -2348,7 +3069,7 @@ export class TabAutomationHost {
       }
 
       // Safety 2: Auto-Wait Settle Time
-      const settleMs = typeof action.settleMs === 'number' ? action.settleMs : (action.type === 'click' || action.type === 'type' || action.type === 'pressKey' ? 50 : 0);
+      const settleMs = typeof action.settleMs === 'number' ? action.settleMs : (action.type === 'click' || action.type === 'type' || action.type === 'pressKey' || action.type === 'setControl' ? 50 : 0);
       if (settleMs > 0 && i < rawActions.length - 1) {
         await new Promise((resolve) => setTimeout(resolve, settleMs));
       }
@@ -2377,6 +3098,11 @@ export class TabAutomationHost {
       finalSnapshot,
       finalScreenshot,
     };
+    };
+
+    return needsInputSurface && this.ctx.getActiveTabId() !== targetId
+      ? this.withInputSurface(targetId, effectivePane, runSteps)
+      : runSteps();
   }
 
   public async agentTrajectoryInternal(
@@ -2477,7 +3203,13 @@ export class TabAutomationHost {
     return { success: res.success, executedSteps: 0, totalSteps: params?.steps?.length || 0, reason: res.reason };
   }
 
-  private async internalCollectSnapshot(targetId: string, effectivePane: SplitPaneId, selector?: string, viewportOnly?: boolean): Promise<string> {
+  private async internalCollectSnapshot(
+    targetId: string,
+    effectivePane: SplitPaneId,
+    selector?: string,
+    viewportOnly?: boolean,
+    formatOptions?: SnapshotFormatOptions
+  ): Promise<string> {
     if (!this.ctx.getTabRecord(targetId)) throw new CapabilityError('TARGET_STALE', 'Snapshot tab was closed', { tabId: targetId });
     const curWc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!curWc || curWc.isDestroyed()) throw new CapabilityError('TARGET_STALE', 'Snapshot surface is unavailable', { tabId: targetId });
@@ -2523,6 +3255,7 @@ export class TabAutomationHost {
         documentGeneration: curGen,
         documentUrl: curUrl,
         rawDescriptors,
+        ...(formatOptions ? { formatOptions } : {}),
       });
 
       const frames = rawRes && typeof rawRes === 'object' && 'opaqueFrames' in rawRes ? rawRes.opaqueFrames : undefined;
@@ -2538,7 +3271,13 @@ export class TabAutomationHost {
     }
   }
 
-  public async agentSnapshot(tabId?: string, paneId?: SplitPaneId, selector?: string, viewportOnly?: boolean): Promise<string> {
+  public async agentSnapshot(
+    tabId?: string,
+    paneId?: SplitPaneId,
+    selector?: string,
+    viewportOnly?: boolean,
+    formatOptions?: SnapshotFormatOptions
+  ): Promise<string> {
     const targetId = this.resolveAutomationTargetId(tabId, 'agentSnapshot');
     const target = this.ctx.getTabRecord(targetId);
     if (!target) throw new CapabilityError('TARGET_STALE', 'Snapshot tab was closed', { tabId: targetId });
@@ -2546,9 +3285,12 @@ export class TabAutomationHost {
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
-    if (!wc || wc.isDestroyed()) return '';
-    return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
-      return await this.internalCollectSnapshot(targetId, effectivePane, selector, viewportOnly);
+    if (!wc || wc.isDestroyed()) throw new CapabilityError('TARGET_STALE', 'Snapshot surface is unavailable', { tabId: targetId });
+    return this.ctx.runTargetOperation(targetId, effectivePane, () => {
+      const collect = () => this.internalCollectSnapshot(targetId, effectivePane, selector, viewportOnly, formatOptions);
+      return this.ctx.withPaintingSurface && this.ctx.getActiveTabId() !== targetId
+        ? this.ctx.withPaintingSurface(targetId, effectivePane, collect)
+        : collect();
     });
   }
 
@@ -3048,9 +3790,11 @@ export class TabAutomationHost {
     documentUrl: string,
     action: 'probe' | 'focus',
     force?: boolean,
-    controlState?: boolean
+    controlState?: boolean,
+    actionTimeoutMs?: number
   ): string {
     const scrolling = action === 'focus' ? {} : { scrollIntoView: false };
+    const timeoutField = actionTimeoutMs !== undefined ? { actionTimeoutMs: clampActionTimeoutMs(actionTimeoutMs) } : {};
     const rawRef = typeof endpoint.ref === 'string' ? endpoint.ref.trim() : '';
     if (rawRef) {
       const registry = this.ctx.semanticRefRegistry;
@@ -3075,6 +3819,8 @@ export class TabAutomationHost {
         force,
         ...scrolling,
         ...(controlState ? { controlState: true } : {}),
+        ...timeoutField,
+        tabId: targetId,
         documentUrl,
         nonce: descriptor.nonce,
       });
@@ -3088,6 +3834,8 @@ export class TabAutomationHost {
         force,
         ...scrolling,
         ...(controlState ? { controlState: true } : {}),
+        ...timeoutField,
+        tabId: targetId,
         documentUrl,
         nonce: generateCollectionNonce(),
       });

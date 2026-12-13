@@ -24,18 +24,9 @@ import { registerArtifactCapabilities } from '../tools/artifact-capabilities';
 import {
   registerDiagnosticsCapabilities,
   type BrowserDiagnosticsAggregate,
-  type DiagnosticsMemoryMask,
   type DiagnosticsMemoryProviders,
   type WebContentsSummary,
 } from '../tools/diagnostics-capabilities';
-import {
-  createForMeLockedError,
-  enforceAgentCapabilityAccess,
-  isPersonalOwnerPath,
-  PersonalOwnerLockService,
-  type TabDisplayHint,
-  type TabOwnershipResolution,
-} from '../security/personal-owner-lock';
 import { registerAutomationCapabilities } from '../tools/automation-capabilities';
 import { registerTerminalCapabilities, resolveHomeBaseTerminal, isLiveSplitOf, isLiveTerminal, type TerminalHostAuthority, type TerminalOwnershipPort } from '../tools/terminal-capabilities';
 import { LeaderRegistry } from '../leader/leader-registry';
@@ -56,8 +47,6 @@ import {
   canonicalizeWorkspaceRoot,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
   type ExecutionAttachmentRecord,
-  isPersonalOwnerProjectId,
-  isPersonalOwnerWorkspaceId,
   issueRuntimeLease,
   McpAuditEvent,
   RuntimeFeatureSwitch,
@@ -142,16 +131,8 @@ export interface ControlPlaneRuntimeOptions {
    * that measures in a different project than the terminal resolved to.
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
-  /**
-   * Full tab ownership resolution including partition / personalOwnerOnly flags for For Me lock.
-   */
-  resolveTabOwnership?: (tabId: string) => TabOwnershipResolution | undefined;
-  /** Owner-only display hints (title/URL) for UI approval modals — never returned to agents. */
-  getTabDisplayHint?: (tabId: string) => TabDisplayHint | undefined;
-  /** Shared in-RAM owner lock service for "For Me". */
-  personalOwnerLock?: PersonalOwnerLockService;
+  /** Full tab ownership resolution for the tab, as this host sees it. */
   /** Live renderer PIDs + protected paths to mask in anti.diagnostics.memory. */
-  getPersonalOwnerMemoryMask?: () => DiagnosticsMemoryMask;
   /**
    * A Leader terminal drives the tabs of its workers' projects: true when `terminalSessionId` is a
    * Leader that owns `tabId` that way. Lifts the foreign-project refusal for that Leader's own
@@ -211,7 +192,6 @@ export class ControlPlaneRuntime {
   readonly workflowEngine: WorkflowEngine;
   readonly workflowRegistry: WorkflowRegistry;
   readonly spawnQueue: ISpawnQueue;
-  readonly personalOwnerLock: PersonalOwnerLockService;
   private leaseState: RuntimeLease;
   private switchState: RuntimeFeatureSwitch = { mode: 'standalone', lifecycle: 'active' };
   private workspaceRoot: string;
@@ -272,7 +252,7 @@ export class ControlPlaneRuntime {
     this.events = new EventStore({ filePath: path.join(options.dataRoot, 'events.jsonl'), projectId: options.projectId, workspaceId: options.workspaceId });
     this.receipts = new ReceiptStore({ filePath: path.join(options.dataRoot, 'receipts.jsonl') });
     this.ledger = new InvocationLedger({ dataRoot: options.dataRoot });
-    this.artifacts = new ArtifactStore({ root: path.join(options.dataRoot, 'artifacts'), ...options.artifactStoreOptions });
+    this.artifacts = new ArtifactStore({ root: path.join(options.dataRoot, 'artifacts'), deferRehydrate: true, ...options.artifactStoreOptions });
     this.workspaceRoot = initialWorkspaceRoot;
     this.leaseState = issueRuntimeLease(options.projectId, options.workspaceId, 30_000, options.hostEpoch ?? 1);
     this.runs = new RunService(
@@ -304,18 +284,6 @@ export class ControlPlaneRuntime {
       this.ledger.evictPartition(record.id);
     });
     this.files = new WorkspaceFilePort();
-    this.personalOwnerLock = options.personalOwnerLock ?? new PersonalOwnerLockService();
-    const resolveTabOwnership = options.resolveTabOwnership ?? ((tabId: string): TabOwnershipResolution | undefined => {
-      const aff = options.resolveTabAffiliation?.(tabId);
-      if (!aff) return undefined;
-      return {
-        canonicalTabId: tabId,
-        projectId: aff.projectId,
-        workspaceId: aff.workspaceId,
-        capsuleId: aff.capsuleId,
-        personalOwnerOnly: this.projects.isPersonalOwnerProject(aff.projectId),
-      };
-    });
     this.capabilities = new CapabilityCatalogue({
       runtime: this.switchState,
       projectId: options.projectId,
@@ -342,18 +310,6 @@ export class ControlPlaneRuntime {
       // Read lazily at dispatch time: the device adapter registers after this runtime is constructed,
       // so the binding must be resolved per request rather than captured here.
       getDeviceBinding: () => this.deviceManager?.getLiveBinding(),
-      personalOwnerGuard: ({ name, params, context }) => {
-        enforceAgentCapabilityAccess({
-          capabilityName: name,
-          params,
-          context,
-          resolveTabOwnership,
-          getTabDisplayHint: options.getTabDisplayHint,
-          isPersonalOwnerProject: (id) => this.projects.isPersonalOwnerProject(id),
-          callerWorkspaceRoot: this.getWorkspaceRoot() || undefined,
-          lockService: this.personalOwnerLock,
-        });
-      },
     });
     this.transport = new CapabilityTransportAdapter(this.capabilities, this.runs.attachments, this.ledger);
     this.terminal = options.terminal ?? TerminalManager.getInstance();
@@ -403,9 +359,6 @@ export class ControlPlaneRuntime {
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
     const diagnosticsProviders: Partial<DiagnosticsMemoryProviders> = {};
-    if (options.getPersonalOwnerMemoryMask) {
-      diagnosticsProviders.getPersonalOwnerMemoryMask = options.getPersonalOwnerMemoryMask;
-    }
     if (options.getBrowserDiagnostics) {
       diagnosticsProviders.getBrowserDiagnostics = options.getBrowserDiagnostics;
     }
@@ -473,8 +426,10 @@ export class ControlPlaneRuntime {
     // Dead partitions are pruned inside initialize(), before replay, so ledgerMs covers both.
     await this.ledger.initialize(this.runs.attachments.getActiveRecordIds());
     const t2 = performance.now();
+    this.artifacts.ensureRehydrated();
+    const t3 = performance.now();
     this.spawnQueue.recoverAndArmIfNeeded();
-    recordBenchmark({ surface: 'startup', name: 'cpInitBreakdown', extra: { attachmentsMs: Math.round(t1 - t0), ledgerMs: Math.round(t2 - t1) } });
+    recordBenchmark({ surface: 'startup', name: 'cpInitBreakdown', extra: { attachmentsMs: Math.round(t1 - t0), ledgerMs: Math.round(t2 - t1), artifactsMs: Math.round(t3 - t2) } });
   }
   public getResourceStats(): ControlPlaneResourceStats {
     return {
@@ -996,17 +951,6 @@ export class ControlPlaneRuntime {
     declaredWorkspaceId?: string;
     allowCwdFallback?: boolean;
   }): WorkspaceRecord {
-    if (
-      this.projects.isPersonalOwnerProject(options.declaredProjectId) ||
-      this.projects.isPersonalOwnerProject(options.projectId) ||
-      isPersonalOwnerProjectId(options.declaredProjectId) ||
-      isPersonalOwnerProjectId(options.projectId) ||
-      isPersonalOwnerWorkspaceId(options.declaredWorkspaceId) ||
-      isPersonalOwnerWorkspaceId(options.workspaceId) ||
-      isPersonalOwnerPath(options.cwd)
-    ) {
-      throw createForMeLockedError('Agent sessions cannot attach to personal project "For Me".');
-    }
     if (options.originTerminalSessionId) {
       const scope = this.resolveTerminalScope(options.originTerminalSessionId);
       if (options.requireMeasuredTerminalScope && scope.kind !== 'measured') {

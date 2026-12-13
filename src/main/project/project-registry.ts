@@ -6,12 +6,7 @@ import {
   WorkspaceRecord,
   ProjectShopBinding,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
-  PERSONAL_OWNER_LOCK_CODE,
-  PERSONAL_OWNER_PROJECT_ID,
-  PERSONAL_OWNER_PROJECT_NAME,
-  PERSONAL_OWNER_WORKSPACE_ID,
   isControlPlaneId,
-  isPersonalOwnerProjectId,
   makeControlPlaneId,
   parseShopId,
   sanitizeProjectShopBinding,
@@ -364,48 +359,12 @@ export class ProjectRegistry {
     return { ...stored };
   }
 
-  isPersonalOwnerProject(projectId?: string | null): boolean {
-    if (!projectId || typeof projectId !== 'string') return false;
-    const trimmed = projectId.trim();
-    if (isPersonalOwnerProjectId(trimmed)) return true;
-    const existing = this.projects.get(trimmed);
-    return existing?.personalOwnerOnly === true;
-  }
-
-  ensurePersonalOwnerProject(workspacePath: string, dataRoot: string): { project: ProjectRecord; workspace: WorkspaceRecord } {
-    const resolvedRoot = path.resolve(workspacePath);
-    const resolvedDataRoot = path.resolve(dataRoot);
-    const now = Date.now();
-    const existing = this.projects.get(PERSONAL_OWNER_PROJECT_ID);
-    const project = this.registerProject({
-      id: PERSONAL_OWNER_PROJECT_ID,
-      name: PERSONAL_OWNER_PROJECT_NAME,
-      dataRoot: resolvedDataRoot,
-      state: 'open',
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-      personalOwnerOnly: true,
-    });
-    const existingWs = this.workspaces.get(PERSONAL_OWNER_WORKSPACE_ID);
-    const workspace = this.registerWorkspace({
-      id: PERSONAL_OWNER_WORKSPACE_ID,
-      projectId: PERSONAL_OWNER_PROJECT_ID,
-      rootPath: resolvedRoot,
-      state: 'attached',
-      createdAt: existingWs?.createdAt ?? now,
-      updatedAt: now,
-    });
-    return { project, workspace };
-  }
-
   registerProject(project: ProjectRecord): ProjectRecord {
     const id = validateControlPlaneId(project.id, 'project');
     const previous = this.projects.get(id);
-    const personalOwnerOnly = isPersonalOwnerProjectId(id) || project.personalOwnerOnly === true || previous?.personalOwnerOnly === true;
     const record: ProjectRecord = this.withStoredAppearance({
       ...project,
       id,
-      ...(personalOwnerOnly ? { personalOwnerOnly: true } : {}),
       dataRoot: path.resolve(project.dataRoot),
     });
     this.projects.set(id, record);
@@ -773,15 +732,93 @@ export class ProjectRegistry {
     return { ...project };
   }
 
+  /**
+   * Rename a registered project in place while preserving its id, appearance (colour/star),
+   * shop bindings, state, and workspace path indexes.
+   */
+  renameProject(projectId: string, name: string): ProjectRecord {
+    const validId = validateControlPlaneId(projectId, 'project');
+    const existing = this.projects.get(validId);
+    if (!existing) throw new Error(`Project not found: ${projectId}`);
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Project name is required');
+    }
+    const trimmedName = name.trim();
+    const updated = this.withStoredAppearance({
+      ...existing,
+      name: trimmedName,
+      updatedAt: Date.now(),
+    });
+    this.projects.set(validId, updated);
+    return { ...updated };
+  }
+
+  /**
+   * Relocate an existing workspace to a new root directory in place while keeping the owning
+   * project id, appearance (colour/star), and shop bindings intact, and updating path indexes.
+   * Refuses if the target canonical path is already owned by a different open project.
+   */
+  relocateWorkspace(projectId: string, workspaceId: string, newRootPath: string): WorkspaceRecord {
+    const validProjectId = validateControlPlaneId(projectId, 'project');
+    const validWorkspaceId = validateControlPlaneId(workspaceId, 'workspace');
+    const project = this.projects.get(validProjectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    const existing = this.workspaces.get(validWorkspaceId);
+    if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
+    if (existing.projectId !== validProjectId) {
+      throw new Error('Workspace does not belong to Project');
+    }
+    if (typeof newRootPath !== 'string' || !newRootPath.trim()) {
+      throw new Error('New workspace rootPath is required');
+    }
+
+    const resolved = path.resolve(newRootPath.trim());
+    let canonicalRoot = resolved;
+    try {
+      canonicalRoot = fs.realpathSync.native(resolved);
+    } catch {
+      // Allow callers/tests to relocate to a resolved path even if realpath cannot resolve it.
+    }
+    const newPathKey = normalizeProjectPath(canonicalRoot);
+
+    if (
+      newPathKey &&
+      validProjectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID &&
+      existing.state === 'attached' &&
+      project.state === 'open'
+    ) {
+      const openOwner = this.openPathIndex.get(newPathKey);
+      if (openOwner && openOwner.projectId !== validProjectId) {
+        const ownerWs = this.workspaces.get(openOwner.workspaceId);
+        const ownerProject = this.projects.get(openOwner.projectId);
+        if (ownerWs && ownerWs.state === 'attached' && ownerProject && ownerProject.state === 'open') {
+          throw new Error(
+            `Cannot relocate workspace "${canonicalRoot}" for ${validProjectId}: already attached to open project ${openOwner.projectId} (${openOwner.workspaceId})`,
+          );
+        }
+        this.openPathIndex.delete(newPathKey);
+      }
+    }
+
+    const now = Date.now();
+    const updated: WorkspaceRecord = {
+      ...existing,
+      rootPath: canonicalRoot,
+      updatedAt: now,
+    };
+    this.workspaces.set(validWorkspaceId, updated);
+    this.indexWorkspace(updated, existing);
+
+    const refreshedProject = this.withStoredAppearance({
+      ...project,
+      updatedAt: now,
+    });
+    this.projects.set(validProjectId, refreshedProject);
+    return { ...updated };
+  }
+
   closeProject(projectId: string): ProjectRecord {
     const project = this.getProject(projectId);
-    if (isPersonalOwnerProjectId(project.id) || project.personalOwnerOnly === true) {
-      throw new CapabilityError(
-        'POLICY_DENIED',
-        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot be closed or removed.`,
-        { code: PERSONAL_OWNER_LOCK_CODE, reasonCode: PERSONAL_OWNER_LOCK_CODE, locked: true },
-      );
-    }
     if (project.state === 'closed') return project;
     project.state = 'closed';
     project.updatedAt = Date.now();
@@ -944,7 +981,7 @@ export class ProjectRegistry {
     const entry = this.openPathIndex.get(key);
     if (!entry) return [];
     const ws = this.workspaces.get(entry.workspaceId);
-    if (!ws || ws.state !== 'attached' || ws.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || this.isPersonalOwnerProject(ws.projectId)) return [];
+    if (!ws || ws.state !== 'attached' || ws.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) return [];
     return [{ ...ws }];
   }
 

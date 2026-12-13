@@ -77,17 +77,25 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), false);
   });
 
-  it('opens the project\'s Web Hub on a header click; its tab click returns to the terminal', async () => {
+  it('switches to a project\'s terminal on a header click instead of opening its Web', async () => {
     const harness = await loadManager();
     seed(harness, [
       { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
       { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
     ], 'a1');
+    const docked: string[] = [];
+    harness.api.projectWeb = async (payload: { op: string; projectId?: string }) => {
+      if (payload.op === 'dock' && payload.projectId) docked.push(payload.projectId);
+      return { projects: {} };
+    };
 
     header(harness, 'project:pb').dispatch('click');
     await flush();
-    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true);
+    assert.strictEqual(harness.getActiveId(), 'b1', 'the header click selects the project\'s terminal');
     assert.deepStrictEqual(stripIds(harness), ['b1'], 'the project\'s terminal is listed in the strip');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), false,
+      'Web never takes the terminal area on a header click');
+    assert.deepStrictEqual(docked, [], 'and no Web Hub is docked for a project that has a terminal');
 
     const wrap = harness.tabStrip.querySelectorAll('.terminal-tab-wrap')
       .find((el) => el.getAttribute('data-session-id') === 'b1');
@@ -96,8 +104,7 @@ describe('Renderer terminal tab strip', () => {
     assert.ok(tab);
     tab.dispatch('click');
     await flush();
-    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), false, 'the terminal is back');
-    assert.strictEqual(harness.getActiveId(), 'b1');
+    assert.strictEqual(harness.getActiveId(), 'b1', 'its tab stays the active terminal');
   });
 
   it('opens the Web Hub for a project with no terminal and hides the choice-less strip', async () => {
@@ -126,6 +133,61 @@ describe('Renderer terminal tab strip', () => {
     await flush();
     assert.strictEqual(bodyShowsWeb(), false, 'back to a project with terminals');
     assert.strictEqual(harness.tabStrip.classList.contains('is-web-only'), false, 'its strip is back');
+  });
+
+  it('opens the one Web Hub window from the toggle, and a Web click selects the project there', async () => {
+    const harness = await loadManager();
+    const ops: Array<{ op: string; projectId?: string }> = [];
+    harness.api.webHub = async (payload: { op: string; projectId?: string }) => {
+      ops.push(payload);
+      return { open: payload.op === 'open', selectedProjectId: payload.projectId || '', projects: [] };
+    };
+    seed(harness, [{ id: 'c1', name: 'C1', state: 'running', ...project('pc', 'charlie') }], 'c1');
+
+    const modeBtn = harness.elements.get('btnWebWindowMode');
+    assert.ok(modeBtn, 'the header carries the Web Hub toggle');
+    assert.strictEqual(modeBtn.getAttribute('aria-pressed'), 'false');
+    modeBtn.dispatch('click');
+    await flush();
+    assert.deepStrictEqual(ops.map((op) => op.op), ['open'], 'the toggle opens the hub window');
+    assert.strictEqual(modeBtn.getAttribute('aria-pressed'), 'false', 'Main has not confirmed it open yet');
+    harness.emitWebHubState({ open: true, selectedProjectId: '', projects: [] });
+    await flush();
+    assert.strictEqual(modeBtn.getAttribute('aria-pressed'), 'true', 'the button mirrors Main instead of guessing');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('web-window-mode')"), true,
+      'the manager drops its own Web entry while the hub owns Web');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), false,
+      'the manager window never shows a docked Web slot while the hub owns Web');
+
+    header(harness, 'project:pc').dispatch('click');
+    await flush();
+    assert.deepStrictEqual(ops.map((op) => op.op), ['open'], 'a header click never opens a second Web surface');
+
+    harness.emitWebHubState({ open: false, selectedProjectId: '', projects: [] });
+    await flush();
+    assert.strictEqual(modeBtn.getAttribute('aria-pressed'), 'false', 'closing the hub flips the button back');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('web-window-mode')"), false,
+      'the Web entry returns to this window once the hub is closed');
+  });
+
+  it('restores the Web entry without covering a terminal that acquired input while the hub was open', async () => {
+    const h = await loadManager();
+    h.emitSession({ sessions: [{ id: 'a', name: 'A', state: 'running', ...project('pa', 'alpha') }], activeSessionId: 'a' });
+    await flush();
+    h.renderTabs();
+    h.tabStrip.querySelector('.terminal-tab-strip-web')!.click();
+    assert.equal(h.read('webSelectedProjectId'), 'pa');
+    h.emitWebHubState({open:true});
+    const input = h.read<FakeElement>("document.createElement('textarea')");
+    input.className = 'xterm-helper-textarea';
+    h.mainPane.querySelector('.terminal-session-pane.active')!.appendChild(input);
+    input.focus();
+    h.emitWebHubState({open:false});
+    await flush();
+    assert.equal(h.read('webSelectedProjectId'), '');
+    assert.equal(h.read('document.activeElement'), input);
+    h.tabStrip.querySelector('.terminal-tab-strip-web')!.click();
+    assert.equal(h.read('webSelectedProjectId'), 'pa', 'a deliberate Web selection still works');
   });
 
   it('opens a terminal through the folder path when "+" is pressed in a folder section', async () => {

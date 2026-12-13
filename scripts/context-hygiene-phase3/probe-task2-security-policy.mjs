@@ -7,7 +7,7 @@
  *      isAllowedNavigation & sanitizeUrl must consistently neutralize devtools:, blob:,
  *      filesystem: (and view-source: wrapping them) in addition to existing dangerous schemes.
  *   2. Regression controls for legitimate URLs, search queries, and Google CookieMismatch cleanup.
- *   3. Safety Allowlist regression: getSecureWebPreferences() and For-Me personal-owner-lock.ts.
+ *   3. Safety Allowlist regression: getSecureWebPreferences().
  *   4. Existing security-policy.test.ts suite execution.
  *
  * Usage: node scripts/context-hygiene-phase3/probe-task2-security-policy.mjs [--repo <dir>]
@@ -186,14 +186,6 @@ function main() {
       webSecurity: prefs.webSecurity,
       allowRunningInsecureContent: prefs.allowRunningInsecureContent,
     }));
-
-    const lockPath = path.join(repo, 'src', 'main', 'security', 'personal-owner-lock.ts');
-    const lockText = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf8') : '';
-    record(
-      'safety:personal-owner-lock-intact',
-      lockText.includes('PERSONAL_OWNER_LOCK_CODE') && lockText.includes('resolveEffectiveTabPartition'),
-      lockText ? 'present' : 'missing',
-    );
 
     const existingSuite = runBundledSecurityTest(repo, tempDir);
     record('suite:security-policy.test.ts', existingSuite.ok, existingSuite.detail);

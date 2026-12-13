@@ -7,7 +7,6 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 
-import { PERSONAL_OWNER_DIR_ENV } from '../../shared/control-plane-contracts';
 
 export type DirectoryAclHardener = (dataRoot: string) => void | Promise<void>;
 
@@ -20,18 +19,26 @@ export type DirectoryAclHardener = (dataRoot: string) => void | Promise<void>;
 export const DISK_CACHE_BYTES = 134_217_728; // 128 MB
 export const MEDIA_CACHE_BYTES = 67_108_864; // 64 MB
 
+const GIB = 1024 ** 3;
+
 /**
- * Maximum renderer processes Chromium is allowed to spawn. The 4-cap was written for
- * low-spec hardware in Aug 2026, but on the real dev fleet (8+ cores, 16 GB) it collapsed
- * every same-site tab (Facebook groups, Haravan storefronts) into one of four renderers:
- * one hot page monopolized a core, starved its siblings, and backed up the shared GPU
- * process — visible as whole-app input lag under load. The cap now scales with the host:
- * low-spec boxes keep the memory-protective 4, wider machines let sites spread out.
+ * Maximum renderer processes Chromium is allowed to spawn. Scales with both CPU cores and
+ * physical RAM so 16 GB machines running multiple background terminals/agents do not exhaust
+ * Windows commit with 16 Chromium renderer processes, while wider 32 GB+ boxes can still spread
+ * same-site tabs across more renderers. Floor stays 4 on low-spec hardware.
  */
-export function rendererProcessLimit(): number {
-  const cores = Math.max(1, os.cpus().length);
-  if (cores >= 8) return Math.min(cores, 16);
-  return 4;
+export function rendererProcessLimit(
+  totalMemBytes: number = os.totalmem(),
+  cores: number = os.cpus().length,
+): number {
+  const safeCores = Math.max(1, Number.isFinite(cores) ? Math.floor(cores) : 1);
+  const safeMem = Number.isFinite(totalMemBytes) && totalMemBytes > 0 ? totalMemBytes : os.totalmem();
+  const ramCap =
+    safeMem <= 8.5 * GIB ? 4
+    : safeMem <= 16.5 * GIB ? 6
+    : safeMem <= 32.5 * GIB ? 10
+    : 16;
+  return Math.max(4, Math.min(safeCores, ramCap));
 }
 export function validateDataRootPath(inputPath: string): string {
   const trimmed = (inputPath || '').trim();
@@ -149,34 +156,6 @@ export class StorageLocations {
 
   public static getRuntimeDir(customRoot?: string): string {
     return path.join(this.getDataRoot(customRoot), 'runtime');
-  }
-
-  /**
-   * Default folder for the owner-only personal project ("For Me"): outside E:\Work,
-   * never initialized as a git repo, and overridable via ANTIFAN_FOR_ME_DIR for isolated tests.
-   */
-  public static getPersonalOwnerWorkspaceDir(env: NodeJS.ProcessEnv = process.env): string {
-    const override = typeof env[PERSONAL_OWNER_DIR_ENV] === 'string' ? env[PERSONAL_OWNER_DIR_ENV].trim() : '';
-    if (override) {
-      return validateDataRootPath(override);
-    }
-    if (process.platform === 'win32') {
-      const appData = (typeof env.APPDATA === 'string' && env.APPDATA.trim())
-        ? env.APPDATA.trim()
-        : path.join(os.homedir(), 'AppData', 'Roaming');
-      return path.resolve(path.join(appData, 'AntiFan', 'for-me'));
-    }
-    const configHome = (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim())
-      ? env.XDG_CONFIG_HOME.trim()
-      : path.join(os.homedir(), '.config');
-    return path.resolve(path.join(configHome, 'AntiFan', 'for-me'));
-  }
-
-  /** Creates the "For Me" folder if absent without running git init or creating .git metadata. */
-  public static ensurePersonalOwnerWorkspaceDir(env: NodeJS.ProcessEnv = process.env): string {
-    const dir = this.getPersonalOwnerWorkspaceDir(env);
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
   }
 
   /**

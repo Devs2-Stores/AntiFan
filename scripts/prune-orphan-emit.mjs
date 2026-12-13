@@ -35,11 +35,20 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OUT_ROOT = path.join(ROOT, '.compiled');
+const OUT_ROOT = process.env.ANTIFAN_COMPILED_ROOT
+  ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
+  : path.join(ROOT, '.compiled');
 const OUT_DIRS = ['src', 'test', 'scripts'];
 const RENDERER_OUT = path.join(OUT_ROOT, 'src', 'renderer');
 const SOURCE_EXTS = ['.ts', '.tsx', '.js', '.mjs', '.cjs'];
 const EMIT_SUFFIXES = ['.d.ts.map', '.d.ts', '.js.map', '.js'];
+const DEFAULT_TMP_MAX_AGE_MS = 60 * 60 * 1000;
+const PRUNE_TMP_FORCE = process.argv.includes('--prune-tmp');
+const TMP_MAX_AGE_MS = PRUNE_TMP_FORCE
+  ? 0
+  : Number.isFinite(Number(process.env.ANTIFAN_PRUNE_TMP_MAX_AGE_MS))
+    ? Math.max(0, Number(process.env.ANTIFAN_PRUNE_TMP_MAX_AGE_MS))
+    : DEFAULT_TMP_MAX_AGE_MS;
 
 /** Recursively index a source tree as `relativeDir -> Set(entryName)`. */
 function indexSourceTree(absDir, relDir, index) {
@@ -128,10 +137,50 @@ for (const rel of removed) {
   }
 }
 
+function pruneStaleTmpDirs(outRoot, maxAgeMs) {
+  let entries;
+  try {
+    entries = fs.readdirSync(outRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const now = Date.now();
+  const removedDirs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('_tmp-')) continue;
+    const full = path.join(outRoot, entry.name);
+    let newestMtime = 0;
+    try {
+      newestMtime = fs.statSync(full).mtimeMs;
+      for (const child of fs.readdirSync(full, { withFileTypes: true })) {
+        try {
+          const m = fs.statSync(path.join(full, child.name)).mtimeMs;
+          if (m > newestMtime) newestMtime = m;
+        } catch {}
+      }
+    } catch {
+      continue;
+    }
+    if (now - newestMtime < maxAgeMs) continue;
+    try {
+      fs.rmSync(full, { recursive: true, force: true });
+      removedDirs.push(entry.name);
+    } catch {
+      /* locked temp dir will be retried on a later build */
+    }
+  }
+  return removedDirs;
+}
+
+const removedTmpDirs = pruneStaleTmpDirs(OUT_ROOT, TMP_MAX_AGE_MS);
+
 if (deleted > 0) {
   console.log(`[prune-orphans] removed ${deleted} orphaned emit file(s):`);
   for (const rel of removed) console.log(`[prune-orphans]   - ${rel}`);
 } else {
   console.log(`[prune-orphans] no orphaned emit (${keptCount.n} live file(s) kept).`);
+}
+if (removedTmpDirs.length > 0) {
+  console.log(`[prune-orphans] removed ${removedTmpDirs.length} stale tmp dir(s): ${removedTmpDirs.join(', ')}`);
 }
 process.exit(0);

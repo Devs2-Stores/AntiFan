@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;" />
+<title>Web Hub</title>
+<link rel="stylesheet" href="webhub.css" />
+</head>
+<body>
+  <aside id="hubSidebar" aria-label="Dự án">
+    <header>
+      <label for="hubFilter">Dự án</label>
+      <button id="hubToggle" type="button" aria-controls="hubProjects" aria-expanded="true" title="Thu gọn thanh dự án">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 3v10M12 4 8 8l4 4"/>
+        </svg>
+      </button>
+    </header>
+    <div id="hubProjects">
+      <input id="hubFilter" type="search" placeholder="Lọc dự án…" aria-label="Lọc dự án" aria-controls="hubList" autocomplete="off" />
+      <ul id="hubList" role="listbox" aria-label="Danh sách dự án"></ul>
+      <p id="hubNoMatch" class="hub-nomatch" hidden>Không có dự án khớp.</p>
+    </div>
+    <div id="hubResizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="hubProjects" aria-label="Độ rộng thanh dự án" title="Kéo để chỉnh độ rộng thanh dự án"></div>
+  </aside>
+  <main id="hubContent">
+    <div id="hubEmpty" class="hub-empty">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M3 12h18M12 3c2.5 2.7 2.5 15.3 0 18M12 3c-2.5 2.7-2.5 15.3 0 18"/>
+      </svg>
+      <p class="hub-empty-title">Chưa chọn dự án</p>
+      <p class="hub-empty-text">Chọn một dự án bên trái để xem các tab Web.</p>
+    </div>
+    <div id="hubSlot" hidden></div>
+  </main>
+  <script src="webhub.js"></script>
+</body>
+</html>

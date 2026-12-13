@@ -39,7 +39,7 @@ Window chrome views:
 - **Backdrop (`frameBackdropView`):** `src/renderer/frame-backdrop.html` + `src/preload/frame-backdrop-preload.ts` (`antifanFrameBackdropApi`).
 - **Sidebar/Bottom (`sidebarView`):** `src/renderer/standalone.html` + `src/preload/standalone-preload.ts` (`antifanStandalone`).
 
-Tab capsule/partition inheritance (`resolveNewTabCapsuleId` in `native-tab-host.ts`): explicit routed/agent/restored/`window.open` opener capsule > window's verified workspace > active capsule fallback (only when window has no verified workspace). All tabs in a profile share `NativeTabHost.getSharedProfilePartition`, except the owner-only `For Me` project which is strictly isolated into `persist:for-me-owner*` (`src/main/security/personal-owner-lock.ts`).
+Tab capsule/partition inheritance (`resolveNewTabCapsuleId` in `native-tab-host.ts`): explicit routed/agent/restored/`window.open` opener capsule > window's verified workspace > active capsule fallback (only when window has no verified workspace). All tabs in a profile share `NativeTabHost.getSharedProfilePartition`.
 
 ## Scope Rules & State Model
 

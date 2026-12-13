@@ -9,17 +9,39 @@ import GENERATED_RENDERER_ASSETS from './lib/generated-renderer-assets.cjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+const FORCE = process.argv.includes('--force') || process.env.ANTIFAN_FORCE_COPY_STATIC === '1';
+
+let copiedCount = 0;
+let skippedCount = 0;
+
+function isFileUpToDate(from, to) {
+  try {
+    const srcStat = fs.statSync(from);
+    const dstStat = fs.statSync(to);
+    return dstStat.isFile() && srcStat.size === dstStat.size && srcStat.mtimeMs <= dstStat.mtimeMs;
+  } catch {
+    return false;
+  }
+}
 
 function safeCopyFile(from, to) {
+  if (!FORCE && isFileUpToDate(from, to)) {
+    skippedCount += 1;
+    return false;
+  }
   try {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.copyFileSync(from, to);
+    copiedCount += 1;
+    return true;
   } catch (firstErr) {
     try {
       // The first attempt can fail before creating the parent directory; retrying the copy
       // alone would then fail with ENOENT instead of recovering.
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.copyFileSync(from, to);
+      copiedCount += 1;
+      return true;
     } catch (retryErr) {
       // A static asset that never lands leaves the build looking green while the app runs
       // without it (or without the exports shim the renderer needs), so fail the compile.
@@ -44,11 +66,15 @@ const filesToCopy = [
   'toolbar.html', 'toolbar.css',
   'standalone.html', 'standalone.css', 'standalone-overrides.css', 'standalone.js',
   'connectors.js', 'connectors.css',
-  // Plain renderer scripts with no compiled counterpart: the typing-latency probe and the
-  // ACP chat pane. Both are loaded as classic scripts by standalone.html.
-  'typing-latency.js', 'chat-pane.js',
+  // Plain renderer scripts with no compiled counterpart: the typing-latency probe.
+  'typing-latency.js',
+  // The Web Hub window page: a project list around the docked pages of one project.
+  'webhub.html', 'webhub.css', 'webhub.js',
   'frame-backdrop.html', 'frame-backdrop.css',
-  'antifan-logo.jpg'
+  'antifan-logo.jpg',
+  'fonts/SymbolsNerdFontMono-Regular.woff2',
+  'fonts/LICENSE-SymbolsNerdFontMono.txt',
+  'fonts/THIRD_PARTY_NOTICES.txt'
 ];
 for (const file of filesToCopy) {
   const src = path.join(rendererSrcDir, file);
@@ -127,14 +153,28 @@ for (const spec of GENERATED_RENDERER_ASSETS) {
     : 'var exports = exports || {};\nvar module = { exports: exports };\n' +
       sharedRaw +
       spec.globals.map((name) => `\nwindow.${name} = exports.${name};`).join('') + '\n';
-  for (let attempt = 0; attempt < 3; attempt++) {
+  let existingDst = null;
+  if (!FORCE) {
     try {
-      fs.writeFileSync(sharedDst, sharedWrapped, 'utf8');
-      break;
-    } catch (err) {
-      // A running Electron window holds files under .compiled/ open, so a lock here is transient.
-      if (attempt === 2) {
-        throw new Error(`copy-static: could not write the shared module to ${sharedDst}: ${err.message}`);
+      existingDst = fs.readFileSync(sharedDst, 'utf8');
+    } catch {
+      existingDst = null;
+    }
+  }
+  if (existingDst === sharedWrapped) {
+    skippedCount += 1;
+  } else {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.mkdirSync(path.dirname(sharedDst), { recursive: true });
+        fs.writeFileSync(sharedDst, sharedWrapped, 'utf8');
+        copiedCount += 1;
+        break;
+      } catch (err) {
+        // A running Electron window holds files under .compiled/ open, so a lock here is transient.
+        if (attempt === 2) {
+          throw new Error(`copy-static: could not write the shared module to ${sharedDst}: ${err.message}`);
+        }
       }
     }
   }
@@ -143,7 +183,10 @@ for (const spec of GENERATED_RENDERER_ASSETS) {
   if (!process.env.ANTIFAN_COMPILED_ROOT) {
     const srcDst = path.join(rendererSrcDir, spec.file);
     try {
-      fs.writeFileSync(srcDst, sharedWrapped, 'utf8');
+      const existingSrc = !FORCE && fs.existsSync(srcDst) ? fs.readFileSync(srcDst, 'utf8') : null;
+      if (existingSrc !== sharedWrapped) {
+        fs.writeFileSync(srcDst, sharedWrapped, 'utf8');
+      }
     } catch (err) {
       console.warn(`[antifan] copy-static: skipped the source-tree shared-module copy (${srcDst}): ${err.message}`);
     }
@@ -168,5 +211,5 @@ for (const scriptFile of scriptsToCopy) {
   }
   safeCopyFile(src, dst);
 }
-console.log('[antifan] Copied static renderer assets.');
+console.log(`[antifan] Copied static renderer assets (${copiedCount} copied, ${skippedCount} skipped).`);
 

@@ -96,16 +96,23 @@ test('every observed argument shape passes the published schema and normalises t
   }
 });
 
-test('the published schema no longer demands a name an alias can supply', () => {
+test('the published schema no longer demands a name an alias can supply and hides alias-only properties to save tokens', () => {
   assert.equal(published('terminal.write').inputSchema.required, undefined);
   assert.equal(published('terminal.close').inputSchema.required, undefined);
   assert.deepEqual(published('terminal.resize').inputSchema.required, ['cols', 'rows']);
   assert.equal(published('anti.agent.file_upload').inputSchema.required, undefined);
   assert.equal(published('anti.agent.set_control').inputSchema.required, undefined);
+  // Alias properties are omitted from the published JSON Schema while runtime normalizeParameterAliases()
+  // continues to accept them (and inputSchema leaves additionalProperties open).
   for (const [name, field] of [['terminal.write', 'id'], ['terminal.write', 'terminalId'], ['terminal.write', 'text'], ['anti.agent.file_upload', 'paths'], ['anti.agent.set_control', 'checked']]) {
-    assert.ok(published(name).inputSchema.properties[field], `${name}.${field} is published`);
-    assert.match(published(name).inputSchema.properties[field].description, /^alias of /);
+    assert.equal(published(name).inputSchema.properties[field], undefined, `${name}.${field} alias property is hidden from tools/list`);
   }
+  for (const tool of tools) {
+    for (const [propName, spec] of Object.entries(tool.inputSchema?.properties || {})) {
+      assert.doesNotMatch(String(spec?.description || ''), /^alias of /, `${tool.name}.${propName} must not publish redundant alias property`);
+    }
+  }
+  assert.doesNotMatch(published('terminal.write').inputSchema.properties.key.description, /ctrl\+c->ctrl-c/, 'terminal.write.key must not repeat separator text');
   assert.match(published('terminal.write').description, /Required: sessionId \(or id, terminal, terminalId, session\)\./);
   assert.match(published('anti.agent.file_upload').description, /Required: refOrSelector \(or ref, selector\), filePaths \(or files, paths\)\./);
 });

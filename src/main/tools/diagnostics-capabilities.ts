@@ -5,18 +5,10 @@ import * as path from 'node:path';
 import { createRequire } from 'node:module';
 import type * as KoffiModule from 'koffi';
 import { CapabilityCatalogue } from './capability-catalogue';
-import { CapabilityError, isPersonalOwnerProjectId } from '../../shared/control-plane-contracts';
+import { CapabilityError } from '../../shared/control-plane-contracts';
 import { StorageLocations } from '../config/storage-locations';
 import { isProcessAlive } from '../process/process-registry';
 import { daemonVersionStatus, type DaemonVersionStatus } from '../terminal-daemon/daemon-spawner';
-import { isPersonalOwnerPartitionName, isPersonalOwnerPath } from '../security/personal-owner-lock';
-
-export const FOR_ME_MEMORY_MASK_LABEL = '[locked: For Me]';
-
-export interface DiagnosticsMemoryMask {
-  pids?: ReadonlySet<number>;
-  protectedPaths?: readonly string[];
-}
 
 const lazyRequire = createRequire(__filename);
 
@@ -160,7 +152,6 @@ export interface DiagnosticsMemoryProviders {
   sleep: (ms: number) => Promise<void>;
   getBrowserDiagnostics?: () => BrowserDiagnosticsAggregate | null;
   getAllWebContentsSummary?: () => WebContentsSummary | null;
-  getPersonalOwnerMemoryMask?: () => DiagnosticsMemoryMask;
 }
 
 export interface ElectronProcessSnapshot {
@@ -989,24 +980,6 @@ export async function buildDiagnosticsMemorySnapshot(
   let electronTotalPrivateMb = 0;
   let hasElectronPrivate = false;
   let electronTotalCpu = 0;
-  const memoryMask = providers.getPersonalOwnerMemoryMask?.();
-  const isPersonalMasked = (pid: number, text?: string): boolean => {
-    if (memoryMask?.pids?.has(pid)) return true;
-    if (typeof text === 'string' && text.trim()) {
-      const lower = text.toLowerCase();
-      if (lower.includes('for-me-owner') || lower.includes('antifan/for-me') || lower.includes('antifan\\for-me')) {
-        return true;
-      }
-      if (isPersonalOwnerPath(text) || isPersonalOwnerPartitionName(text)) return true;
-      if (memoryMask?.protectedPaths) {
-        for (const protectedPath of memoryMask.protectedPaths) {
-          if (protectedPath && lower.includes(protectedPath.toLowerCase())) return true;
-        }
-      }
-    }
-    return false;
-  };
-
   let browserDiagnostics: BrowserDiagnosticsAggregate | null = null;
   if (typeof providers.getBrowserDiagnostics === 'function') {
     try {
@@ -1024,19 +997,9 @@ export async function buildDiagnosticsMemorySnapshot(
     }
   }
   const tabsByOsPid = new Map<number, DiagnosticsTabProcessEntry[]>();
-  const maskedTabPids = new Set<number>();
   if (browserDiagnostics?.tabProcesses) {
     for (const entry of browserDiagnostics.tabProcesses) {
       if (!Number.isInteger(entry.osPid) || entry.osPid <= 0) continue;
-      if (
-        isPersonalOwnerProjectId(entry.projectId) ||
-        isPersonalMasked(entry.osPid, entry.url) ||
-        isPersonalMasked(entry.osPid, entry.title) ||
-        isPersonalOwnerPath(entry.url)
-      ) {
-        maskedTabPids.add(entry.osPid);
-        continue;
-      }
       let bucket = tabsByOsPid.get(entry.osPid);
       if (!bucket) {
         bucket = [];
@@ -1064,9 +1027,8 @@ export async function buildDiagnosticsMemorySnapshot(
       hasElectronPrivate = true;
     }
     electronTotalCpu += cpuPct;
-    const masked = isPersonalMasked(m.pid, m.name) || maskedTabPids.has(m.pid);
-    const safeName = masked ? FOR_ME_MEMORY_MASK_LABEL : m.name;
-    const mappedEntries = masked ? undefined : tabsByOsPid.get(m.pid);
+    const safeName = m.name;
+    const mappedEntries = tabsByOsPid.get(m.pid);
     const mappedTabIds = mappedEntries && mappedEntries.length > 0
       ? [...new Set(mappedEntries.map((item) => item.tabId))]
       : undefined;
@@ -1077,7 +1039,7 @@ export async function buildDiagnosticsMemorySnapshot(
       pid: m.pid,
       type: m.type || 'Unknown',
       ...(safeName ? { name: safeName } : {}),
-      ...(!masked && m.serviceName ? { serviceName: m.serviceName } : {}),
+      ...(m.serviceName ? { serviceName: m.serviceName } : {}),
       cpuPercent: cpuPct,
       memory: {
         workingSetKb: wsKb,
@@ -1259,11 +1221,10 @@ export async function buildDiagnosticsMemorySnapshot(
     }
 
     const rawCmdText = osRow?.cmd ?? (eMetric ? (eMetric.name || eMetric.type) : 'unknown');
-    const cmdMasked = isPersonalMasked(pid, rawCmdText) || isPersonalMasked(pid, eMetric?.name);
     allTreeItems.push({
       pid,
       ppid: osRow ? osRow.ppid : null,
-      cmd: cmdMasked ? FOR_ME_MEMORY_MASK_LABEL : (osRow?.cmd ?? (eMetric ? shortCmd(eMetric.name || eMetric.type) : 'unknown')),
+      cmd: osRow?.cmd ?? (eMetric ? shortCmd(eMetric.name || eMetric.type) : 'unknown'),
       source,
       ...(type ? { type } : {}),
       ...(sessionId ? { sessionId } : {}),
@@ -1355,9 +1316,7 @@ export async function buildDiagnosticsMemorySnapshot(
           estimatedBytes: 0,
         },
         partitions: (() => {
-          const activeTabNames = (browserDiagnostics?.partitions?.activeTabNames ?? []).filter(
-            (name) => !isPersonalOwnerPartitionName(name) && !isPersonalMasked(-1, name),
-          );
+          const activeTabNames = browserDiagnostics?.partitions?.activeTabNames ?? [];
           return {
             activeTabCount: activeTabNames.length,
             activeTabNames,

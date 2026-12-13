@@ -439,8 +439,34 @@ export const PROJECT_WINDOW_CHANNELS = {
   PROJECT_WEB: 'antifan:project:web',
   /** Main -> Terminal Manager: the dock state changed, or a project's Web tab should be selected. */
   PROJECT_WEB_EVENT: 'antifan:project:web-event',
-  CONNECTORS: 'antifan:project:connectors',
+  /** One window managing every project's Web Hub: op from the hub page or the manager. */
+  WEBHUB: 'antifan:webhub',
+  /** Main -> Web Hub page: the projects, the selection or the dock changed. */
+  WEBHUB_EVENT: 'antifan:webhub-event',
+  CONNECTORS: 'antifan:app:connectors',
 } as const;
+
+/** One row of the Web Hub's project list. */
+export interface WebHubProjectRow {
+  projectId: string;
+  name: string;
+  tabCount: number;
+}
+
+export interface WebHubState {
+  open: boolean;
+  selectedProjectId: string;
+  projects: WebHubProjectRow[];
+}
+
+/** Op the manager (or the hub page) sends to the one Web Hub window. */
+export type WebHubRequest =
+  | { op: 'state' }
+  | { op: 'open'; projectId?: string }
+  | { op: 'toggle'; projectId?: string }
+  | { op: 'close' }
+  | { op: 'select'; projectId: string }
+  | { op: 'rect'; rect: { x: number; y: number; width: number; height: number } };
 
 /** Request of `PROJECT_WEB`; `rect` is in the manager's content coordinates (DIP). */
 export type ProjectWebRequest =
@@ -484,8 +510,6 @@ export interface ProjectWindowIdentity {
   pathLabel?: string;
   /** Workspace root this shell's terminals and workspace-scoped tools belong to. */
   workspacePath?: string;
-  /** True when the shell belongs to the owner-only personal project ("For Me"). */
-  personalOwnerOnly?: boolean;
 }
 
 /** Request body of `antifan:tabs:search`. A literal query; `''` lists the full inventory. */
@@ -571,8 +595,6 @@ export interface ProjectOpenListCandidate {
   /** False only when Main currently refuses terminal assignment (unknown or ambiguous capsule claim). */
   canAssignTerminal?: boolean;
   isCurrent?: boolean;
-  /** True when this project is reserved strictly for owner personal browsing ("For Me"). */
-  personalOwnerOnly?: boolean;
   /** Project-level appearance, from the durable per-project store; absent when never set. */
   color?: string;
   starred?: boolean;
@@ -586,8 +608,6 @@ export interface ProjectStoredStatus {
   /** LIVE (window/session bound, even if the path is gone), STALE (closed and folder gone), DEAD (closed, resumable). */
   status: 'LIVE' | 'DEAD' | 'STALE';
   statusReason: string;
-  /** True when this project is reserved strictly for owner personal browsing ("For Me"). */
-  personalOwnerOnly?: boolean;
   /** Saved accent colour, if the user set one. */
   color?: string;
   starred?: boolean;
@@ -1261,15 +1281,60 @@ export type AutomationIpcErrorCode =
   | 'CONFLICT'
   | 'INTERNAL_ERROR';
 
+export type AutomationActionKindIpc = 'shell' | 'terminal-prompt' | 'agent-turn';
+export type AgentTurnCliIpc = 'omp' | 'agy' | 'claude' | 'codex';
+export type AutomationOutcomeCodeIpc =
+  | 'ok'
+  | 'timeout'
+  | 'spawn_error'
+  | 'signal_terminated'
+  | 'nonzero_exit'
+  | 'structured_json_error'
+  | 'structured_status_error'
+  | 'unhandled_exception'
+  | 'stderr_fatal_error'
+  | 'skipped_precheck'
+  | 'missed'
+  | 'expired'
+  | 'queued';
+
+export interface AutomationTerminalTargetIpc {
+  sessionId?: string;
+  projectId?: string;
+  labelMatch?: string;
+}
+
+export interface AutomationAgentTurnIpc {
+  cli: AgentTurnCliIpc;
+  model?: string;
+  extraArgs?: string[];
+}
+
+export interface AutomationRetryPolicyIpc {
+  maxRetries: number;
+  delayMinutes?: number;
+  backoffMinutes?: number[];
+  retryOnPatterns?: string[];
+  deadlineIso?: string;
+}
+
 export interface AutomationCreateIpcRequest {
   id?: string;
   name: string;
   schedule: string;
-  command: string;
+  timezone?: string;
+  actionKind?: AutomationActionKindIpc;
+  command?: string;
+  prompt?: string;
+  terminalTarget?: AutomationTerminalTargetIpc;
+  agentTurn?: AutomationAgentTurnIpc;
   cwd?: string;
   precheck?: string;
   precheckTimeout?: number;
   timeout?: number;
+  notAfter?: string;
+  autoDisableOnSuccess?: boolean;
+  retryPolicy?: AutomationRetryPolicyIpc;
   enabled?: boolean;
 }
 
@@ -1278,38 +1343,156 @@ export interface AutomationUpdateIpcRequest {
   patch: {
     name?: string;
     schedule?: string;
+    timezone?: string | null;
+    actionKind?: AutomationActionKindIpc;
     command?: string;
+    prompt?: string | null;
+    terminalTarget?: AutomationTerminalTargetIpc | null;
+    agentTurn?: AutomationAgentTurnIpc | null;
     cwd?: string | null;
     precheck?: string | null;
     precheckTimeout?: number | null;
     timeout?: number;
+    notAfter?: string | null;
+    autoDisableOnSuccess?: boolean | null;
+    retryPolicy?: AutomationRetryPolicyIpc | null;
+    nextRetryAt?: string | null;
+    retryCount?: number | null;
     enabled?: boolean;
   };
 }
 
+export interface AutomationRunRecordIpc {
+  runId: string;
+  automationId: string;
+  automationName: string;
+  trigger: 'manual' | 'scheduled';
+  actionKind?: AutomationActionKindIpc;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  status: 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed' | 'queued';
+  outcomeCode?: AutomationOutcomeCodeIpc;
+  scheduledFor?: string;
+  stdoutTail: string;
+  stderrTail: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  precheckRan: boolean;
+  precheckExitCode?: number | null;
+  precheckTimedOut?: boolean;
+  precheckStderrTail?: string;
+  error?: string;
+  ticketId?: string;
+  queuePosition?: number;
+  terminalSessionId?: string;
+  retryAttempt?: number;
+  nextRetryAt?: string;
+}
+
+export interface AutomationListItemIpc {
+  id: string;
+  name: string;
+  schedule: string;
+  timezone?: string;
+  actionKind?: AutomationActionKindIpc;
+  command: string;
+  prompt?: string;
+  terminalTarget?: AutomationTerminalTargetIpc;
+  agentTurn?: AutomationAgentTurnIpc;
+  effectiveAgentModel?: string;
+  cwd?: string;
+  precheck?: string;
+  precheckTimeout?: number;
+  timeout: number;
+  notAfter?: string;
+  autoDisableOnSuccess?: boolean;
+  retryPolicy?: AutomationRetryPolicyIpc;
+  nextRetryAt?: string;
+  retryCount?: number;
+  enabled: boolean;
+  enabledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  nextRunAt: string | null;
+  lastRun: AutomationRunRecordIpc | null;
+  running: boolean;
+}
+
 export interface AutomationRunsIpcQuery {
   automationId?: string;
-  status?: 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed';
+  status?: 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed' | 'queued';
   limit?: number;
+}
+
+export const FOLDER_GROUP_CHANNELS = {
+  LIST: 'antifan:folder-group:list',
+  CREATE: 'antifan:folder-group:create',
+  RENAME: 'antifan:folder-group:rename',
+  DELETE: 'antifan:folder-group:delete',
+  SET_COLLAPSED: 'antifan:folder-group:set-collapsed',
+  ASSIGN_PROJECT: 'antifan:folder-group:assign-project',
+  SCAN_AND_REGISTER: 'antifan:folder-group:scan-and-register',
+} as const;
+
+export const CAPSULE_CRUD_CHANNELS = {
+  RENAME: 'antifan:capsule:rename',
+  RELOCATE: 'antifan:capsule:relocate',
+  REMOVE: 'antifan:capsule:remove',
+} as const;
+
+export const GIT_WORKTREE_CHANNELS = {
+  LIST_WORKTREES: 'antifan:git:list-worktrees',
+  CREATE_WORKTREE: 'antifan:git:create-worktree',
+  REMOVE_WORKTREE: 'antifan:git:remove-worktree',
+} as const;
+
+export const LEADER_NEEDS_YOU_CHANNELS = {
+  LIST: 'antifan:leader:needs-you-list',
+  ANSWER: 'antifan:leader:needs-you-answer',
+} as const;
+
+export interface LeaderNeedsYouOption {
+  label: string;
+  value: string;
+  recommended?: boolean;
+}
+
+export interface LeaderNeedsYouImage {
+  name: string;
+  path: string;
+  mimeType: string;
+  dataUrl: string;
+  sizeBytes: number;
+}
+
+export interface LeaderNeedsYouItem {
+  id: string;
+  source: 'leader-question';
+  title: string;
+  question: string;
+  options: LeaderNeedsYouOption[];
+  recommendedOption?: string;
+  images: LeaderNeedsYouImage[];
+  createdAt: number;
+  jobId?: string;
+  worker?: string;
+  round?: number | null;
+}
+
+export interface LeaderNeedsYouAnswerRequest {
+  id: string;
+  source: 'leader-question';
+  answer: string;
+  jobId?: string;
 }
 
 export const NOTIFICATION_CHANNELS = {
   GET_CONFIG: 'antifan:notifications:get-config',
   SET_CONFIG: 'antifan:notifications:set-config',
   FOCUS_TARGET: 'antifan:notifications:focus-target',
-} as const;
-
-/**
- * Native chat surface (ACP over stdio). `EVENT` is the main→renderer push channel for
- * status, streamed chunks and finished turns; the rest are request/response.
- */
-export const CHAT_CHANNELS = {
-  OPEN: 'antifan:chat:open',
-  SEND: 'antifan:chat:send',
-  CANCEL: 'antifan:chat:cancel',
-  CLOSE: 'antifan:chat:close',
-  LIST: 'antifan:chat:list',
-  EVENT: 'antifan:chat:event',
 } as const;
 
 export interface DesktopNotificationConfig {
@@ -1330,55 +1513,6 @@ export interface NotificationFocusTargetPayload {
   automationId?: string;
   jobName?: string;
 }
-
-export const PERSONAL_OWNER_TTL_OPTIONS_MINUTES = [15, 20, 30] as const;
-export type PersonalOwnerTtlMinutes = (typeof PERSONAL_OWNER_TTL_OPTIONS_MINUTES)[number];
-export const PERSONAL_OWNER_DEFAULT_TTL_MINUTES: PersonalOwnerTtlMinutes = 20;
-
-export interface PersonalOwnerPendingRequest {
-  id: string;
-  attachmentId: string;
-  agentLabel: string;
-  agentPid?: number;
-  capability: string;
-  actionSummary: string;
-  tabId: string;
-  tabTitle?: string;
-  tabUrl?: string;
-  createdAt: number;
-  lastSeenAt: number;
-  expiresAt: number;
-  retryCount: number;
-}
-
-export interface PersonalOwnerActiveGrant {
-  id: string;
-  attachmentId: string;
-  agentLabel: string;
-  agentPid?: number;
-  capability: string;
-  actionSummary: string;
-  tabId: string;
-  tabTitle?: string;
-  tabUrl?: string;
-  durationMinutes: PersonalOwnerTtlMinutes;
-  grantedAt: number;
-  expiresAt: number;
-}
-
-export interface PersonalOwnerLockUiState {
-  pendingRequests: PersonalOwnerPendingRequest[];
-  activeGrants: PersonalOwnerActiveGrant[];
-  now: number;
-}
-
-export const PERSONAL_OWNER_CHANNELS = {
-  GET_STATE: 'antifan:personal-owner:get-state',
-  APPROVE: 'antifan:personal-owner:approve',
-  DENY: 'antifan:personal-owner:deny',
-  LOCK_NOW: 'antifan:personal-owner:lock-now',
-  STATE_CHANGED: 'antifan:personal-owner:state-changed',
-} as const;
 
 export type {
   ClientInvocationIntent,

@@ -3,9 +3,9 @@
  *
  * Loads the real shipped `src/renderer/standalone.js` (and `terminal-webgl-lru.js`)
  * into the shared vm harness with a stubbed `WebglAddon` constructor so we verify:
- * 1. Switching across <= 8 tabs keeps their WebGL addons warm and reuses instances.
- * 2. Opening a 9th tab evicts only the oldest hidden tab and disposes its addon.
- * 3. Split panes share the same N=8 LRU budget without evicting the visible main pane,
+ * 1. Switching across <= 4 tabs keeps their WebGL addons warm and reuses instances.
+ * 2. Opening a 5th tab evicts only the oldest hidden tab and disposes its addon.
+ * 3. Split panes share the same N=4 LRU budget without evicting the visible main pane,
  *    and closing splits / closing or sleeping main tabs releases their WebGL slots.
  * 4. Context loss logs `[terminal-webgl]` warnings, retries up to 3 times with backoff,
  *    and falls back to DOM on the 4th loss.
@@ -100,26 +100,26 @@ function countLivePoolAddons(harness: StandaloneHarness): number {
 }
 
 describe('Renderer WebGL LRU integration', () => {
-  it('keeps 8 recent tabs warm across switches and evicts only the oldest on the 9th tab', async () => {
+  it('keeps 4 recent tabs warm across switches and evicts only the oldest on the 5th tab', async () => {
     const fakeWebgl = createFakeWebglClass();
     const harness = loadStandalone({ webglAddon: { WebglAddon: fakeWebgl.WebglAddon } });
     await flush();
 
-    const sessions = Array.from({ length: 9 }, (_v, idx) => makeSession(`s-${idx + 1}`));
+    const sessions = Array.from({ length: 5 }, (_v, idx) => makeSession(`s-${idx + 1}`));
     harness.setSessions(sessions);
 
-    // Visit tabs s-1 .. s-8 one by one.
-    for (let i = 1; i <= 8; i += 1) {
+    // Visit tabs s-1 .. s-4 one by one.
+    for (let i = 1; i <= 4; i += 1) {
       const id = `s-${i}`;
       harness.setActiveId(id);
       harness.emitSession({ sessions, activeSessionId: id });
       await flush();
     }
 
-    assert.strictEqual(fakeWebgl.instances.length, 8, '8 tabs allocate 8 WebGL contexts');
-    assert.strictEqual(countLivePoolAddons(harness), 8, 'all 8 tabs stay warm in the pool');
+    assert.strictEqual(fakeWebgl.instances.length, 4, '4 tabs allocate 4 WebGL contexts');
+    assert.strictEqual(countLivePoolAddons(harness), 4, 'all 4 tabs stay warm in the pool');
     for (const instance of fakeWebgl.instances) {
-      assert.strictEqual(instance.disposed, false, 'none of the first 8 contexts are disposed');
+      assert.strictEqual(instance.disposed, false, 'none of the first 4 contexts are disposed');
     }
 
     // Switch back to s-1: must reuse its exact addon and make s-2 the oldest hidden tab.
@@ -131,71 +131,71 @@ describe('Renderer WebGL LRU integration', () => {
     harness.emitSession({ sessions, activeSessionId: 's-1' });
     await flush();
     assert.strictEqual(getPoolAddon(harness, 's-1'), s1Addon, 'returning to s-1 reuses its WebGL addon');
-    assert.strictEqual(fakeWebgl.instances.length, 8, 'switching back within N=8 creates zero new contexts');
+    assert.strictEqual(fakeWebgl.instances.length, 4, 'switching back within N=4 creates zero new contexts');
 
-    // Switch to s-9: must evict s-2 (oldest), keep s-1, and stay at 8 live contexts.
-    harness.setActiveId('s-9');
-    harness.emitSession({ sessions, activeSessionId: 's-9' });
+    // Switch to s-5: must evict s-2 (oldest), keep s-1, and stay at 4 live contexts.
+    harness.setActiveId('s-5');
+    harness.emitSession({ sessions, activeSessionId: 's-5' });
     await flush();
 
-    assert.strictEqual(countLivePoolAddons(harness), 8, 'live contexts stay capped at 8');
+    assert.strictEqual(countLivePoolAddons(harness), 4, 'live contexts stay capped at 4');
     assert.strictEqual(s2Addon.disposed, true, 'oldest hidden tab (s-2) is disposed');
     assert.strictEqual(s2Addon.disposeCount, 1);
     assert.strictEqual(getPoolAddon(harness, 's-2'), null);
     assert.strictEqual(getPoolAddon(harness, 's-1'), s1Addon);
-    assert.ok(getPoolAddon(harness, 's-9') !== null);
+    assert.ok(getPoolAddon(harness, 's-5') !== null);
   });
 
-  it('shares the N=8 LRU across split panes and releases slots on unmount, sleep, and close', async () => {
+  it('shares the N=4 LRU across split panes and releases slots on unmount, sleep, and close', async () => {
     const fakeWebgl = createFakeWebglClass();
     const harness = loadStandalone({ webglAddon: { WebglAddon: fakeWebgl.WebglAddon } });
     await flush();
 
-    const baseSessions = Array.from({ length: 8 }, (_v, idx) => makeSession(`s-${idx + 1}`));
+    const baseSessions = Array.from({ length: 4 }, (_v, idx) => makeSession(`s-${idx + 1}`));
     harness.setSessions(baseSessions);
-    for (let i = 1; i <= 8; i += 1) {
+    for (let i = 1; i <= 4; i += 1) {
       const id = `s-${i}`;
       harness.setActiveId(id);
       harness.emitSession({ sessions: baseSessions, activeSessionId: id });
       await flush();
     }
 
-    // s-8 is active, s-1 is oldest hidden. Mount a split pane on s-8.
+    // s-4 is active, s-1 is oldest hidden. Mount a split pane on s-4.
     const s1Addon = getPoolAddon(harness, 's-1');
-    const s8Addon = getPoolAddon(harness, 's-8');
-    assert.ok(s1Addon && s8Addon);
+    const s4Addon = getPoolAddon(harness, 's-4');
+    assert.ok(s1Addon && s4Addon);
 
-    const sessionsWithSplit = [...baseSessions, makeSession('split-1', { splitOf: 's-8' })];
+    const sessionsWithSplit = [...baseSessions, makeSession('split-1', { splitOf: 's-4' })];
     harness.setSessions(sessionsWithSplit);
-    harness.emitSession({ sessions: sessionsWithSplit, activeSessionId: 's-8' });
+    harness.emitSession({ sessions: sessionsWithSplit, activeSessionId: 's-4' });
     await flush();
 
     const splitAddon = getSplitAddon(harness, 'split-1');
     assert.ok(splitAddon, 'split pane attaches a WebGL addon');
-    assert.strictEqual(getPoolAddon(harness, 's-8'), s8Addon, 'visible main pane keeps its WebGL addon');
+    assert.strictEqual(getPoolAddon(harness, 's-4'), s4Addon, 'visible main pane keeps its WebGL addon');
     assert.strictEqual(s1Addon.disposed, true, 'oldest hidden tab is evicted for the split pane');
-    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 8);
+    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 4);
 
     // Unmount split pane -> disposes split WebGL and frees its LRU slot.
     harness.unmountSplit('split-1');
     await flush();
     assert.strictEqual(splitAddon.disposed, true);
-    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 7);
+    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 3);
 
-    // Put s-8 to sleep and close s-7 -> releaseTerminalPane frees both slots.
-    const s7Addon = getPoolAddon(harness, 's-7');
-    assert.ok(s7Addon);
+    // Put s-4 to sleep and close s-3 -> releaseTerminalPane frees both slots.
+    const s3Addon = getPoolAddon(harness, 's-3');
+    assert.ok(s3Addon);
     const updatedSessions = baseSessions
-      .filter((s) => s.id !== 's-7')
-      .map((s) => (s.id === 's-8' ? { ...s, state: 'sleeping' } : s));
+      .filter((s) => s.id !== 's-3')
+      .map((s) => (s.id === 's-4' ? { ...s, state: 'sleeping' } : s));
     harness.setSessions(updatedSessions);
-    harness.setActiveId('s-6');
-    harness.emitSession({ sessions: updatedSessions, activeSessionId: 's-6' });
+    harness.setActiveId('s-2');
+    harness.emitSession({ sessions: updatedSessions, activeSessionId: 's-2' });
     await flush();
 
-    assert.strictEqual(s8Addon.disposed, true, 'sleeping tab disposes its WebGL context');
-    assert.strictEqual(s7Addon.disposed, true, 'closed tab disposes its WebGL context');
-    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 5);
+    assert.strictEqual(s4Addon.disposed, true, 'sleeping tab disposes its WebGL context');
+    assert.strictEqual(s3Addon.disposed, true, 'closed tab disposes its WebGL context');
+    assert.strictEqual(harness.read<number>('terminalWebglLru.size'), 1);
   });
 
   it('logs [terminal-webgl], retries context loss 3 times with backoff, and falls back to DOM on the 4th loss', async () => {

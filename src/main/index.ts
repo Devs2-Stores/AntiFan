@@ -2,6 +2,7 @@
  * AntiFan Browser Desktop — Main Electron Bootstrap Entry Point
  * High-performance, ultra-lightweight Chromium host and Extension Bridge companion.
  */
+import './bootstrap/enable-compile-cache';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -26,6 +27,12 @@ import { registerPreviewProtocolHandler } from './server/preview-protocol-handle
 import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from './config/storage-locations';
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
+import { FolderGroupStore, scanDirectoryForProjects, type FolderGroup, type ScannedProjectCandidate } from './project/folder-groups';
+import {
+  createGitWorktree,
+  listGitWorktrees,
+  removeGitWorktree,
+} from './project/git-worktree-service';
 import { PROJECT_SHOP_BINDINGS_FILE, ProjectRegistry, ProjectShopBindingStore } from './project/project-registry';
 import { ensureProjectForWorkspace } from './project/auto-project';
 import { listProjectsFromDeps, resolveProjectForUrlFromDeps } from './project/project-routing';
@@ -50,7 +57,7 @@ import {
   type ProjectOpenDialogSpec,
 } from './project/project-open-picker';
 import { NativeTabHost, collectTabSearchInventory, type HostTabProcessMapping, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
-import { getConfiguredPartitionNames, trimOversizedNonPersonalHttpCaches } from './browser/browser-session-partition';
+import { getConfiguredPartitionNames, trimOversizedHttpCaches } from './browser/browser-session-partition';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
 import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
 import { LeaderRegistry } from './leader/leader-registry';
@@ -64,6 +71,7 @@ import { markWindowClosed, markWindowOpen, openWindowLedgerPath, readOpenWindowL
 import { closeAuxiliaryWindow } from './browser/auxiliary-close';
 import { ProjectWindowManager, type OpenIntent } from './browser/project-window-manager';
 import { ProjectWindowShell, ownerKey, ownerLabel, resolveRendererAsset, resolvePreloadAsset, type ChromeSurface, type WindowOwner } from './browser/project-window-shell';
+import { WebHubWindow } from './browser/webhub-window';
 import { TabAuthorityDirectory } from './browser/tab-authority-directory';
 import { TabAmbientAuthority } from './browser/tab-ambient-authority';
 import {
@@ -124,46 +132,31 @@ import { ControlPlaneRuntime, resolveArtifactStoreOptionsFromEnv } from './contr
 import { RunStateService } from './run/run-state-service';
 import type { ExecutionBackend } from './agent/execution-backend';
 import { BrowserControlPort, assertApplicationAdmitsWork } from './tools/browser-control-port';
-import { ProjectConnectors } from './connectors/project-connectors';
+import { AppConnectors } from './connectors/app-connectors';
 import { electronConnectors } from './connectors/electron-backend';
 import { CockpitPort } from './tools/cockpit-port';
 import { CapabilityTransportAdapter } from './tools/capability-transport';
 import { listUsableTabsForSession } from './tools/usable-tabs';
 import { DeviceManager } from './device/device-manager';
 import { IosDeviceAdapter } from './device/ios-device-adapter';
-import { isPersonalOwnerPartition, isPersonalOwnerSession } from './browser/browser-session-partition';
-import {
-  PersonalOwnerLockService,
-  describeClosedTabAcrossHosts,
-  isPersonalOwnerPath,
-  resolveTabDisplayHintFromHost,
-  resolveTabOwnershipFromHost,
-} from './security/personal-owner-lock';
-import type { DiagnosticsMemoryMask, WebContentsSummary } from './tools/diagnostics-capabilities';
+import { describeClosedTabAcrossHosts } from './security/tab-authority';
+import type { WebContentsSummary } from './tools/diagnostics-capabilities';
 import {
   validateControlPlaneId,
   makeControlPlaneId,
   CapabilityError,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
   CONTROL_PLANE_DEFAULT_WORKSPACE_ID,
-  PERSONAL_OWNER_CAPSULE_ID,
-  PERSONAL_OWNER_LOCK_CODE,
-  PERSONAL_OWNER_PARTITION,
-  PERSONAL_OWNER_PROJECT_ID,
-  PERSONAL_OWNER_PROJECT_NAME,
-  PERSONAL_OWNER_WORKSPACE_ID,
-  isPersonalOwnerCapsuleId,
-  isPersonalOwnerProjectId,
-  isPersonalOwnerWorkspaceId,
   type ProjectRecord,
   type WorkspaceRecord,
 } from '../shared/control-plane-contracts';
 import {
+  CAPSULE_CRUD_CHANNELS,
+  FOLDER_GROUP_CHANNELS,
+  GIT_WORKTREE_CHANNELS,
+  LEADER_NEEDS_YOU_CHANNELS,
   PROJECT_WINDOW_CHANNELS,
-  PERSONAL_OWNER_CHANNELS,
-  PERSONAL_OWNER_DEFAULT_TTL_MINUTES,
-  type PersonalOwnerLockUiState,
-  type PersonalOwnerTtlMinutes,
+  type LeaderNeedsYouAnswerRequest,
   type ProjectOpenListCandidate,
   type ProjectOpenListResult,
   type ProjectStoredStatus,
@@ -215,10 +208,18 @@ import {
   type CpuTotals,
   type HotProcessSummary,
 } from './diagnostics/perf-ledger';
+import {
+  DEFAULT_STALL_THRESHOLD_MS,
+  DEFAULT_WATCHDOG_INTERVAL_MS,
+  HangWatchdog,
+  appendHangIncident,
+} from './diagnostics/hang-watchdog';
 import { IssueRegister } from './session/issue-register';
-import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
+import { configureAutomationAdapters, getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
+import type { DeliverTerminalPromptRequest, DeliverTerminalPromptResult } from './automation/types';
 import { automationSchedulerDisableReason } from './automation/scheduler';
 import { startLeaderFleetHost, stopLeaderFleetHost } from './leader/leader-fleet-host';
+import { answerLeaderNeedsYou, listLeaderNeedsYou } from './leader/leader-needs-you';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
 import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
 import { NotificationEventBridge } from './notifications/wiring';
@@ -247,39 +248,11 @@ process.on('unhandledRejection', (reason) => {
   recordLifecycleEvent('unhandledRejection', { detail: redactCredentials(String(reason)) });
 });
 
-export function isPersonalOwnerWebContentsInApp(
-  wc: Electron.WebContents | null | undefined,
-  hosts?: Iterable<NativeTabHost>,
-): boolean {
-  if (!wc) return false;
-  try {
-    const sess = (wc as unknown as { session?: Electron.Session }).session;
-    if (sess && isPersonalOwnerSession(sess)) return true;
-  } catch {}
-  if (hosts) {
-    for (const host of hosts) {
-      try {
-        if (typeof host.ownsWebContents === 'function' && !host.ownsWebContents(wc)) continue;
-        if (typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost()) return true;
-        if (typeof host.isPersonalOwnerWebContents === 'function' && host.isPersonalOwnerWebContents(wc)) return true;
-      } catch {}
-    }
-  }
-  return false;
-}
 
 export function buildRenderProcessGoneLogRecord(
   wc: Electron.WebContents | null | undefined,
   details: { reason: string; exitCode: number },
-  isPersonalOwner: boolean,
-): { reason: string; exitCode: number; url?: string; personalOwner?: boolean } {
-  if (isPersonalOwner) {
-    return {
-      reason: details.reason,
-      exitCode: details.exitCode,
-      personalOwner: true,
-    };
-  }
+): { reason: string; exitCode: number; url?: string } {
   let url = 'unknown';
   try {
     url = wc?.getURL?.() || 'unknown';
@@ -294,7 +267,6 @@ export function buildRenderProcessGoneLogRecord(
 export function collectLiveTabsForChildProcessGone(hosts: Iterable<NativeTabHost>): LiveTabSummary[] {
   const out: LiveTabSummary[] = [];
   for (const host of hosts) {
-    const hostPersonal = typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost();
     let tabsList: ReturnType<NativeTabHost['getTabList']> = [];
     try {
       tabsList = host.getTabList();
@@ -302,31 +274,15 @@ export function collectLiveTabsForChildProcessGone(hosts: Iterable<NativeTabHost
       continue;
     }
     for (const tab of tabsList) {
-      const tabPersonal = hostPersonal || (typeof host.isPersonalOwnerTab === 'function' && host.isPersonalOwnerTab(tab.id));
-      if (tabPersonal) {
-        out.push({ id: tab.id, personalOwner: true });
-      } else {
-        out.push({ id: tab.id, url: tab.url });
-      }
+      out.push({ id: tab.id, url: tab.url });
     }
   }
   return out;
 }
 
 app.on('render-process-gone', (_event, webContents, details) => {
-  let hosts: Iterable<NativeTabHost> | undefined;
-  try {
-    hosts = tabAuthorities.hosts();
-  } catch {
-    hosts = undefined;
-  }
-  const isPersonal = isPersonalOwnerWebContentsInApp(webContents, hosts);
-  const record = buildRenderProcessGoneLogRecord(webContents, details, isPersonal);
-  if (isPersonal) {
-    console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'personalOwner: true');
-  } else {
-    console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'url:', record.url || 'unknown');
-  }
+  const record = buildRenderProcessGoneLogRecord(webContents, details);
+  console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'url:', record.url || 'unknown');
   recordLifecycleEvent('render-process-gone', record);
 });
 
@@ -484,7 +440,36 @@ app.commandLine.appendSwitch('process-per-site');
 app.commandLine.appendSwitch('disk-cache-size', String(DISK_CACHE_BYTES)); // 128 MB
 app.commandLine.appendSwitch('media-cache-size', String(MEDIA_CACHE_BYTES));  // 64 MB
 app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames');
-app.commandLine.appendSwitch('enable-features', 'PasswordManager,Autofill,SmoothScrolling,ParallelDownloading,AsyncImageDecoding');
+export const CHROMIUM_ENABLE_FEATURES = [
+  'PasswordManager',
+  'Autofill',
+  'SmoothScrolling',
+  'ParallelDownloading',
+  'AsyncImageDecoding',
+  'EarlyEstablishGpuChannel',
+  'EstablishGpuChannelAsync',
+] as const;
+
+export function appendChromiumEnableFeatures(
+  commandLine: {
+    appendSwitch(theSwitch: string, value?: string): void;
+    getSwitchValue?(theSwitch: string): string;
+  },
+  required: readonly string[],
+): string {
+  const existing = typeof commandLine.getSwitchValue === 'function'
+    ? commandLine.getSwitchValue('enable-features')
+    : '';
+  const existingFeatures = existing
+    ? existing.split(',').map((feature) => feature.trim()).filter(Boolean)
+    : [];
+  const requiredFeatures = required.map((feature) => feature.trim()).filter(Boolean);
+  const merged = Array.from(new Set([...existingFeatures, ...requiredFeatures])).join(',');
+  commandLine.appendSwitch('enable-features', merged);
+  return merged;
+}
+
+appendChromiumEnableFeatures(app.commandLine, CHROMIUM_ENABLE_FEATURES);
 export function appendChromiumDisableFeatures(
   commandLine: {
     appendSwitch(theSwitch: string, value?: string): void;
@@ -531,6 +516,14 @@ app.userAgentFallback = CHROME_USER_AGENT;
 export const projectRegistry = new ProjectRegistry();
 let projectWindows: ProjectWindowManager | null = null;
 let capsuleManager: WorkspaceCapsuleManager | null = null;
+let folderGroupStore: FolderGroupStore | null = null;
+
+function getFolderGroupStore(): FolderGroupStore {
+  if (!folderGroupStore) {
+    folderGroupStore = FolderGroupStore.forConfigDir(StorageLocations.getConfigDir());
+  }
+  return folderGroupStore;
+}
 
 export { hasValidatedAffiliation, uniqueValidatedClaim, type ValidatedAffiliationCapsule } from './project/project-context';
 
@@ -581,28 +574,18 @@ function registerValidatedCapsule(
   }
 
   let registeredProject = 0;
-  const capsuleIsPersonal = Boolean(capsule.personalOwnerOnly || isPersonalOwnerProjectId(projectId) || isPersonalOwnerCapsuleId(capsule.id));
   if (!existingProject) {
     registry.registerProject({
       id: projectId,
-      name: capsuleIsPersonal ? PERSONAL_OWNER_PROJECT_NAME : (capsule.name || `Project-${projectId}`),
+      name: capsule.name || `Project-${projectId}`,
       dataRoot: resolvedDataRoot,
       state: 'open',
-      ...(capsuleIsPersonal ? { personalOwnerOnly: true } : {}),
       createdAt: capsule.createdAt || capsuleTimestamp,
       updatedAt: capsuleTimestamp,
     });
     registeredProject = 1;
   } else if (existingProject.state !== 'open') {
-    if (capsuleIsPersonal) {
-      registry.registerProject({
-        ...existingProject,
-        name: PERSONAL_OWNER_PROJECT_NAME,
-        state: 'open',
-        personalOwnerOnly: true,
-        updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
-      });
-    } else {
+    {
       // Closing is an owner decision (remove, or a registry purge). A capsule
       // re-registration is background bookkeeping and must never resurrect the
       // row — nor re-attach its workspace — or the closed project returns on the
@@ -612,13 +595,11 @@ function registerValidatedCapsule(
     }
   } else {
     const shouldUpdateProject =
-      (capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name) ||
-      (capsuleIsPersonal && !existingProject.personalOwnerOnly);
+      capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name;
     if (shouldUpdateProject) {
       registry.registerProject({
         ...existingProject,
-        name: capsuleIsPersonal ? PERSONAL_OWNER_PROJECT_NAME : (capsule.name || existingProject.name),
-        ...(capsuleIsPersonal ? { personalOwnerOnly: true } : {}),
+        name: capsule.name || existingProject.name,
         updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
       });
     }
@@ -1056,10 +1037,10 @@ export function resolveWindowRecord(owner: WindowOwner): {
   capsuleId?: string;
   projectId?: string;
   workspaceId?: string;
-  personalOwnerOnly?: boolean;
 } {
-  if (owner.kind !== 'project') return { title: ownerLabel(owner) };
-  const isPersonal = isPersonalOwnerProjectIdOrRecord(owner.projectId);
+  // The shared window is the app's Terminal Manager: its title says so, while the owner key
+  // keeps the stable `unassigned` identity everything else is keyed on.
+  if (owner.kind !== 'project') return { title: 'Terminal Manager' };
 
   // Look for unambiguous matching capsule in capsule store
   // A lone validated record speaks for the project; two records claiming one project is
@@ -1109,7 +1090,6 @@ export function resolveWindowRecord(owner: WindowOwner): {
     capsuleId: capsule?.id,
     projectId: owner.projectId,
     workspaceId,
-    ...(isPersonal ? { personalOwnerOnly: true } : {}),
   };
 }
 
@@ -1160,7 +1140,6 @@ const projectContextPorts: ProjectContextPorts = {
 
 /** Resolve transfer ownership from project identity; ambiguous capsule claims never become a capsule-less destination. */
 function resolveProjectAssignment(projectId: string): { capsuleId?: string } | undefined {
-  if (isPersonalOwnerProjectIdOrRecord(projectId)) return undefined;
   if (!isKnownProjectId(projectId)) return undefined;
   const context = resolveProjectContext(projectContextPorts, { kind: 'projectId', projectId });
   if (context.kind !== 'project') return undefined;
@@ -1282,144 +1261,6 @@ export function registerExecutionBackend(backend: ExecutionBackend): void {
   executionBackends.set(backend.id, backend);
 }
 let localIpcServer: LocalIpcServer | null = null;
-let personalOwnerLock: PersonalOwnerLockService | null = null;
-
-function isPersonalOwnerProjectIdOrRecord(projectId?: string | null): boolean {
-  if (!projectId) return false;
-  if (isPersonalOwnerProjectId(projectId)) return true;
-  try {
-    return projectRegistry.isPersonalOwnerProject(projectId);
-  } catch {
-    return false;
-  }
-}
-
-function broadcastPersonalOwnerLockState(): void {
-  if (!personalOwnerLock) return;
-  const state = personalOwnerLock.getUiState();
-  for (const shell of liveProjectShells()) {
-    const isPersonal = isPersonalOwnerShell(shell);
-    if (isPersonal) {
-      const toolbarContents = shell.toolbarView?.webContents;
-      if (toolbarContents && !toolbarContents.isDestroyed()) {
-        safeSendWebContents(toolbarContents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
-      }
-    }
-    if (isPersonal || shell.owner.kind === 'unassigned') {
-      const sidebarContents = shell.sidebarView?.webContents;
-      if (sidebarContents && !sidebarContents.isDestroyed()) {
-        safeSendWebContents(sidebarContents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
-      }
-    }
-  }
-}
-
-function getPersonalOwnerLockUiStateForSender(sender?: Electron.WebContents): PersonalOwnerLockUiState {
-  if (sender) {
-    const shell =
-      liveProjectShells().find(
-        (s) =>
-          s.toolbarView?.webContents === sender ||
-          s.sidebarView?.webContents === sender ||
-          s.window.webContents === sender,
-      ) ?? shellForPickerContents(sender);
-    if (shell && !isPersonalOwnerShell(shell)) {
-      const isToolbar = shell.toolbarView?.webContents === sender;
-      if (isToolbar || shell.owner.kind !== 'unassigned') {
-        return { pendingRequests: [], activeGrants: [], now: Date.now() };
-      }
-    }
-  }
-  return ensurePersonalOwnerLock().getUiState();
-}
-
-function ensurePersonalOwnerLock(): PersonalOwnerLockService {
-  if (!personalOwnerLock) {
-    personalOwnerLock = new PersonalOwnerLockService();
-    personalOwnerLock.subscribe(() => {
-      broadcastPersonalOwnerLockState();
-    });
-  }
-  return personalOwnerLock;
-}
-
-function ensurePersonalOwnerSeeded(): void {
-  const forMeDir = StorageLocations.ensurePersonalOwnerWorkspaceDir();
-  if (capsuleManager) {
-    capsuleManager.ensurePersonalOwnerCapsule(forMeDir);
-  }
-  projectRegistry.ensurePersonalOwnerProject(forMeDir, StorageLocations.getControlPlaneDir());
-}
-
-function collectPersonalOwnerMemoryMask(): DiagnosticsMemoryMask {
-  const forMeTabPids = new Set<number>();
-  const nonForMeTabPids = new Set<number>();
-  const forMeChromePids = new Set<number>();
-  const nonForMeChromePids = new Set<number>();
-
-  const recordWcPid = (wc: Electron.WebContents | null | undefined, target: Set<number>): void => {
-    if (!wc || wc.isDestroyed()) return;
-    try {
-      const pid = wc.getOSProcessId();
-      if (pid > 0) target.add(pid);
-    } catch {}
-  };
-
-  for (const shell of liveProjectShells()) {
-    const shellIsPersonal = shell.owner.kind === 'project' && isPersonalOwnerProjectIdOrRecord(shell.owner.projectId);
-    const chromeTarget = shellIsPersonal ? forMeChromePids : nonForMeChromePids;
-    for (const view of [shell.toolbarView, shell.sidebarView, shell.frameBackdropView]) {
-      recordWcPid(view?.webContents, chromeTarget);
-    }
-  }
-
-  for (const host of tabAuthorities.hosts()) {
-    const hostIsPersonal = host.isPersonalOwnerHost();
-    for (const tab of host.getTabList()) {
-      if (tab.hibernated === true) continue;
-      const tabIsPersonal = hostIsPersonal || host.isPersonalOwnerTab(tab.id);
-      const target = tabIsPersonal ? forMeTabPids : nonForMeTabPids;
-      for (const pane of ['desktop', 'mobile'] as const) {
-        recordWcPid(host.peekTabWebContents(tab.id, pane), target);
-      }
-    }
-  }
-
-  const maskedPids = new Set<number>();
-  for (const pid of forMeTabPids) {
-    maskedPids.add(pid);
-  }
-  for (const pid of forMeChromePids) {
-    if (!nonForMeTabPids.has(pid) && !nonForMeChromePids.has(pid)) {
-      maskedPids.add(pid);
-    }
-  }
-
-  const protectedPaths: string[] = [];
-  try {
-    protectedPaths.push(StorageLocations.getPersonalOwnerWorkspaceDir());
-  } catch {}
-  try {
-    const partitionsDir = path.join(app.getPath('userData'), 'Partitions');
-    const seen = new Set<string>();
-    const addProtected = (p: string) => {
-      const key = process.platform === 'win32' ? p.toLowerCase() : p;
-      if (seen.has(key)) return;
-      seen.add(key);
-      protectedPaths.push(p);
-    };
-    addProtected(path.join(partitionsDir, 'for-me-owner'));
-    try {
-      for (const entry of fs.readdirSync(partitionsDir)) {
-        if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
-          addProtected(path.join(partitionsDir, entry));
-        }
-      }
-    } catch {}
-  } catch {}
-
-  return { pids: maskedPids, protectedPaths };
-}
 // Identity journal: written BEFORE the lock is requested so a process that loses it still
 // leaves a record of the profile it chose. Never allowed to fail the boot.
 let bootIdentityJournalPath: string | null = null;
@@ -1591,7 +1432,6 @@ function collectWebContentsSummaryByRole(): WebContentsSummary {
 export interface LiveWebContentsRoleEntry {
   role: string;
   url: string;
-  personalOwner?: boolean;
 }
 
 export function collectLiveWebContentsRoles(
@@ -1609,7 +1449,7 @@ export function collectLiveWebContentsRoles(
     }
   })(),
 ): Map<number, LiveWebContentsRoleEntry> {
-  const collected = new Map<number, { roles: string[]; url: string; personalOwner: boolean }>();
+  const collected = new Map<number, { roles: string[]; url: string }>();
   // Every project shell's chrome is a 'window' role. With several windows live the
   // per-process row has to name all of them, not one global window that may already
   // be gone: a closed project must not hide its sibling's renderer from the series.
@@ -1620,9 +1460,7 @@ export function collectLiveWebContentsRoles(
       if (chromeWc && !chromeWc.isDestroyed()) chromeWcIds.add(chromeWc.id);
     }
   }
-  const personalOwnerWcIds = new Set<number>();
-  const personalOwnerPids = new Set<number>();
-  const push = (wc: Electron.WebContents, label: string, personalOwner = false) => {
+  const push = (wc: Electron.WebContents, label: string) => {
     let pid = 0;
     try {
       pid = wc.getOSProcessId();
@@ -1630,48 +1468,29 @@ export function collectLiveWebContentsRoles(
       return;
     }
     if (!pid) return;
-    const entry = collected.get(pid) ?? { roles: [], url: '', personalOwner: false };
-    if (personalOwner) {
-      entry.personalOwner = true;
-      entry.url = '';
-      personalOwnerPids.add(pid);
-      if (!entry.roles.includes('personal-owner')) entry.roles.unshift('personal-owner');
-    } else {
-      if (!entry.roles.includes(label) && entry.roles.length < 4) entry.roles.push(label);
-      if (!entry.url && !entry.personalOwner && !personalOwnerPids.has(pid)) {
-        try {
-          entry.url = wc.getURL().slice(0, 160);
-        } catch {}
-      }
+    const entry = collected.get(pid) ?? { roles: [], url: '' };
+    if (!entry.roles.includes(label) && entry.roles.length < 4) entry.roles.push(label);
+    if (!entry.url) {
+      try {
+        entry.url = wc.getURL().slice(0, 160);
+      } catch {}
     }
     collected.set(pid, entry);
   };
   for (const host of hosts) {
-    const hostPersonal = typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost();
     for (const tab of host.getTabList()) {
       if (tab.hibernated === true) continue;
-      const tabPersonal = hostPersonal || (typeof host.isPersonalOwnerTab === 'function' && host.isPersonalOwnerTab(tab.id));
       for (const pane of ['desktop', 'mobile'] as const) {
         const wc = host.peekTabWebContents(tab.id, pane);
         if (!wc || wc.isDestroyed()) continue;
-        if (tabPersonal) {
-          personalOwnerWcIds.add(wc.id);
-          push(wc, 'personal-owner', true);
-        } else {
-          push(wc, `tab:${tab.id.slice(0, 8)}${pane === 'mobile' ? ':mobile' : ''}`, false);
-        }
+        push(wc, `tab:${tab.id.slice(0, 8)}${pane === 'mobile' ? ':mobile' : ''}`);
       }
     }
   }
   for (const wc of allWebContents) {
     if (wc.isDestroyed()) continue;
     if (chromeWcIds.has(wc.id)) {
-      push(wc, 'window', false);
-      continue;
-    }
-    const wcSess = (wc as unknown as { session?: Electron.Session }).session;
-    if (personalOwnerWcIds.has(wc.id) || (wcSess && isPersonalOwnerSession(wcSess))) {
-      push(wc, 'personal-owner', true);
+      push(wc, 'window');
       continue;
     }
     let already = false;
@@ -1683,7 +1502,6 @@ export function collectLiveWebContentsRoles(
       continue;
     }
     if (!pid) continue;
-    if (personalOwnerPids.has(pid) || collected.get(pid)?.personalOwner) continue;
     // A renderer process can host several WebContents (`process-per-site` plus the
     // renderer process limit). A pid already named as a tab page or as the window
     // keeps that name — it is the more specific one. A pid that only carries app
@@ -1693,7 +1511,7 @@ export function collectLiveWebContentsRoles(
     // whichever view happened to be enumerated first.
     if (already) {
       const existingRoles = collected.get(pid)?.roles ?? [];
-      const namedAsTabOrWindow = existingRoles.some((role) => role.startsWith('tab:') || role === 'window' || role === 'personal-owner');
+      const namedAsTabOrWindow = existingRoles.some((role) => role.startsWith('tab:') || role === 'window');
       if (namedAsTabOrWindow) continue;
     }
     let label = `other:${wc.getType()}`;
@@ -1702,14 +1520,13 @@ export function collectLiveWebContentsRoles(
       const file = path.basename(new URL(rawUrl).pathname).replace(/\.html?$/i, '');
       if (file && file !== 'blank' && !rawUrl.startsWith('data:')) label = `chrome:${file}`;
     } catch {}
-    push(wc, label, false);
+    push(wc, label);
   }
   const roles = new Map<number, LiveWebContentsRoleEntry>();
   for (const [pid, entry] of collected) {
     roles.set(pid, {
-      role: entry.personalOwner ? 'personal-owner' : (entry.roles.join('+') || 'unresolved'),
-      url: entry.personalOwner ? '' : entry.url,
-      ...(entry.personalOwner ? { personalOwner: true } : {}),
+      role: entry.roles.join('+') || 'unresolved',
+      url: entry.url,
     });
   }
   return roles;
@@ -1727,16 +1544,6 @@ export function buildHotProcessLogRecord(
 ): Record<string, unknown> {
   const roleInfo = roles.get(metric.pid);
   const role = roleInfo?.role ?? '';
-  if (roleInfo?.personalOwner) {
-    return {
-      targetPid: metric.pid,
-      type: metric.type,
-      cpuPct,
-      privateMB,
-      role,
-      personalOwner: true,
-    };
-  }
   return {
     targetPid: metric.pid,
     type: metric.type,
@@ -1775,7 +1582,7 @@ function recordProcessMetrics(label: string, withPerProcess = false): void {
               workingSetKB: metric.memory?.workingSetSize ?? 0,
               privateBytesKB: metric.memory?.privateBytes ?? 0,
               role: roles.get(metric.pid)?.role ?? '',
-              url: roles.get(metric.pid)?.personalOwner ? '' : (roles.get(metric.pid)?.url ?? ''),
+              url: roles.get(metric.pid)?.url ?? '',
             }))
           : undefined,
         mainRssKB: process.memoryUsage().rss / 1024,
@@ -1819,6 +1626,7 @@ function stopProcessMetricsSampling(): void {
  * core, so the scale is converted once here and the thresholds keep their documented meaning.
  */
 const HOT_PROCESS_INTERVAL_MS = 60_000;
+const HOT_PROCESS_IDLE_INTERVAL_MS = 180_000;
 const HOT_PROCESS_CPU_PCT = 50;
 const HOT_GPU_CPU_PCT = 40;
 const HOT_CPU_CORES = Math.max(1, os.cpus().length);
@@ -1826,6 +1634,7 @@ const perfBeatLagWindow = new BeatLagWindow();
 let perfLedger: PerfLedger | null = null;
 let latestRunStates: RunCardState[] = [];
 let hotProcessTimer: NodeJS.Timeout | null = null;
+let hotProcessReportingActive = false;
 
 function collectChromeRendererPids(allWc: readonly Electron.WebContents[]): ChromeRendererPids {
   const standalonePids = new Set<number>();
@@ -1876,14 +1685,34 @@ function sampleTerminalAndWorkerCounts(): {
   }
 }
 
+function areAllBrowserWindowsHiddenOrMinimized(): boolean {
+  try {
+    const windows = BrowserWindow.getAllWindows();
+    if (windows.length === 0) return true;
+    return windows.every((win) => win.isDestroyed() || !win.isVisible() || win.isMinimized());
+  } catch {
+    return false;
+  }
+}
+
 function startHotProcessReporting(): void {
-  if (hotProcessTimer) return;
+  if (hotProcessTimer || hotProcessReportingActive) return;
+  hotProcessReportingActive = true;
   if (!perfLedger) perfLedger = new PerfLedger();
   let prevCpuTotals: CpuTotals | null = null;
   try {
     prevCpuTotals = readCpuTotals();
   } catch {}
-  hotProcessTimer = setInterval(() => {
+
+  const scheduleNext = (delayMs: number): void => {
+    if (!hotProcessReportingActive) return;
+    hotProcessTimer = setTimeout(runTick, delayMs);
+    hotProcessTimer.unref?.();
+  };
+
+  const runTick = (): void => {
+    hotProcessTimer = null;
+    if (!hotProcessReportingActive) return;
     const now = Date.now();
     let metrics: Electron.ProcessMetric[] = [];
     try {
@@ -1963,13 +1792,18 @@ function startHotProcessReporting(): void {
       beatLagSamples: beatLag.count,
       ...(hotSummary.length > 0 ? { hot: hotSummary } : {}),
     });
-  }, HOT_PROCESS_INTERVAL_MS);
-  hotProcessTimer.unref?.();
+
+    const isIdleWindowState = activeRuns === 0 && areAllBrowserWindowsHiddenOrMinimized();
+    scheduleNext(isIdleWindowState ? HOT_PROCESS_IDLE_INTERVAL_MS : HOT_PROCESS_INTERVAL_MS);
+  };
+
+  scheduleNext(HOT_PROCESS_INTERVAL_MS);
 }
 
 function stopHotProcessReporting(): void {
+  hotProcessReportingActive = false;
   if (!hotProcessTimer) return;
-  clearInterval(hotProcessTimer);
+  clearTimeout(hotProcessTimer);
   hotProcessTimer = null;
 }
 
@@ -2734,15 +2568,24 @@ function attachShellLifecycle(shell: ProjectWindowShell): void {
   // ends in `show`/`showInactive`, both of which emit `show`; construction is always hidden.
   const markOpen = (): void => updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(shell.owner)));
   const presenting = shell.presentingWindow;
-  if (presenting.isVisible()) markOpen();
-  else {
+  if (presenting.isVisible()) {
+    markOpen();
+    shell.onShow(() => { notifyLifecycleHeartbeatActive(); });
+  } else {
     let marked = false;
-    shell.onShow(() => { if (!marked) { marked = true; markOpen(); } });
+    shell.onShow(() => {
+      notifyLifecycleHeartbeatActive();
+      if (!marked) { marked = true; markOpen(); }
+    });
   }
   // Windows only: the OS is ending the session (logoff, restart, shutdown). The windows it
   // destroys next were open at exit, so their ledger keys must survive.
   shell.window.on('session-end', () => { osSessionEnding = true; });
-  if (shell.owner.kind === 'project' && !isPersonalOwnerShell(shell)) shell.onFocus(() => { lastFocusedProjectShell = shell; });
+  shell.window.on('restore', () => { notifyLifecycleHeartbeatActive(); });
+  shell.onFocus(() => {
+    notifyLifecycleHeartbeatActive();
+    if (shell.owner.kind === 'project') lastFocusedProjectShell = shell;
+  });
   shell.onCloseRequest(() => {
     // A benchmark run owns its windows (see `refusesWindowClose`): an incidental close
     // would end the measurement and destroy the tabs it was measuring, so the request is
@@ -2812,20 +2655,16 @@ let lastFocusedProjectShell: ProjectWindowShell | null = null;
 
 /**
  * The project window an external URL opens in: the focused one, else the one focused most
- * recently, else the oldest live one. The Terminal Manager and personal "For Me" shell are excluded.
+ * recently, else the oldest live one. The Terminal Manager is excluded.
  */
 function projectShellForExternalUrl(): ProjectWindowShell | undefined {
   const projectShells = liveProjectShells().filter(
-    (shell) => shell.owner.kind === 'project' && !isPersonalOwnerShell(shell) && !shell.window.isDestroyed(),
+    (shell) => shell.owner.kind === 'project' && !shell.window.isDestroyed(),
   );
   const focused = shellForBrowserWindow(BrowserWindow.getFocusedWindow());
   if (focused && projectShells.includes(focused)) return focused;
   if (lastFocusedProjectShell && projectShells.includes(lastFocusedProjectShell)) return lastFocusedProjectShell;
   return projectShells[0];
-}
-
-function isPersonalOwnerShell(shell: ProjectWindowShell | null | undefined): boolean {
-  return Boolean(shell && shell.owner.kind === 'project' && isPersonalOwnerProjectIdOrRecord(shell.owner.projectId));
 }
 
 function syncManagerWindowTitle(manager: ProjectWindowShell | undefined = managerShell()): void {
@@ -2840,7 +2679,7 @@ function repointBridgeAnchor(closed: ProjectWindowShell): void {
   if (bridgeAnchorShell !== closed) return;
   bridgeAnchorShell = null;
   const candidates = liveProjectShells().filter(
-    (shell) => shell !== closed && !shell.window.isDestroyed() && !isPersonalOwnerShell(shell) && tabAuthorities.hostForShell(shell),
+    (shell) => shell !== closed && !shell.window.isDestroyed() && tabAuthorities.hostForShell(shell),
   );
   const next = candidates.find((shell) => shell.owner.kind === 'project') ?? candidates[0];
   const nextHost = next ? tabAuthorities.hostForShell(next) : undefined;
@@ -2876,13 +2715,6 @@ async function ensureProjectWindow(
   const key = ownerKey(owner);
 
   if (owner.kind === 'project') {
-    if ((intent === 'agent' || intent === 'agent-visible') && isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
-      throw new CapabilityError(
-        'POLICY_DENIED',
-        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot be opened by agents.`,
-        { code: PERSONAL_OWNER_LOCK_CODE, projectId: owner.projectId },
-      );
-    }
     // New work: a committed quit has already counted every window it intends to end.
     // A join below is not new work, so only the creation path is gated.
     if (!liveShellFor(key)) assertApplicationAdmitsWork(closeReservations, `project window '${key}'`);
@@ -2904,7 +2736,7 @@ async function ensureProjectWindow(
     if (intent === 'agent-visible' && !shellIsOnScreen(shell)) presentShellUnfocused(shell);
     // A person opening a window that is already up (or a restore reaching it) is also "opened":
     // the watcher start is once per window, so a repeat is a no-op.
-    if (owner.kind === 'project' && (intent === 'user' || intent === 'restore') && !isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
+    if (owner.kind === 'project' && (intent === 'user' || intent === 'restore')) {
       existingHost.armThemeSyncAutostart();
     }
     return { shell, host: existingHost, created: false };
@@ -2959,7 +2791,7 @@ async function ensureProjectWindow(
   if (owner.kind === 'project') applyProjectWorkspace(host, owner);
   // Theme watchers belong to windows a person opened or the boot restored; an `agent` or
   // `agent-visible` creation is work nobody asked to push to a remote.
-  if (owner.kind === 'project' && (intent === 'user' || intent === 'restore') && !isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
+  if (owner.kind === 'project' && (intent === 'user' || intent === 'restore')) {
     host.armThemeSyncAutostart();
   }
 
@@ -2987,7 +2819,7 @@ async function ensureProjectWindow(
   // Terminal Manager while one exists: a project window opened after a manager-only boot takes
   // the anchor over.
   const anchorGone = !bridgeAnchorShell || bridgeAnchorShell.window.isDestroyed();
-  if (!isPersonalOwnerShell(shell) && (anchorGone || (owner.kind === 'project' && bridgeAnchorShell!.owner.kind !== 'project'))) {
+  if (anchorGone || (owner.kind === 'project' && bridgeAnchorShell!.owner.kind !== 'project')) {
     bridgeAnchorShell = shell;
     bridgeServer?.setTabHost(host);
   }
@@ -3213,7 +3045,10 @@ export async function runSavedTabsMigrationAtBoot(): Promise<SavedTabsMigrationB
  * on-read sanitization in TerminalManager never sees them. A refusal for one row (closed,
  * disposed) is journaled and never blocks the boot.
  */
-async function releaseRetiredHubTerminals(terminal: TerminalManager): Promise<void> {
+async function releaseRetiredHubTerminals(
+  terminal: TerminalManager,
+  isLiveProject: (projectId: string) => boolean,
+): Promise<void> {
   let summaries: unknown[];
   try {
     summaries = terminal.listSessions();
@@ -3223,6 +3058,15 @@ async function releaseRetiredHubTerminals(terminal: TerminalManager): Promise<vo
   }
   if (!Array.isArray(summaries)) return;
   const retired = new Set(['web', `project:${CONTROL_PLANE_DEFAULT_PROJECT_ID}`]);
+  const isRetiredKey = (key: string): boolean => {
+    if (retired.has(key)) return true;
+    // A session restored from a file can name a project the registry no longer holds (a retired
+    // workspace, a hand-minted id). Left alone it would paint a group with no project behind it,
+    // so it is released like the retired hub keys above; project adoption re-files it by folder.
+    if (!key.startsWith('project:')) return false;
+    const projectId = key.slice('project:'.length);
+    return Boolean(projectId) && !isLiveProject(projectId);
+  };
   let released = 0;
   let refused = 0;
   for (const summary of summaries) {
@@ -3230,7 +3074,7 @@ async function releaseRetiredHubTerminals(terminal: TerminalManager): Promise<vo
     const sessionId = summary.id;
     if (typeof sessionId !== 'string' || !sessionId) continue;
     const current = terminal.sessionOwnerKey(sessionId);
-    if (typeof current !== 'string' || !retired.has(current)) continue;
+    if (typeof current !== 'string' || !isRetiredKey(current)) continue;
     try {
       const transferred = await Promise.resolve(
         terminal.transferSessionOwner(sessionId, ownerKey({ kind: 'unassigned' }), terminal.sessionCapsuleId(sessionId)),
@@ -3471,13 +3315,6 @@ export function createEnsureProjectTabHost(
   deps: EnsureProjectTabHostDeps,
 ): (projectId: string, options?: { visible?: boolean }) => Promise<void> {
   return async (projectId, options) => {
-    if (isPersonalOwnerProjectIdOrRecord(projectId)) {
-      throw new CapabilityError(
-        'POLICY_DENIED',
-        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot host agent tabs.`,
-        { code: PERSONAL_OWNER_LOCK_CODE, projectId },
-      );
-    }
     if (!deps.isKnownProjectId(projectId)) {
       throw new CapabilityError(
         'TARGET_REQUIRED',
@@ -3877,16 +3714,12 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
     workspacePath: byId.get(entry.id)?.workspacePath ?? '',
     status: entry.status,
     statusReason: entry.reason,
-    ...(isPersonalOwnerProjectIdOrRecord(entry.id) ? { personalOwnerOnly: true } : {}),
     ...projectAppearanceOf(entry.id),
   }));
 }
 
 /** Every live window re-reads the project list: one moved (opened, renamed, recoloured, removed). */
 async function openWorkspaceWebTab(project: ProjectRecord, workspace: WorkspaceRecord): Promise<boolean> {
-  if (project.personalOwnerOnly || isPersonalOwnerProjectIdOrRecord(project.id)) {
-    return false;
-  }
   try {
     const owner = { kind: 'project', projectId: project.id } as const;
     const runtime = await ensureProjectWindow(owner, 'agent');
@@ -3941,7 +3774,6 @@ export function projectOpenListFor(sender: Electron.WebContents | undefined): Pr
         name: record.title || candidate.title,
         workspacePath: record.workspacePath || record.pathLabel || '',
         canAssignTerminal: resolveProjectAssignment(candidate.projectId) !== undefined,
-        ...(isPersonalOwnerProjectIdOrRecord(candidate.projectId) ? { personalOwnerOnly: true } : {}),
         ...(record.capsuleId ? { capsuleId: record.capsuleId } : {}),
         ...projectAppearanceOf(candidate.projectId),
         ...(candidate.projectId === currentProjectId ? { isCurrent: true } : {}),
@@ -4008,9 +3840,6 @@ export function renameProjectEntry(payload: unknown): ProjectRenameResult {
   }
   if (!isKnownProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
-  }
-  if (isPersonalOwnerProjectIdOrRecord(validatedId)) {
-    return { status: 'FAILED', projectId: validatedId, reason: PERSONAL_OWNER_LOCK_CODE };
   }
   const record = resolveWindowRecord({ kind: 'project', projectId: validatedId });
   let renamed = false;
@@ -4164,9 +3993,6 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
   }
   if (!isKnownProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
-  }
-  if (isPersonalOwnerProjectIdOrRecord(validatedId)) {
-    return { status: 'FAILED', projectId: validatedId, reason: PERSONAL_OWNER_LOCK_CODE };
   }
 
   const sessions = projectTerminalSessions(validatedId);
@@ -4907,6 +4733,59 @@ function dockStore(): ProjectDockStore {
   return projectDockStore;
 }
 
+/**
+ * The one window that manages every project's Web Hub. Created on first use: a person who never
+ * opens it pays nothing, and a build without the page still starts.
+ */
+let webHubWindow: WebHubWindow | null = null;
+
+function projectNameForHub(projectId: string): string {
+  try {
+    return projectRegistry.getProject(projectId).name || projectId;
+  } catch {
+    return projectId;
+  }
+}
+
+function webHubProjects(): Array<{ projectId: string; name: string; tabCount: number }> {
+  const out: Array<{ projectId: string; name: string; tabCount: number }> = [];
+  const stateById = new Map(listRegisteredProjects().map((project) => [project.id, project.state]));
+  for (const project of listRegisteredProjects()) {
+    if ((stateById.get(project.id) || 'open') !== 'open') continue;
+    const shell = liveShellFor(ownerKey({ kind: 'project', projectId: project.id }));
+    const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
+    out.push({
+      projectId: project.id,
+      name: projectNameForHub(project.id),
+      tabCount: host ? host.getTabList().length : 0,
+    });
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
+}
+
+function ensureWebHubWindow(): WebHubWindow {
+  if (!webHubWindow) {
+    webHubWindow = new WebHubWindow({
+      listProjects: webHubProjects,
+      liveShell: (projectId) => liveShellFor(ownerKey({ kind: 'project', projectId })),
+      ensureShell: async (projectId) => {
+        if (!isKnownProjectId(projectId)) return undefined;
+        const opened = await ensureProjectWindow({ kind: 'project', projectId }, 'user');
+        return opened.shell;
+      },
+      manage: (win, key) => windowStateManager?.manage(win, key),
+      onStateChanged: (state) => {
+        for (const shell of liveProjectShells()) {
+          const contents = shell.sidebarView?.webContents;
+          if (contents && !contents.isDestroyed()) safeSendWebContents(contents, PROJECT_WINDOW_CHANNELS.WEBHUB_EVENT, state);
+        }
+      },
+    });
+  }
+  return webHubWindow;
+}
+
 function managerShell(): ProjectWindowShell | undefined {
   return liveShellFor(ownerKey({ kind: 'unassigned' }));
 }
@@ -4949,6 +4828,7 @@ function pushProjectWebEvent(event: ProjectWebEvent): void {
 
 /** Tell the manager the per-project tab counts changed; coalesced to one push per 250 ms. */
 function schedulePushProjectWebState(): void {
+  webHubWindow?.pushState();
   if (projectWebPushTimer) return;
   projectWebPushTimer = setTimeout(() => {
     projectWebPushTimer = null;
@@ -5041,7 +4921,14 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
       if (op === 'detach') {
         dockStore().set(projectId, false);
         recordLifecycleEvent('project-web.detached', { projectId });
-        if (shell) focusShellWindow(shell);
+        // A project with no window yet opens one: its Web tabs live there, and a detach that
+        // only moved nothing would leave the pages nowhere on screen.
+        if (!shell && isKnownProjectId(projectId)) {
+          const opened = await ensureProjectWindow({ kind: 'project', projectId }, 'user');
+          focusShellWindow(opened.shell);
+        } else if (shell) {
+          focusShellWindow(shell);
+        }
       }
     }
   } catch (err) {
@@ -5255,6 +5142,262 @@ function stopDesktopNotifications(): void {
   disposeDesktopNotifier();
 }
 
+function asPlainRecord(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
+async function deliverAutomationTerminalPrompt(
+  req: DeliverTerminalPromptRequest,
+): Promise<DeliverTerminalPromptResult> {
+  const prompt = typeof req?.prompt === 'string' ? req.prompt.trim() : '';
+  if (!prompt) {
+    return { delivered: false, detail: 'Prompt is empty' };
+  }
+
+  let tm: TerminalManager;
+  try {
+    tm = TerminalManager.getInstance();
+  } catch (err) {
+    return { delivered: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+
+  const allSessions = (tm.listSessions(false) as SessionSummary[]).filter(
+    (s) => s && s.state !== 'closed' && s.state !== 'exited',
+  );
+  if (allSessions.length === 0) {
+    return { delivered: false, detail: 'No live or sleeping terminal sessions available' };
+  }
+
+  const rankSession = (s: SessionSummary): number =>
+    (s.active ? 4 : 0) + (s.state === 'running' ? 2 : s.state === 'sleeping' ? 1 : 0);
+
+  const pickBest = (candidates: SessionSummary[]): SessionSummary | undefined => {
+    if (candidates.length === 0) return undefined;
+    return [...candidates].sort((a, b) => rankSession(b) - rankSession(a))[0];
+  };
+
+  const sessionId = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+  const projectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
+  const labelMatch = typeof req.labelMatch === 'string' ? req.labelMatch.trim().toLowerCase() : '';
+
+  let target: SessionSummary | undefined;
+  if (sessionId) {
+    target = allSessions.find((s) => s.id === sessionId);
+  }
+  if (!target && projectId) {
+    const capsuleList = capsuleManager?.list() ?? [];
+    const projectOwnerKey = `project:${projectId}`;
+    const byProject = allSessions.filter((s) => {
+      if (s.ownerKey === projectOwnerKey) return true;
+      if (s.capsuleId) {
+        const cap = capsuleList.find((c) => c.id === s.capsuleId);
+        if (cap?.projectId === projectId) return true;
+      }
+      return false;
+    });
+    target = pickBest(byProject);
+  }
+  if (!target && labelMatch) {
+    const byLabel = allSessions.filter((s) => {
+      const haystack = `${s.name || ''}\n${s.category || ''}\n${s.cwd || ''}`.toLowerCase();
+      return haystack.includes(labelMatch);
+    });
+    target = pickBest(byLabel);
+  }
+
+  if (!target) {
+    return {
+      delivered: false,
+      detail: `No matching terminal session found (sessionId=${sessionId || '-'}, projectId=${projectId || '-'}, labelMatch=${labelMatch || '-'})`,
+    };
+  }
+
+  if (target.state === 'sleeping') {
+    const woken = tm.wakeSession(target.id);
+    if (!woken) {
+      return { delivered: false, sessionId: target.id, detail: `Failed to wake sleeping session ${target.id}` };
+    }
+  }
+
+  const payloadText = `${prompt.replace(/\r?\n$/, '')}\r`;
+  const written = tm.writeTo(target.id, payloadText);
+  return {
+    delivered: written,
+    sessionId: target.id,
+    detail: written ? `Delivered prompt to ${target.id}` : `Terminal PTY write refused for ${target.id}`,
+  };
+}
+
+async function handleScanAndRegisterFolderGroup(
+  rawPayload: unknown,
+  parentWin: BrowserWindow | null,
+): Promise<{
+  ok: boolean;
+  rootDir?: string;
+  group?: FolderGroup;
+  candidates?: ScannedProjectCandidate[];
+  registeredCount?: number;
+  skippedCount?: number;
+  canceled?: boolean;
+  error?: string;
+}> {
+  try {
+    const payload = asPlainRecord(rawPayload);
+    let rootDir = typeof payload.rootDir === 'string' ? payload.rootDir.trim() : '';
+    if (!rootDir) {
+      const dialogOpts: OpenDialogOptions = {
+        properties: ['openDirectory'],
+        title: 'Chọn thư mục gốc để quét dự án',
+      };
+      const picked = parentWin
+        ? await dialog.showOpenDialog(parentWin, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: true, canceled: true };
+      }
+      rootDir = picked.filePaths[0] ?? '';
+    }
+
+    const maxDepth = typeof payload.maxDepth === 'number' && Number.isFinite(payload.maxDepth)
+      ? payload.maxDepth
+      : undefined;
+    const dryRun = payload.dryRun === true;
+
+    const existingCapsules = capsuleManager?.list() ?? [];
+    const existingPaths: string[] = [];
+    const existingNames: string[] = [];
+    for (const c of existingCapsules) {
+      if (c.workspacePath) existingPaths.push(c.workspacePath);
+      if (c.name) existingNames.push(c.name);
+    }
+    for (const ws of projectRegistry.listAllWorkspaces()) {
+      if (ws.rootPath) existingPaths.push(ws.rootPath);
+    }
+
+    const scan = scanDirectoryForProjects(rootDir, {
+      maxDepth,
+      existingPaths,
+      existingNames,
+    });
+
+    if (dryRun) {
+      const skippedCount = scan.projects.filter((c) => c.alreadyRegistered).length;
+      return {
+        ok: true,
+        rootDir: scan.rootDir,
+        candidates: scan.projects,
+        registeredCount: 0,
+        skippedCount,
+      };
+    }
+
+    if (!capsuleManager) {
+      return { ok: false, error: 'Capsule store is not initialized yet' };
+    }
+
+    const store = getFolderGroupStore();
+    const requestedGroupId = typeof payload.groupId === 'string' ? payload.groupId.trim() : '';
+    const requestedGroupName = typeof payload.groupName === 'string' ? payload.groupName.trim() : '';
+
+    let targetGroup: FolderGroup | undefined;
+    if (requestedGroupId) {
+      targetGroup = store.getGroup(requestedGroupId);
+      if (!targetGroup) {
+        return { ok: false, error: `Folder group not found: ${requestedGroupId}` };
+      }
+    } else {
+      const groupTitle = requestedGroupName || path.basename(scan.rootDir) || 'Scanned Projects';
+      const existingByName = store
+        .listGroups()
+        .find((g) => g.name.toLowerCase() === groupTitle.toLowerCase());
+      targetGroup = existingByName ?? store.createGroup({ name: groupTitle });
+    }
+
+    const createdCapsuleIds: string[] = [];
+    const matchedCapsuleIds: string[] = [];
+    let registeredCount = 0;
+    let skippedCount = 0;
+
+    for (const candidate of scan.projects) {
+      if (candidate.alreadyRegistered) {
+        skippedCount += 1;
+        const found = capsuleManager
+          .list()
+          .find((c) => canonicalFolderKey(c.workspacePath) === candidate.canonicalKey);
+        if (found) matchedCapsuleIds.push(found.id);
+        continue;
+      }
+      const created = capsuleManager.create(candidate.name, candidate.path);
+      createdCapsuleIds.push(created.id);
+      registeredCount += 1;
+    }
+
+    if (registeredCount > 0) {
+      synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
+    }
+
+    const memberIds: string[] = [];
+    for (const cid of [...createdCapsuleIds, ...matchedCapsuleIds]) {
+      const latest = capsuleManager.get(cid);
+      if (!latest) continue;
+      memberIds.push(latest.projectId || latest.id);
+    }
+
+    const updatedGroup =
+      memberIds.length > 0
+        ? store.assignProjectsToGroup(targetGroup.id, memberIds)
+        : targetGroup;
+
+    if (registeredCount > 0) {
+      broadcastProjectInventoryChanged();
+    }
+
+    return {
+      ok: true,
+      rootDir: scan.rootDir,
+      group: updatedGroup,
+      candidates: scan.projects,
+      registeredCount,
+      skippedCount,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function handleRelocateCapsule(
+  rawPayload: unknown,
+  parentWin: BrowserWindow | null,
+): Promise<{ ok: boolean; capsule?: WorkspaceCapsule; canceled?: boolean; error?: string }> {
+  try {
+    if (!capsuleManager) return { ok: false, error: 'Capsule store is not initialized yet' };
+    const payload = asPlainRecord(rawPayload);
+    const capsuleId = typeof payload.capsuleId === 'string' ? payload.capsuleId.trim() : '';
+    if (!capsuleId) return { ok: false, error: 'capsuleId is required' };
+
+    let newPath = typeof payload.newPath === 'string' ? payload.newPath.trim() : '';
+    if (!newPath) {
+      const dialogOpts: OpenDialogOptions = {
+        properties: ['openDirectory'],
+        title: 'Chọn thư mục mới cho dự án',
+      };
+      const picked = parentWin
+        ? await dialog.showOpenDialog(parentWin, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: true, canceled: true };
+      }
+      newPath = picked.filePaths[0] ?? '';
+    }
+
+    const updated = capsuleManager.relocateCapsule(capsuleId, newPath);
+    broadcastProjectInventoryChanged();
+    return { ok: true, capsule: updated };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /**
  * The cross-window chrome entrypoints: they resolve their target per message — the
  * sender is authorized as a live chrome surface, then the window directory is asked
@@ -5333,45 +5476,242 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
     kind: 'handle',
     run: (_target, event, args) => handleProjectWeb(event, args[0]),
   },
+  // Custom Folder Groups & Bulk Register
   {
-    channel: PERSONAL_OWNER_CHANNELS.GET_STATE,
-    surface: PROJECT_WINDOW_ROUTE_SURFACES,
+    channel: FOLDER_GROUP_CHANNELS.LIST,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
     kind: 'handle',
-    run: (_target, event) => getPersonalOwnerLockUiStateForSender(event?.sender),
-  },
-  {
-    channel: PERSONAL_OWNER_CHANNELS.APPROVE,
-    surface: PROJECT_WINDOW_ROUTE_SURFACES,
-    kind: 'handle',
-    run: (_target, _event, args) => {
-      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { requestId?: unknown; ttlMinutes?: unknown };
-      const rawTtl = typeof payload.ttlMinutes === 'number' ? payload.ttlMinutes : PERSONAL_OWNER_DEFAULT_TTL_MINUTES;
-      const ttl = (rawTtl === 15 || rawTtl === 20 || rawTtl === 30 ? rawTtl : PERSONAL_OWNER_DEFAULT_TTL_MINUTES) as PersonalOwnerTtlMinutes;
-      return ensurePersonalOwnerLock().approveRequest(typeof payload.requestId === 'string' ? payload.requestId : '', ttl);
-    },
-  },
-  {
-    channel: PERSONAL_OWNER_CHANNELS.DENY,
-    surface: PROJECT_WINDOW_ROUTE_SURFACES,
-    kind: 'handle',
-    run: (_target, _event, args) => {
-      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { requestId?: unknown };
-      return ensurePersonalOwnerLock().denyRequest(typeof payload.requestId === 'string' ? payload.requestId : '');
-    },
-  },
-  {
-    channel: PERSONAL_OWNER_CHANNELS.LOCK_NOW,
-    surface: PROJECT_WINDOW_ROUTE_SURFACES,
-    kind: 'handle',
-    run: (_target, _event, args) => {
-      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { grantId?: unknown };
-      const grantId = typeof payload.grantId === 'string' ? payload.grantId.trim() : '';
-      if (grantId) {
-        const res = ensurePersonalOwnerLock().revokeGrant(grantId);
-        return { ok: res.ok, revokedCount: res.ok ? 1 : 0 };
+    run: () => {
+      try {
+        return { ok: true, groups: getFolderGroupStore().listGroups() };
+      } catch {
+        return { ok: false, groups: [] };
       }
-      return ensurePersonalOwnerLock().revokeAllGrants();
     },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.CREATE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const name = typeof input.name === 'string' ? input.name : '';
+        const color = typeof input.color === 'string' ? input.color : undefined;
+        const group = getFolderGroupStore().createGroup({ name, color });
+        return { ok: true, group };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.RENAME,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const groupId = typeof input.groupId === 'string' ? input.groupId : '';
+        const name = typeof input.name === 'string' ? input.name : '';
+        const group = getFolderGroupStore().renameGroup(groupId, name);
+        return { ok: true, group };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.DELETE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const groupId = typeof input.groupId === 'string' ? input.groupId : '';
+        const deleted = getFolderGroupStore().deleteGroup(groupId);
+        return { ok: true, deleted };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.SET_COLLAPSED,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const groupId = typeof input.groupId === 'string' ? input.groupId : '';
+        const collapsed = Boolean(input.collapsed);
+        const group = getFolderGroupStore().setGroupCollapsed(groupId, collapsed);
+        return { ok: true, group };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.ASSIGN_PROJECT,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const groupId = typeof input.groupId === 'string' && input.groupId.trim() ? input.groupId.trim() : null;
+        const memberId = typeof input.memberId === 'string' ? input.memberId : '';
+        const store = getFolderGroupStore();
+        if (groupId === null) {
+          store.removeProjectFromGroup(memberId);
+        } else {
+          store.assignProjectToGroup(groupId, memberId);
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: FOLDER_GROUP_CHANNELS.SCAN_AND_REGISTER,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, event, args) => handleScanAndRegisterFolderGroup(args[0], senderWindowFor(event)),
+  },
+  // Safe Capsule CRUD
+  {
+    channel: CAPSULE_CRUD_CHANNELS.RENAME,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        if (!capsuleManager) return { ok: false, error: 'Capsule store is not initialized yet' };
+        const input = asPlainRecord(args[0]);
+        const capsuleId = typeof input.capsuleId === 'string' ? input.capsuleId.trim() : '';
+        const name = typeof input.name === 'string' ? input.name : '';
+        const updated = capsuleManager.renameCapsule(capsuleId, name);
+        if (updated.projectId) {
+          const shell = liveShellFor(`project:${updated.projectId}`);
+          if (shell) {
+            shell.retitle(updated.name);
+            if (shell.docked) syncManagerWindowTitle();
+            tabAuthorities.hostForShell(shell)?.broadcastState();
+          }
+        }
+        broadcastProjectInventoryChanged();
+        return { ok: true, capsule: updated };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: CAPSULE_CRUD_CHANNELS.RELOCATE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, event, args) => handleRelocateCapsule(args[0], senderWindowFor(event)),
+  },
+  {
+    channel: CAPSULE_CRUD_CHANNELS.REMOVE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      try {
+        if (!capsuleManager) return { ok: false, error: 'Capsule store is not initialized yet' };
+        const input = asPlainRecord(args[0]);
+        const capsuleId = typeof input.capsuleId === 'string' ? input.capsuleId.trim() : '';
+        const result = capsuleManager.removeCapsule(capsuleId);
+        try {
+          const store = getFolderGroupStore();
+          store.removeProjectFromGroup(capsuleId);
+          if (result.closedProjectId) {
+            store.removeProjectFromGroup(result.closedProjectId);
+          }
+        } catch {
+          // Best-effort group membership cleanup.
+        }
+        broadcastProjectInventoryChanged();
+        return {
+          ok: true,
+          removed: true,
+          nextActiveCapsuleId: result.nextActiveCapsuleId || null,
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  // Git Worktrees Manager (pure async git worktree operations)
+  {
+    channel: GIT_WORKTREE_CHANNELS.LIST_WORKTREES,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: async (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const repoPath = typeof input.repoPath === 'string' ? input.repoPath : '';
+        const worktrees = await listGitWorktrees(repoPath);
+        return { ok: true, worktrees };
+      } catch (err) {
+        return { ok: false, worktrees: [], error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: GIT_WORKTREE_CHANNELS.CREATE_WORKTREE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: async (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const repoPath = typeof input.repoPath === 'string' ? input.repoPath : '';
+        const branchName = typeof input.branchName === 'string' ? input.branchName : '';
+        const targetDir = typeof input.targetDir === 'string' ? input.targetDir : undefined;
+        const result = await createGitWorktree(repoPath, branchName, targetDir);
+        if (!result.ok) {
+          return { ok: false, error: result.error || 'Failed to create git worktree' };
+        }
+        return { ok: true, worktree: result };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  {
+    channel: GIT_WORKTREE_CHANNELS.REMOVE_WORKTREE,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: async (_target, _event, args) => {
+      try {
+        const input = asPlainRecord(args[0]);
+        const repoPath = typeof input.repoPath === 'string' ? input.repoPath : '';
+        const worktreePath = typeof input.worktreePath === 'string' ? input.worktreePath : '';
+        const force = input.force === true;
+        const result = await removeGitWorktree(repoPath, worktreePath, { force });
+        return {
+          ok: result.ok,
+          removed: result.ok,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        };
+      } catch (err) {
+        return { ok: false, removed: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  // Leader Needs-You 1-Click Approval Cards
+  {
+    channel: LEADER_NEEDS_YOU_CHANNELS.LIST,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: () => listLeaderNeedsYou(),
+  },
+  {
+    channel: LEADER_NEEDS_YOU_CHANNELS.ANSWER,
+    surface: PROJECT_OPEN_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => answerLeaderNeedsYou(args[0] as LeaderNeedsYouAnswerRequest),
   },
 ];
 
@@ -5382,16 +5722,15 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
  * legal. A table that did not land would leave the entrypoints answering nothing, so
  * the ledger is checked here rather than assumed.
  */
-let projectConnectors: ProjectConnectors | undefined;
-function connectorManager(): ProjectConnectors {
-  return projectConnectors ??= new ProjectConnectors(
-    path.join(StorageLocations.getConfigDir(), 'project-connectors.json'),
-    () => listRegisteredProjects().filter(p => (p.state || 'open') === 'open').map(p => ({ projectId: p.id, name: p.name || p.id })),
+let appConnectors: AppConnectors | undefined;
+function connectorManager(): AppConnectors {
+  return appConnectors ??= new AppConnectors(
+    StorageLocations.getConfigDir(),
     electronConnectors(() => {
       const host = sharedServiceHost();
       if (!host) throw new Error('GOOGLE_PROFILE_UNAVAILABLE');
       return host.getSharedProfileSession();
-    }),
+    }, projectNameForHub),
   );
 }
 
@@ -5400,12 +5739,29 @@ function connectorManager(): ProjectConnectors {
  * sender resolver would refuse it. It is admitted here by webContents identity — the hub page
  * itself, or a sidebar of a live shell — and nowhere else.
  */
+let webHubIpcReady = false;
+
+function installWebHubIpc(): void {
+  if (webHubIpcReady) return;
+  webHubIpcReady = true;
   ipcMain.handle(PROJECT_WINDOW_CHANNELS.CONNECTORS, (event, request: unknown) => {
     if (event.senderFrame !== event.sender.mainFrame || tabAuthorities.resolveSender(event.sender.id)?.surface !== 'sidebar') {
       throw new Error('Connector settings require the Terminal Manager');
     }
     return connectorManager().admin(request);
   });
+  ipcMain.handle(PROJECT_WINDOW_CHANNELS.WEBHUB, (event, request: unknown) => {
+    const senderId = event.sender.id;
+    const hub = ensureWebHubWindow();
+    const fromHub = hub.webContentsId === senderId;
+    const fromSidebar = !fromHub && tabAuthorities.resolveSender(senderId)?.surface === 'sidebar';
+    if (!fromHub && !fromSidebar) {
+      throw new Error(`Refused ${PROJECT_WINDOW_CHANNELS.WEBHUB}: sender ${senderId} is not the Web Hub or a sidebar`);
+    }
+    return hub.handle(request as Parameters<WebHubWindow['handle']>[0]);
+  });
+}
+
 function installProjectWindowChromeRoutes(): void {
   installChromeIpcOnce([...NativeTabHost.CHROME_ROUTES, ...PROJECT_WINDOW_ROUTES]);
   const registered = listRegisteredChromeChannels();
@@ -5511,6 +5867,7 @@ async function createWindow(): Promise<void> {
   // cross-window entrypoints this file owns. A host constructed first would install the
   // half that does not include the project-opening and search channels.
   installProjectWindowChromeRoutes();
+  installWebHubIpc();
 
   // Bring up or re-attach to the detached terminal host daemon so GUI restarts
   // never kill live agent sessions or shell processes.
@@ -5551,7 +5908,10 @@ async function createWindow(): Promise<void> {
   // Canonical single TerminalManager / DaemonTerminalProxy instance shared across
   // UI IPC, Bridge, NativeTabHost, control-plane capabilities, and theme transactions.
   const terminalManager = TerminalManager.getInstance();
-  await releaseRetiredHubTerminals(terminalManager);
+  // Only the keys that name no window at all are retired here: the registry is still empty at this
+  // point (capsules sync into it further down), so "not registered" says nothing about a project
+  // yet. Unknown project ids are retired after that sync, when the registry can answer.
+  await releaseRetiredHubTerminals(terminalManager, () => true);
   const adoptTerminalProject = createTerminalAdopter(terminalManager);
   // Eager attribution for a Leader's freshly placed worker (terminal.create): run the same adoption
   // decision the lazy bridge adopter uses, so the worker is filed under a project immediately and a
@@ -5585,7 +5945,6 @@ async function createWindow(): Promise<void> {
   const measuredTabAffiliation = (tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined =>
     tabAmbient.measuredTabAffiliation(tabId);
 
-  const ownerLock = ensurePersonalOwnerLock();
   // A Leader has full authority over the web tabs of the projects its workers live in, as it has over
   // their terminals: a worker-owned tab or any tab measuring into a worker's project is its to drive.
   const leaderTabAuthority = createLeaderTabAuthority({
@@ -5608,18 +5967,7 @@ async function createWindow(): Promise<void> {
     allowEval: ALLOW_EVAL,
     terminal: terminalManager,
     projects: projectRegistry,
-    personalOwnerLock: ownerLock,
-    getPersonalOwnerMemoryMask: () => collectPersonalOwnerMemoryMask(),
     getAllWebContentsSummary: () => collectWebContentsSummaryByRole(),
-    resolveTabOwnership: (tabId) => {
-      const host = tabAuthorities.hostForTab(tabId);
-      return resolveTabOwnershipFromHost(tabId, host, {
-        measuredTabAffiliation: (canonicalId) => tabAmbient.measuredTabAffiliation(canonicalId),
-        isPersonalOwnerSession,
-        isPersonalOwnerProjectIdOrRecord,
-      });
-    },
-    getTabDisplayHint: (tabId) => resolveTabDisplayHintFromHost(tabId, tabAuthorities.hostForTab(tabId)),
     // Terminal scope for attachment-bound calls: an agent reaches only the split panes of the
     // terminal it runs in. The tab's own terminal (the host's per-tab record) names that terminal
     // and the control plane joins it with the attachment's origin terminal. Without this the control
@@ -5640,9 +5988,8 @@ async function createWindow(): Promise<void> {
     artifactStoreOptions: resolveArtifactStoreOptionsFromEnv(),
     getAutomationTabId: () => {
       for (const h of tabAuthorities.hosts()) {
-        if (h.isPersonalOwnerHost()) continue;
         const id = h.getAutomationTabId();
-        if (id && !h.isPersonalOwnerTab(id)) return id;
+        if (id) return id;
       }
       return null;
     },
@@ -5655,19 +6002,18 @@ async function createWindow(): Promise<void> {
     listUsableTabs: (boundTabId) => listUsableTabsForSession(boundTabId, {
       sourceForTab: (id) => {
         const host = hostForTabOrDegrade(id, 'controlPlane.listUsableTabs');
-        if (!host || host.isPersonalOwnerHost() || host.isPersonalOwnerTab(id)) return undefined;
+        if (!host) return undefined;
         return {
           managedTabIds: (bound) => host.getManagedTabIdsForBoundTab(bound),
-          isLive: (tabId) => host.hasTab(tabId) && !host.isPersonalOwnerTab(tabId),
-          isAllowed: (bound, tabId) => !host.isPersonalOwnerTab(tabId) && (host.isTabAllowedForPrimary(bound, tabId) || leaderTabAuthority.leaderDrivesViaPrimary(bound, tabId)),
-          urlOf: (tabId) => (host.isPersonalOwnerTab(tabId) ? undefined : host.getTabUrl(tabId)),
+          isLive: (tabId) => host.hasTab(tabId),
+          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId) || leaderTabAuthority.leaderDrivesViaPrimary(bound, tabId),
+          urlOf: (tabId) => host.getTabUrl(tabId),
         };
       },
       failoverOf: (staleTabId) => {
         for (const host of tabAuthorities.hosts()) {
-          if (host.isPersonalOwnerHost()) continue;
           const survivor = host.getFailoverTargetTab(staleTabId);
-          if (survivor && !host.isPersonalOwnerTab(survivor)) return survivor;
+          if (survivor) return survivor;
         }
         return undefined;
       },
@@ -5684,9 +6030,8 @@ async function createWindow(): Promise<void> {
     resolveFailoverTabId: (staleTabId) => {
       if (!staleTabId) return undefined;
       for (const host of tabAuthorities.hosts()) {
-        if (host.isPersonalOwnerHost()) continue;
         const target = host.getFailoverTargetTab(staleTabId);
-        if (target && !host.isPersonalOwnerTab(target)) return target;
+        if (target) return target;
       }
       return undefined;
     },
@@ -5704,7 +6049,7 @@ async function createWindow(): Promise<void> {
       const targetTabId = record.tabId || record.browserTarget?.tabId;
       if (!targetTabId) return;
       const host = tabAuthorities.hostForTab(targetTabId);
-      if (!host || host.isPersonalOwnerHost() || host.isPersonalOwnerTab(targetTabId)) return;
+      if (!host) return;
       host.noteTabAttachmentOwnerDead(targetTabId);
     },
     wasWokenFromHibernation: (tabId) => tabAuthorities.hostForTab(tabId)?.isTabWokenFromHibernation(tabId) ?? false,
@@ -5740,7 +6085,6 @@ async function createWindow(): Promise<void> {
       const activePartitions = new Set<string>();
       for (const h of hosts) {
         if (typeof h.getDiagnosticsMemorySnapshot !== 'function') continue;
-        const hostIsPersonal = typeof h.isPersonalOwnerHost === 'function' && h.isPersonalOwnerHost();
         const snap = h.getDiagnosticsMemorySnapshot();
         tabs.total += snap.tabs.total;
         tabs.awake += snap.tabs.awake;
@@ -5757,18 +6101,10 @@ async function createWindow(): Promise<void> {
         networkBuffer.attachedTargetCount += snap.networkBuffer.attachedTargetCount;
         networkBuffer.inflightRequestCount += snap.networkBuffer.inflightRequestCount;
         networkBuffer.estimatedBytes += snap.networkBuffer.estimatedBytes ?? 0;
-        if (!hostIsPersonal) {
-          for (const tp of snap.tabProcesses) {
-            if (!isPersonalOwnerProjectId(tp.projectId) && !h.isPersonalOwnerTab(tp.tabId)) {
-              tabProcesses.push(tp);
-            }
-          }
-          for (const p of snap.partitions) {
-            if (!isPersonalOwnerPartition(p)) activePartitions.add(p);
-          }
-        }
+        for (const tp of snap.tabProcesses) tabProcesses.push(tp);
+        for (const p of snap.partitions) activePartitions.add(p);
       }
-      const configuredPartitions = getConfiguredPartitionNames().filter((p) => !isPersonalOwnerPartition(p));
+      const configuredPartitions = getConfiguredPartitionNames();
       return {
         windowCount: hosts.length,
         tabs,
@@ -5807,6 +6143,16 @@ async function createWindow(): Promise<void> {
   if (capsuleManager) {
     synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
   }
+  // Now that the registry can answer, a restored terminal whose project no longer exists loses its
+  // stamp: it painted a group with no project behind it, and adoption re-files it by folder.
+  await releaseRetiredHubTerminals(terminalManager, (projectId) => {
+    try {
+      projectRegistry.getProject(projectId);
+      return true;
+    } catch {
+      return false;
+    }
+  });
   // Saved tabs move to their project windows once, before any window restores its own record.
   const openProjectIdsAtBoot = (await runSavedTabsMigrationAtBoot()).openProjectIds;
   runStateService = new RunStateService({
@@ -5877,7 +6223,13 @@ async function createWindow(): Promise<void> {
         try { host.resurfacePresentedView(trigger); } catch {}
       }
     };
-    powerMonitor.on('resume', () => resurfaceAllWindows('resume'));
+    powerMonitor.on('suspend', () => {
+      mainHangWatchdog?.notifySystemSuspend();
+    });
+    powerMonitor.on('resume', () => {
+      mainHangWatchdog?.notifySystemResume();
+      resurfaceAllWindows('resume');
+    });
     powerMonitor.on('unlock-screen', () => resurfaceAllWindows('unlock-screen'));
   }
 
@@ -5923,10 +6275,14 @@ async function createWindow(): Promise<void> {
   void controlPlane.runs.attachments.revokeGoneOwnerAttachments().catch(() => {});
   controlPlane.startOwnerLivenessSweep(60_000);
   startLifecycleHeartbeat();
+  startMainHangWatchdog();
   startHotProcessReporting();
   if (httpCacheTrimTimer) clearInterval(httpCacheTrimTimer);
   httpCacheTrimTimer = setInterval(() => {
-    void trimOversizedNonPersonalHttpCaches().catch(() => {});
+    const trimOptions = os.freemem() < 3072 * 1024 * 1024
+      ? { maxCacheBytesPerPartition: 96 * 1024 * 1024, concurrency: 4 }
+      : { concurrency: 4 };
+    void trimOversizedHttpCaches(trimOptions).catch(() => {});
   }, 15 * 60_000);
   httpCacheTrimTimer.unref?.();
   startCommitPressureAlarm();
@@ -5950,6 +6306,9 @@ async function createWindow(): Promise<void> {
   }, 15_000);
   deferredHousekeepingTimer.unref?.();
   initDesktopNotifications();
+  configureAutomationAdapters({
+    deliverTerminalPrompt: deliverAutomationTerminalPrompt,
+  });
   const automationDisableReason = automationSchedulerDisableReason();
   if (!automationDisableReason) {
     getAutomationScheduler({
@@ -6058,18 +6417,15 @@ async function createWindow(): Promise<void> {
       || leaderTabAuthority.leaderDrivesViaPrimary(primaryOrBoundTabId, requestedTabId),
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'port.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     isTabSplit: (tabId) => hostForTabOrDegrade(tabId, 'port.isTabSplit')?.isTabSplit(tabId),
-    getTabList: () => tabAuthorities.hosts()
-      .filter((h) => !h.isPersonalOwnerHost())
-      .flatMap((h) => h.getTabList().filter((tab) => !h.isPersonalOwnerTab(tab.id))),
+    getTabList: () => tabAuthorities.hosts().flatMap((h) => h.getTabList()),
     getTabUrl: (tabId) => tabAuthorities.hostForTab(tabId)?.getTabUrl(tabId) ?? '',
     getProjectName: (projectId) => projectRegistry.getProject(projectId)?.name,
     getSessionTabList: (boundTabId) => hostForTabOrDegrade(boundTabId, 'port.getSessionTabList')?.getSessionTabRecords(boundTabId) ?? [],
     getFailoverTargetTab: (tabId) => {
       if (!tabId) return undefined;
       for (const host of tabAuthorities.hosts()) {
-        if (host.isPersonalOwnerHost()) continue;
         const target = host.getFailoverTargetTab(tabId);
-        if (target && !host.isPersonalOwnerTab(target)) return target;
+        if (target) return target;
       }
       return undefined;
     },
@@ -6080,39 +6436,26 @@ async function createWindow(): Promise<void> {
     // ('') — never whichever window was created first. The automation-target owner is
     // unambiguous and answers for real.
     getActiveTabId: () => {
-      const hosts = tabAuthorities.hosts().filter((h) => !h.isPersonalOwnerHost());
-      const automationHost = hosts.find((h) => {
-        const id = h.getAutomationTabId();
-        return id != null && !h.isPersonalOwnerTab(id);
-      });
+      const hosts = tabAuthorities.hosts();
+      const automationHost = hosts.find((h) => h.getAutomationTabId() != null);
       if (automationHost) {
-        const active = automationHost.getActiveTabId();
-        return active && !automationHost.isPersonalOwnerTab(active) ? active : '';
+        return automationHost.getActiveTabId() ?? '';
       }
       if (hosts.length === 1) {
-        const active = hosts[0]!.getActiveTabId();
-        return active && !hosts[0]!.isPersonalOwnerTab(active) ? active : '';
+        return hosts[0]!.getActiveTabId() ?? '';
       }
       return '';
     },
     getAutomationTabId: () => {
       for (const h of tabAuthorities.hosts()) {
-        if (h.isPersonalOwnerHost()) continue;
         const id = h.getAutomationTabId();
-        if (id && !h.isPersonalOwnerTab(id)) return id;
+        if (id) return id;
       }
       return null;
     },
     setAutomationTabId: (tabId) => {
       for (const h of tabAuthorities.hosts()) {
         if (tabId && h.hasTab(tabId)) {
-          if (h.isPersonalOwnerHost() || h.isPersonalOwnerTab(tabId)) {
-            throw new CapabilityError(
-              'POLICY_DENIED',
-              `Project "${PERSONAL_OWNER_PROJECT_NAME}" tabs cannot be bound as agent automation targets.`,
-              { code: PERSONAL_OWNER_LOCK_CODE, tabId },
-            );
-          }
           h.setAutomationTabId(tabId);
         } else {
           h.setAutomationTabId(undefined);
@@ -6149,7 +6492,7 @@ async function createWindow(): Promise<void> {
         query,
       ),
     resolveProjectForWorkspace: async (workspacePath) => {
-      if (!capsuleManager || isPersonalOwnerPath(workspacePath)) return null;
+      if (!capsuleManager) return null;
       return ensureProjectForWorkspace(
         {
           registry: projectRegistry,
@@ -6202,7 +6545,6 @@ async function createWindow(): Promise<void> {
         const host = hostForTabOrBootstrap(tabId);
         const wc = host.getTabWebContents(tabId, paneId as 'desktop' | 'mobile' | undefined);
         if (!wc || wc.isDestroyed()) return;
-        if (host.isPersonalOwnerHost() || host.isPersonalOwnerTab(tabId) || isPersonalOwnerSession(wc.session)) return;
         await host.getNetworkTracker().ensureAttached(tabId, (paneId as 'desktop' | 'mobile' | undefined) ?? 'desktop', wc, () => wc.getURL());
       },
       awaitQuiescence: (tabId, paneId, options, signal) => hostForTabOrBootstrap(tabId).getNetworkTracker().awaitQuiescence(tabId, paneId, options, signal),
@@ -6488,9 +6830,9 @@ async function createWindow(): Promise<void> {
         // while exactly one project window is live; with several the call has to name its window
         // (startSession / rebind), and with none there is nothing to pin.
         const projectHosts = liveProjectShells()
-          .filter((candidate) => candidate.owner.kind === 'project' && !isPersonalOwnerProjectIdOrRecord(candidate.owner.projectId))
+          .filter((candidate) => candidate.owner.kind === 'project')
           .map((candidate) => tabAuthorities.hostForShell(candidate))
-          .filter((candidateHost): candidateHost is NativeTabHost => candidateHost !== undefined && !candidateHost.isPersonalOwnerHost());
+          .filter((candidateHost): candidateHost is NativeTabHost => candidateHost !== undefined);
         const soleHost = projectHosts.length === 1 ? projectHosts[0] : undefined;
         const automationTarget = soleHost?.getAutomationTarget() as
           | { tabId: string; url?: string; documentGeneration?: number }
@@ -6526,8 +6868,6 @@ async function createWindow(): Promise<void> {
       plane
     );
     bridgeServer.setControlPlane(plane);
-    bridgeServer.setPersonalOwnerLock(ownerLock);
-    browserPortLocal.setPersonalOwnerLock(ownerLock);
     bridgeServer.setCloseAdmission(closeReservations);
     // Mint routing: a terminal's agent anchor must be created on the window that owns
     // the terminal and stamped with the terminal's own capsule — never the bootstrap
@@ -6544,7 +6884,6 @@ async function createWindow(): Promise<void> {
       projectCapsuleId: (projectId) => resolveProjectAssignment(projectId)?.capsuleId,
       capsuleProjectId: (capsuleId) => capsuleManager?.list().find((c) => c.id === capsuleId)?.projectId || undefined,
       ensureProjectHost: async (projectId) => {
-        if (isPersonalOwnerProjectIdOrRecord(projectId)) return null;
         if (!isKnownProjectId(projectId)) return null;
         const { host, created } = await ensureProjectWindow({ kind: 'project', projectId }, 'agent');
         if (created) recordLifecycleEvent('project-window.reopened-off-screen', { projectId, reason: 'agent-mint' });
@@ -6600,16 +6939,12 @@ async function createWindow(): Promise<void> {
         localIpcServer = new LocalIpcServer();
         await localIpcServer.start(bridgePort, () => {
           const activeCapsule = capsuleManager?.getActive();
-          const activeCapsuleId =
-            activeCapsule && !activeCapsule.personalOwnerOnly && !isPersonalOwnerCapsuleId(activeCapsule.id)
-              ? activeCapsule.id
-              : undefined;
+          const activeCapsuleId = activeCapsule ? activeCapsule.id : undefined;
           const activePartition = sharedServiceHostOrThrow().getSharedProfilePartition('clean');
           const allowedDomains = new Set<string>(DEFAULT_EXTENSION_ALLOWED_DOMAINS);
           for (const host of tabAuthorities.hosts()) {
-            if (host.isPersonalOwnerHost()) continue;
             for (const tab of host.getTabList()) {
-              if (!tab?.url || host.isPersonalOwnerTab(tab.id)) continue;
+              if (!tab?.url) continue;
               try {
                 const parsed = new URL(tab.url);
                 if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
@@ -6703,8 +7038,8 @@ app.whenReady().then(async () => {
     const defaultDir = fs.existsSync('E:/Work') ? 'E:/Work' : (fs.existsSync('E:\\Work') ? 'E:\\Work' : process.cwd());
     capsuleManager.create('Default Workspace', defaultDir);
   }
-  ensurePersonalOwnerSeeded();
   synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
+  folderGroupStore = FolderGroupStore.forConfigDir(StorageLocations.getConfigDir());
   registerPreviewProtocolHandler(capsuleManager);
   await createWindow();
   recordBenchmark({ surface: 'startup', name: 'windowCreated' });
@@ -6722,57 +7057,212 @@ app.whenReady().then(async () => {
   app.exit(1);
 });
 
-let lifecycleHeartbeat: NodeJS.Timeout | null = null;
+export const LIFECYCLE_HEARTBEAT_MS = 5000;
+export const LIFECYCLE_HEARTBEAT_IDLE_MS = 30_000;
+
+export interface LifecycleHeartbeatController {
+  start(): void;
+  stop(): void;
+  notifyWindowActive(): void;
+  currentIntervalMs(): number;
+}
+
+export function createLifecycleHeartbeatController(options: {
+  activeIntervalMs?: number;
+  idleIntervalMs?: number;
+  isIdle: () => boolean;
+  onBeat: (meta: { nowMs: number; lagMs: number; intervalMs: number; idle: boolean }) => void;
+  now?: () => number;
+  setTimeoutFn?: (callback: () => void, ms: number) => NodeJS.Timeout;
+  clearTimeoutFn?: (handle: NodeJS.Timeout) => void;
+}): LifecycleHeartbeatController {
+  const activeMs = options.activeIntervalMs ?? LIFECYCLE_HEARTBEAT_MS;
+  const idleMs = options.idleIntervalMs ?? LIFECYCLE_HEARTBEAT_IDLE_MS;
+  const nowFn = options.now ?? Date.now;
+  const scheduleTimeout = options.setTimeoutFn ?? setTimeout;
+  const cancelTimeout = options.clearTimeoutFn ?? clearTimeout;
+
+  let timer: NodeJS.Timeout | null = null;
+  let running = false;
+  let scheduledAt = 0;
+  let scheduledDelayMs = activeMs;
+
+  const scheduleNext = (delayMs: number, atMs: number): void => {
+    if (!running) return;
+    if (timer) {
+      cancelTimeout(timer);
+      timer = null;
+    }
+    scheduledAt = atMs;
+    scheduledDelayMs = delayMs;
+    timer = scheduleTimeout(() => {
+      timer = null;
+      if (!running) return;
+      runBeat(true);
+    }, delayMs);
+    timer.unref?.();
+  };
+
+  const runBeat = (scheduled: boolean): void => {
+    const nowMs = nowFn();
+    const lagMs = scheduled ? nowMs - scheduledAt - scheduledDelayMs : 0;
+    const idle = options.isIdle();
+    const nextIntervalMs = idle ? idleMs : activeMs;
+    options.onBeat({ nowMs, lagMs, intervalMs: scheduledDelayMs, idle });
+    scheduleNext(nextIntervalMs, nowMs);
+  };
+
+  return {
+    start(): void {
+      if (running) return;
+      running = true;
+      runBeat(false);
+    },
+    stop(): void {
+      running = false;
+      if (timer) {
+        cancelTimeout(timer);
+        timer = null;
+      }
+    },
+    notifyWindowActive(): void {
+      if (!running) return;
+      if (scheduledDelayMs <= activeMs) return;
+      scheduleNext(activeMs, nowFn());
+    },
+    currentIntervalMs(): number {
+      return scheduledDelayMs;
+    },
+  };
+}
+
+let lifecycleHeartbeatController: LifecycleHeartbeatController | null = null;
+let lifecycleHeartbeatFocusHooked = false;
+let mainHangWatchdog: HangWatchdog | null = null;
+
+function notifyLifecycleHeartbeatActive(): void {
+  lifecycleHeartbeatController?.notifyWindowActive();
+}
+
+function hasActiveAutomationOrAgentLease(): boolean {
+  if (latestRunStates.some((r) => r.state === 'running' && !r.stale)) return true;
+  try {
+    if (controlPlane && controlPlane.runs.attachments.getActiveRecordIds().size > 0) return true;
+  } catch {}
+  try {
+    for (const host of tabAuthorities.hosts()) {
+      if (host.getAutomationTabId()) return true;
+    }
+  } catch {}
+  return false;
+}
+
 /**
  * Absolute-epoch heartbeat. The next boot bounds the death window from the last beat
  * instead of inferring one: a journal that stops mid-run with no shutdown.step line
  * means the process was ended from outside, while a stop immediately after a step
  * names the step it was inside. Every line carries `ts` in epoch milliseconds so the
  * gap is computable without guessing a timezone.
+ *
+ * When every BrowserWindow is hidden/minimized and no automation or agent lease is
+ * active, cadence relaxes from 5s to 30s to avoid waking `webContents.getAllWebContents()`
+ * while idle; focusing or showing any window immediately restores the 5s cadence.
  */
-const LIFECYCLE_HEARTBEAT_MS = 5000;
 function startLifecycleHeartbeat(): void {
-  if (lifecycleHeartbeat) return;
-  // The gap between beats is measured, not assumed: a 5 s timer that fires late is the GUI's main
-  // thread being busy, and that is exactly what "the app feels stuck" is. `beatLagMs` is the
-  // overshoot in ms, so a benchmark reads jank straight off the log instead of inferring it.
-  let lastBeatAt = 0;
+  if (lifecycleHeartbeatController) return;
   const heartbeatLogState = createHeartbeatLogState();
-  const beat = (): void => {
-    const now = Date.now();
-    const hasPrevBeat = lastBeatAt !== 0;
-    const lagMs = hasPrevBeat ? now - lastBeatAt - LIFECYCLE_HEARTBEAT_MS : 0;
-    lastBeatAt = now;
-    if (hasPrevBeat) {
-      perfBeatLagWindow.record(lagMs);
-    }
-    let tabCount: number | null = null;
-    let webContentsCount: number | null = null;
-    try {
-      const hosts = tabAuthorities.hosts();
-      tabCount = hosts.length > 0 ? hosts.reduce((acc, h) => acc + (typeof h.getTabCount === 'function' ? h.getTabCount() : h.getTabList().length), 0) : null;
-    } catch {}
-    try { webContentsCount = webContents.getAllWebContents().length; } catch {}
-    const journalDecision = shouldJournalHeartbeat(heartbeatLogState, {
-      nowMs: now,
-      lagMs,
-      tabCount,
-      webContentsCount,
+  let hasPrevBeat = false;
+  lifecycleHeartbeatController = createLifecycleHeartbeatController({
+    activeIntervalMs: LIFECYCLE_HEARTBEAT_MS,
+    idleIntervalMs: LIFECYCLE_HEARTBEAT_IDLE_MS,
+    isIdle: () => areAllBrowserWindowsHiddenOrMinimized() && !hasActiveAutomationOrAgentLease(),
+    onBeat: ({ nowMs, lagMs }) => {
+      if (hasPrevBeat) {
+        perfBeatLagWindow.record(lagMs);
+      }
+      hasPrevBeat = true;
+      let tabCount: number | null = null;
+      let webContentsCount: number | null = null;
+      try {
+        const hosts = tabAuthorities.hosts();
+        tabCount = hosts.length > 0 ? hosts.reduce((acc, h) => acc + (typeof h.getTabCount === 'function' ? h.getTabCount() : h.getTabList().length), 0) : null;
+      } catch {}
+      try { webContentsCount = webContents.getAllWebContents().length; } catch {}
+      const journalDecision = shouldJournalHeartbeat(heartbeatLogState, {
+        nowMs,
+        lagMs,
+        tabCount,
+        webContentsCount,
+      });
+      if (!journalDecision.emit) return;
+      const memory = process.memoryUsage();
+      recordLifecycleEvent('heartbeat', {
+        rss: memory.rss,
+        heapUsed: memory.heapUsed,
+        tabCount,
+        webContentsCount,
+        beatLagMs: lagMs,
+        ...(journalDecision.suppressedBeats > 0 ? { suppressedBeats: journalDecision.suppressedBeats } : {}),
+      });
+    },
+  });
+  if (!lifecycleHeartbeatFocusHooked) {
+    lifecycleHeartbeatFocusHooked = true;
+    app.on('browser-window-focus', () => {
+      notifyLifecycleHeartbeatActive();
     });
-    if (!journalDecision.emit) return;
-    const memory = process.memoryUsage();
-    recordLifecycleEvent('heartbeat', {
-      rss: memory.rss,
-      heapUsed: memory.heapUsed,
-      tabCount,
-      webContentsCount,
-      beatLagMs: lagMs,
-      ...(journalDecision.suppressedBeats > 0 ? { suppressedBeats: journalDecision.suppressedBeats } : {}),
-    });
-  };
-  beat();
-  lifecycleHeartbeat = setInterval(beat, LIFECYCLE_HEARTBEAT_MS);
-  lifecycleHeartbeat.unref?.();
+  }
+  lifecycleHeartbeatController.start();
+}
+
+function startMainHangWatchdog(): void {
+  if (mainHangWatchdog) return;
+  const diagDir = path.join(StorageLocations.getRuntimeDir(), 'perf');
+  mainHangWatchdog = new HangWatchdog({
+    intervalMs: DEFAULT_WATCHDOG_INTERVAL_MS,
+    thresholdMs: DEFAULT_STALL_THRESHOLD_MS,
+    maxIncidents: 64,
+    sample: () => {
+      const mem = process.memoryUsage();
+      let rendererProcesses = 0;
+      try {
+        rendererProcesses = app.getAppMetrics().filter((m) => m.type === 'Tab').length;
+      } catch {}
+      const { leaderWorkers } = sampleTerminalAndWorkerCounts();
+      const rawResources = typeof process.getActiveResourcesInfo === 'function'
+        ? process.getActiveResourcesInfo()
+        : [];
+      const activeResourceKinds: Record<string, number> = {};
+      for (const kind of rawResources) {
+        activeResourceKinds[kind] = (activeResourceKinds[kind] ?? 0) + 1;
+      }
+      return {
+        rssMb: Math.round(mem.rss / (1024 * 1024)),
+        heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+        activeResources: rawResources.length,
+        activeResourceKinds,
+        rendererProcesses,
+        agentProcessCount: leaderWorkers ?? 0,
+      };
+    },
+    onIncident: (incident) => {
+      appendHangIncident(diagDir, incident);
+      recordLifecycleEvent('main.hang', {
+        gapMs: incident.gapMs,
+        stalledMs: incident.stalledMs,
+        thresholdMs: incident.thresholdMs,
+        rssMb: incident.sample?.rssMb ?? null,
+        rendererProcesses: incident.sample?.rendererProcesses ?? null,
+      });
+    },
+    onSleepGap: (gap) => {
+      recordLifecycleEvent('main.sleepGap', {
+        gapMs: gap.gapMs,
+        reason: gap.reason,
+      });
+    },
+  });
+  mainHangWatchdog.start();
 }
 
 /** How many terminals the commit warning names: enough to pick from, short enough to read. */
@@ -6978,6 +7468,14 @@ function shutdown(): Promise<void> {
         clearInterval(httpCacheTrimTimer);
         httpCacheTrimTimer = null;
       }
+      if (lifecycleHeartbeatController) {
+        lifecycleHeartbeatController.stop();
+        lifecycleHeartbeatController = null;
+      }
+      if (mainHangWatchdog) {
+        mainHangWatchdog.stop();
+        mainHangWatchdog = null;
+      }
       controlPlane?.stopOwnerLivenessSweep();
       controlPlane?.artifacts.dispose();
       cleanupStaleChromeHistoryTempDirs();
@@ -6993,10 +7491,6 @@ function shutdown(): Promise<void> {
       runStateService?.dispose();
     });
     await step('bridgeServer.dispose', () => bridgeServer?.dispose());
-    await step('personalOwnerLock.dispose', () => {
-      personalOwnerLock?.dispose();
-      personalOwnerLock = null;
-    });
     await step('localIpcServer.close', () => localIpcServer?.close());
     await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
     await step('automationScheduler.stop', () => stopAutomationScheduler());
@@ -7324,14 +7818,3 @@ export function resetProjectWebForTesting(): void {
   }
 }
 
-export function ensurePersonalOwnerLockForTesting(): PersonalOwnerLockService {
-  return ensurePersonalOwnerLock();
-}
-
-export function broadcastPersonalOwnerLockStateForTesting(): void {
-  broadcastPersonalOwnerLockState();
-}
-
-export function getPersonalOwnerLockUiStateForSenderForTesting(sender?: Electron.WebContents): PersonalOwnerLockUiState {
-  return getPersonalOwnerLockUiStateForSender(sender);
-}

@@ -14,7 +14,6 @@ import {
   computePolicyDigest,
   DeviceBinding,
   DeviceTarget,
-  isPersonalOwnerProjectId,
   type TargetStaleCause,
 } from '../../shared/control-plane-contracts';
 import { WorkspaceRegistry } from '../project/workspace-registry';
@@ -261,15 +260,6 @@ export interface CapabilityCatalogueOptions {
   wasWokenFromHibernation?: (tabId: string) => boolean;
   wakeHibernatedTab?: (tabId: string) => Promise<boolean> | undefined;
   clearHibernationWakeFlag?: (tabId: string) => void;
-  /**
-   * Central fail-closed guard for owner-only personal browsing project ("For Me").
-   * Runs for every capability invocation before target/schema/handler side effects.
-   */
-  personalOwnerGuard?: (input: {
-    name: string;
-    params: Record<string, unknown>;
-    context: CapabilityRequestContext | AuthenticatedCapabilityContext;
-  }) => void;
 }
 
 export class CapabilityCatalogue {
@@ -432,10 +422,7 @@ export class CapabilityCatalogue {
       try {
         const replacement = this.options.resolveFailoverTabId(staleTabId);
         if (typeof replacement === 'string' && replacement.trim().length > 0) {
-          const clean = replacement.trim();
-          const aff = this.options.resolveTabAffiliation?.(clean);
-          if (aff && isPersonalOwnerProjectId(aff.projectId)) return undefined;
-          return clean;
+          return replacement.trim();
         }
       } catch {}
     }
@@ -450,9 +437,7 @@ export class CapabilityCatalogue {
   listUsableTabs(boundTabId: string): UsableTab[] | undefined {
     if (!this.options.listUsableTabs) return undefined;
     try {
-      const rows = this.options.listUsableTabs(boundTabId);
-      if (!rows || !this.options.resolveTabAffiliation) return rows;
-      return rows.filter((row) => !isPersonalOwnerProjectId(this.options.resolveTabAffiliation?.(row.id)?.projectId));
+      return this.options.listUsableTabs(boundTabId);
     } catch {
       return undefined;
     }
@@ -703,10 +688,6 @@ export class CapabilityCatalogue {
       );
     }
 
-    // Fail-closed "For Me" personal owner lock: evaluated before argument/target resolution
-    // so zero metadata or target hints leak to unauthorized agents.
-    this.options.personalOwnerGuard?.({ name: definition.name, params, context });
-
     // The advertised schema is a promise on this surface: a field it marks required is
     // never silently defaulted from ambient session state. Measured before this gate
     // existed, tabs.activate / rebind_target / set_automation_target all accepted an
@@ -816,8 +797,6 @@ export class CapabilityCatalogue {
             : '')
       );
     }
-
-    this.options.personalOwnerGuard?.({ name: definition.name, params, context });
 
     if (definition.requiresBrowserTarget) {
       this.authorizeAndResolveEffectiveTarget(params, context, authoritativeWs, definition.name, definition.policy);

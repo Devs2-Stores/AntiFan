@@ -4,7 +4,11 @@ import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getDomain } from 'tldts';
-import type { ProjectConnectors } from '../connectors/project-connectors';
+import type { AppConnectors } from '../connectors/app-connectors';
+import {
+  assertPartitionNotLegacyPrivate,
+  assertPathNotLegacyPrivate,
+} from '../security/legacy-private-partition-guard';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildTreeWalkerSanitizerScript } from './adapters/tree-walker-sanitizer';
 import {
@@ -20,18 +24,7 @@ import {
   AuthenticatedCapabilityContext,
   type TargetStaleCause,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
-  PERSONAL_OWNER_PROJECT_ID,
-  isPersonalOwnerCapsuleId,
-  isPersonalOwnerProjectId,
 } from '../../shared/control-plane-contracts';
-import {
-  assertPathNotPersonalOwner,
-  createForMeLockedError,
-  isPersonalOwnerPartitionName,
-  isPersonalOwnerPath,
-  PERSONAL_OWNER_PROJECT_SCOPE_KEY,
-  PersonalOwnerLockService,
-} from '../security/personal-owner-lock';
 import { computeSparseInteractionDelta } from '../verification/interaction-delta.js';
 import { attributeMutations } from '../verification/mutation-attribution.js';
 import { ActionBoundary, RawBehaviorScope, ObservationIntegrity } from '../verification/interaction-contract.js';
@@ -108,6 +101,7 @@ import { DEADLINES } from '../../shared/deadline-chain';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
 import { LayoutIntegrityEngine } from '../qa/scanners/layout-integrity-engine.js';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult } from '../qa/scanners/visual-quality-scanner.js';
+import { DEFAULT_QA_THRESHOLDS } from '../qa/qa-thresholds.js';
 import { ImageFrameScanner, type ImageFrameScanResult } from '../qa/scanners/image-frame-scanner.js';
 import { runStateMatrix, StateMatrixResultCache, type StateMatrixOptions, type StateMatrixResult } from '../qa/state-matrix.js';
 import { normalizeCandidateOptions, runLayoutCandidates, type LayoutCandidatesOptions, type LayoutCandidatesResult } from '../qa/layout-candidates.js';
@@ -477,7 +471,7 @@ export interface BrowserHostPort {
   reload(tabId: string, options?: { ownedReloadToken?: string }): Promise<boolean> | boolean;
   reloadAndWait?(tabId: string, timeoutMs?: number, options?: { ownedReloadToken?: string }): Promise<boolean>;
   getDom(selector?: string, tabId?: string, paneId?: 'desktop' | 'mobile'): Promise<string>;
-  captureScreenshot(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean }): Promise<string>;
+  captureScreenshot(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maxWidth?: number; saveTo?: string }): Promise<string>;
   captureVerificationScreenshot?(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number; autoJpegAboveDevicePx?: number; skipQuiescence?: boolean }): Promise<VerificationCaptureEnvelope>;
   /** Session-owned tab records, including agent-plane tabs the strip never shows. */
   getSessionTabList?(boundTabId: string): unknown[];
@@ -552,9 +546,20 @@ export interface BrowserHostPort {
   /** Apply or release ephemeral third-party tracker isolation on a target. */
   isTrackerIsolationActive?(tabId: string, paneId: 'desktop' | 'mobile'): boolean;
   setTrackerIsolation?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, active: boolean): Promise<{ active: boolean; reason?: string }>;
-  executeActionSequence?(params: { actions: unknown[]; tabId?: string; paneId?: 'desktop' | 'mobile'; stopOnError?: boolean }): Promise<unknown>;
+  executeActionSequence?(params: {
+    actions: unknown[];
+    tabId?: string;
+    paneId?: 'desktop' | 'mobile';
+    stopOnError?: boolean;
+    stageScreenshotArtifact?: (input: {
+      data: Buffer;
+      mime: 'image/png' | 'image/jpeg';
+      tabId: string;
+      paneId: 'desktop' | 'mobile';
+    }) => Promise<ArtifactRef | Record<string, unknown> | null | undefined> | ArtifactRef | Record<string, unknown> | null | undefined;
+  }): Promise<unknown>;
   /** Puts a checkbox / radio / switch into a state: read, click only if different, read back. */
-  setControl?(params: { ref?: string; selector?: string; locator?: unknown; state: boolean; trusted?: boolean; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; data?: Record<string, unknown>; reason?: string; code?: string }>;
+  setControl?(params: { ref?: string; selector?: string; locator?: unknown; state: boolean; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; data?: Record<string, unknown>; reason?: string; code?: string }>;
   /** The tab's recorded network requests (per-tab ring, survives navigation); starts recording on demand. */
   getNetworkLog?(tabId: string, filters?: NetworkLogFilters & { paneId?: 'desktop' | 'mobile' }): Promise<NetworkLogResult>;
   /** The host window's presentation state; undefined when the tab's window is unknown. */
@@ -3005,12 +3010,11 @@ export class BrowserControlPort {
     mobile: new StateMatrixResultCache(),
   };
   public readonly baselineAuthority: BaselineAuthority;
-  private personalOwnerLock?: PersonalOwnerLockService;
   private readonly host: BrowserHostPort;
   constructor(
     host: BrowserHostPort | (BrowserHostPort & Record<string, unknown>),
     public readonly artifacts?: BrowserArtifactSink,
-    public readonly connectors?: ProjectConnectors,
+    public readonly connectors?: AppConnectors,
   ) {
     this.host = host as BrowserHostPort;
     this.baselineAuthority = new BaselineAuthority({ artifactStore: this.artifacts as any });
@@ -3050,35 +3054,6 @@ export class BrowserControlPort {
     this.viewportGate.setCloseAdmission(admission);
   }
 
-  /** Attaches the in-RAM "For Me" owner lock service for defense-in-depth checks inside the port. */
-  setPersonalOwnerLock(lock?: PersonalOwnerLockService): void {
-    this.personalOwnerLock = lock;
-  }
-
-  private isPersonalOwnerTabEntry(tab: Partial<AntiFanTab> | { id?: string; projectId?: string; partition?: string; capsuleId?: string } | undefined): boolean {
-    if (!tab) return false;
-    if (isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.partition) || isPersonalOwnerCapsuleId(tab.capsuleId)) {
-      return true;
-    }
-    const id = typeof tab.id === 'string' ? tab.id : '';
-    if (!id) return false;
-    try {
-      const aff = this.host.resolveTabAffiliation?.(id);
-      if (aff && (isPersonalOwnerProjectId(aff.projectId) || isPersonalOwnerCapsuleId(aff.capsuleId))) {
-        return true;
-      }
-    } catch {}
-    return false;
-  }
-
-  private hasPersonalOwnerOpenTabGrant(attachmentId?: string): boolean {
-    if (!this.personalOwnerLock || !attachmentId) return false;
-    return this.personalOwnerLock.hasValidGrant({
-      attachmentId,
-      capability: 'browser.open-tab',
-      tabId: PERSONAL_OWNER_PROJECT_SCOPE_KEY,
-    });
-  }
   /**
    * Stages through the sink's async path when it has one: capture buffers reach
    * several megabytes, and the synchronous store write blocks the main thread.
@@ -3210,8 +3185,9 @@ export class BrowserControlPort {
       return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
     };
     // Rows are marked, not filtered: the caller still sees every tab and learns which ones are the storefront.
-    const storefrontOrigin = this.host.getProjectStorefrontOrigin?.({ projectId: scopeProjectId, workspaceId: scopeWorkspaceId, boundTabId });
-    const strip = (this.host.getTabList() || []).filter(isTabRecord).filter((tab) => !this.isPersonalOwnerTabEntry(tab));
+    const storefrontOrigin = includeStorefront
+      ? this.host.getProjectStorefrontOrigin?.({ projectId: scopeProjectId, workspaceId: scopeWorkspaceId, boundTabId })
+      : undefined;
     if (context.scope !== 'session') {
       const strip = this.host.getTabList().filter(isTabRecord);
       const scoped = context.scope !== 'global' || context.affiliatedOnly === true;
@@ -3222,7 +3198,7 @@ export class BrowserControlPort {
       // that proves it must not wait for a rebind.
       if (sessionRecords && sessionRecords.length > 0) {
         const listed = new Set(rows.map((tab) => tab.id));
-        rows = rows.concat(sessionRecords.filter(isTabRecord).filter((tab) => !listed.has(tab.id) && !this.isPersonalOwnerTabEntry(tab)));
+        rows = rows.concat(sessionRecords.filter(isTabRecord).filter((tab) => !listed.has(tab.id)));
       }
       return rows.map((tab) => ({
         ...withoutInlineFavicon(tab),
@@ -3232,8 +3208,7 @@ export class BrowserControlPort {
         isPrimaryTab: tab.id === boundTabId,
       }));
     }
-    const records: unknown[] = (sessionRecords ?? (this.host.getTabList() || []).filter((tab) => isTabRecord(tab) && ownedIds.has(tab.id)))
-      .filter((tab) => isTabRecord(tab) && !this.isPersonalOwnerTabEntry(tab));
+    const records = sessionRecords ?? this.host.getTabList().filter(tab => isTabRecord(tab) && ownedIds.has(tab.id));
     // A session that owns nothing lists nothing: leaking the user's strip here would
     // invite operations this session is not allowed to perform. Callers that want
     // the whole window ask for it explicitly (all: true).
@@ -3292,16 +3267,10 @@ export class BrowserControlPort {
     context?: { projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }
   ): Record<string, unknown> {
     if (target) assertTarget(target);
-    if (isPersonalOwnerProjectId(context?.projectId) || isPersonalOwnerProjectId(context?.authenticatedProjectId) || isPersonalOwnerProjectId(target?.projectId)) {
-      throw createForMeLockedError();
-    }
     this.assertProjectSelectorWithinScope(context?.projectId, target, context?.authenticatedProjectId);
     const cleanId = typeof requestedTabId === 'string' ? requestedTabId.trim() : '';
     if (cleanId) {
       const stripHit = (this.host.getTabList?.() || []).filter(isTabRecord).find((row) => row.id === cleanId);
-      if (this.isPersonalOwnerTabEntry(stripHit ?? { id: cleanId })) {
-        throw createForMeLockedError();
-      }
     }
     // An omitted id resolves the session's own bound tab through the same seam
     // every read uses, so an empty selector never escapes scope checks.
@@ -3334,9 +3303,6 @@ export class BrowserControlPort {
       );
     }
     const tab = this.tabRecord(tabId, boundTabId);
-    if (this.isPersonalOwnerTabEntry(tab ?? { id: tabId })) {
-      throw createForMeLockedError();
-    }
     if (!tab) {
       throw new CapabilityError('TARGET_STALE', `Tab '${tabId}' exists but no tab record is available for it`, staleDetails('tab-gone', { tabId }));
     }
@@ -3531,15 +3497,6 @@ export class BrowserControlPort {
     url?: string;
     attachmentId?: string;
   }): Promise<string | undefined> {
-    if (
-      (isPersonalOwnerProjectId(context?.requestedProjectId) ||
-        isPersonalOwnerProjectId(context?.authenticatedProjectId) ||
-        isPersonalOwnerProjectId(context?.target?.projectId) ||
-        isPersonalOwnerPath(context?.workspacePath)) &&
-      !this.hasPersonalOwnerOpenTabGrant(context?.attachmentId)
-    ) {
-      throw createForMeLockedError();
-    }
     const visible = isWebUrl(context?.url);
     const boundTabId = context?.target?.tabId;
     if (boundTabId) {
@@ -3761,7 +3718,7 @@ export class BrowserControlPort {
       throw err;
     }
     const resolved = path.resolve(target);
-    assertPathNotPersonalOwner(resolved);
+    assertPathNotLegacyPrivate(resolved);
     return { path: resolved, fileUrl: pathToFileURL(resolved).href };
   }
 
@@ -4815,7 +4772,22 @@ export class BrowserControlPort {
    * ArtifactRef plus a receipt that names the mode, backend, CSS/raster geometry,
    * DPR, and zoom. The host owns target activation and restore internally.
    */
-  async screenshot(target: BrowserTarget, runId: string, attemptId: string, explicitTabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; skipQuiescence?: boolean }): Promise<EvidenceCaptureEnvelope> {
+  async screenshot(
+    target: BrowserTarget,
+    runId: string,
+    attemptId: string,
+    explicitTabId?: string,
+    paneId?: 'desktop' | 'mobile',
+    options?: {
+      format?: 'png' | 'jpeg';
+      quality?: number;
+      fullPage?: boolean;
+      skipQuiescence?: boolean;
+      maxWidth?: number;
+      saveTo?: string;
+      nativeImage?: ScreenshotNativeImageApi;
+    }
+  ): Promise<EvidenceCaptureEnvelope> {
     if (options?.fullPage === true) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
@@ -4826,8 +4798,8 @@ export class BrowserControlPort {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', "Host does not implement required 'captureVerificationScreenshot' canonical CDP interface");
     }
     const tabId = this.resolveTargetTab(target, explicitTabId);
-    const format = options?.format === 'jpeg' ? 'jpeg' : 'png';
-    const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const explicitFormat: 'png' | 'jpeg' | undefined = options?.format === 'jpeg' ? 'jpeg' : options?.format === 'png' ? 'png' : undefined;
+    const captureFormat: 'png' | 'jpeg' = explicitFormat === 'jpeg' ? 'jpeg' : 'png';
     return this.passivePool.execute(tabId, async () => {
       await this.assertRenderSurface(tabId, paneId, 'anti.screenshot.viewport');
       // Freeze immediately before the raster so the compositor has a stable frame
@@ -4838,7 +4810,7 @@ export class BrowserControlPort {
       try {
         try {
           envelope = await this.host.captureVerificationScreenshot!(undefined, tabId, paneId, {
-            format,
+            format: captureFormat,
             quality: options?.quality,
             fullPage: false,
             ...(options?.skipQuiescence === true ? { skipQuiescence: true } : {}),
@@ -4873,12 +4845,33 @@ export class BrowserControlPort {
         // asserted.
         envelope.mediaFreeze = deriveCaptureFreezeMeasurement(mediaFreeze.freeze);
       }
-      const buffer = Buffer.from(envelope.data, 'base64');
-      if (buffer.length === 0) {
+      const rawBuffer = Buffer.from(envelope.data, 'base64');
+      if (rawBuffer.length === 0) {
         throw new CapabilityError('TARGET_STALE', `Failed to decode non-empty viewport screenshot buffer on tab '${tabId}'`, staleDetails('tab-gone', { tabId }));
+      }
+      const deliveredFromHost: 'png' | 'jpeg' = envelope.format === 'jpeg' ? 'jpeg' : captureFormat;
+      const optimized = optimizeScreenshotBuffer(rawBuffer, {
+        requestedFormat: explicitFormat,
+        currentFormat: deliveredFromHost,
+        quality: options?.quality,
+        maxWidth: options?.maxWidth,
+        saveTo: options?.saveTo,
+        nativeImage: options?.nativeImage,
+      });
+      const buffer = optimized.buffer;
+      const mime = optimized.mimeType;
+      if (optimized.format !== envelope.format) {
+        envelope.format = optimized.format;
+      }
+      if (optimized.resized && optimized.width && optimized.height) {
+        envelope.rasterSize = { width: optimized.width, height: optimized.height };
+      }
+      if (optimized.fallbackReason && !envelope.fallbackReason) {
+        envelope.fallbackReason = optimized.fallbackReason;
       }
       const receipt = verificationCaptureReceipt(envelope);
       const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      const inlineData = buffer === rawBuffer ? envelope.data : buffer.toString('base64');
       const artifactRef = this.artifacts
         ? await this.stageArtifact({
             kind: 'screenshot',
@@ -4891,7 +4884,7 @@ export class BrowserControlPort {
             maxBytes: 8 * 1024 * 1024,
             overflowMode: 'reject',
           })
-        : limit(envelope.data, 8 * 1024 * 1024);
+        : limit(inlineData, 8 * 1024 * 1024);
       return { ok: true, artifactRef, receipt, sha256, byteLength: buffer.length };
     });
   }
@@ -4906,7 +4899,7 @@ export class BrowserControlPort {
     attemptId: string,
     explicitTabId?: string,
     paneId?: 'desktop' | 'mobile',
-    options?: { leaseToken?: string; signal?: AbortSignal; timeoutMs?: number; expectedUrl?: string | null; materializeDataSrc?: boolean; format?: 'png' | 'jpeg'; quality?: number; saveTo?: string }
+    options?: { leaseToken?: string; signal?: AbortSignal; timeoutMs?: number; expectedUrl?: string | null; materializeDataSrc?: boolean; format?: 'png' | 'jpeg'; quality?: number; saveTo?: string; maxWidth?: number; nativeImage?: ScreenshotNativeImageApi }
   ): Promise<Record<string, unknown>> {
     if (typeof this.host.captureVerificationScreenshot !== 'function') {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', "Host does not implement required 'captureVerificationScreenshot' canonical CDP interface");
@@ -4947,7 +4940,7 @@ export class BrowserControlPort {
                 );
               }
             }
-            return await this.captureFullPageEnvelope({ target, tabId, effectivePane, runId, attemptId, budget, leaseToken: options?.leaseToken, expectedUrl: options?.expectedUrl, format: options?.format, quality: options?.quality, saveTo: options?.saveTo });
+            return await this.captureFullPageEnvelope({ target, tabId, effectivePane, runId, attemptId, budget, leaseToken: options?.leaseToken, expectedUrl: options?.expectedUrl, format: options?.format, quality: options?.quality, saveTo: options?.saveTo, maxWidth: options?.maxWidth, nativeImage: options?.nativeImage });
           } catch (err) {
             if (isViewportRestoreFailure(err)) {
               // The capture left the layout viewport where it could not prove it
@@ -5094,6 +5087,8 @@ export class BrowserControlPort {
     format?: 'png' | 'jpeg';
     quality?: number;
     saveTo?: string;
+    maxWidth?: number;
+    nativeImage?: ScreenshotNativeImageApi;
   }): Promise<Record<string, unknown>> {
     const { target, tabId, effectivePane, runId, attemptId, budget, leaseToken, expectedUrl } = args;
     const saveToForcesPng = args.format === undefined && typeof args.saveTo === 'string' && /\.png$/i.test(args.saveTo.trim());
@@ -5177,14 +5172,34 @@ export class BrowserControlPort {
     if (envelope.captureMode !== 'full-page') {
       throw new CapabilityError('INTEGRITY_COMPROMISED', `Full-page capture reported mode '${envelope.captureMode}' on tab '${tabId}'`);
     }
-    const bytes = Buffer.from(envelope.data, 'base64');
-    if (bytes.length === 0) {
+    const rawBytes = Buffer.from(envelope.data, 'base64');
+    if (rawBytes.length === 0) {
       throw new CapabilityError('TARGET_STALE', `Failed to decode non-empty full-page screenshot buffer on tab '${tabId}'`, staleDetails('tab-gone', { tabId }));
     }
     // The host may deliver JPEG (requested, or PNG over the ceiling): the staged type is the delivered encoding.
-    const mime = envelope.format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const deliveredFromHost: 'png' | 'jpeg' = envelope.format === 'jpeg' ? 'jpeg' : 'png';
+    const optimized = optimizeScreenshotBuffer(rawBytes, {
+      requestedFormat: args.format,
+      currentFormat: deliveredFromHost,
+      quality: args.quality,
+      maxWidth: args.maxWidth,
+      saveTo: args.saveTo,
+      nativeImage: args.nativeImage,
+    });
+    const bytes = optimized.buffer;
+    const mime = optimized.mimeType;
+    if (optimized.format !== envelope.format) {
+      envelope.format = optimized.format;
+    }
+    if (optimized.resized && optimized.width && optimized.height) {
+      envelope.rasterSize = { width: optimized.width, height: optimized.height };
+    }
+    if (optimized.fallbackReason && !envelope.fallbackReason) {
+      envelope.fallbackReason = optimized.fallbackReason;
+    }
     const receipt = verificationCaptureReceipt(envelope);
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const inlineData = bytes === rawBytes ? envelope.data : bytes.toString('base64');
     const artifactRef = this.artifacts
       ? await budget.run(
           'stage full-page',
@@ -5203,7 +5218,7 @@ export class BrowserControlPort {
             }),
           STAGE_BOUND_MS
         )
-      : limit(envelope.data, FULL_PAGE_ARTIFACT_MAX_BYTES);
+      : limit(inlineData, FULL_PAGE_ARTIFACT_MAX_BYTES);
     return {
       ok: true,
       artifactRef,
@@ -6025,19 +6040,8 @@ export class BrowserControlPort {
 
   openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string; attachmentId?: string }): { tabId: string } {
     if (!this.host.createTab) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'createTab is not supported by host');
-    if (
-      (isPersonalOwnerProjectId(options.projectId) ||
-        isPersonalOwnerProjectId(context?.authenticatedProjectId) ||
-        isPersonalOwnerProjectId(context?.target?.projectId)) &&
-      !this.hasPersonalOwnerOpenTabGrant(context?.attachmentId)
-    ) {
-      throw createForMeLockedError();
-    }
-    if (
-      isPersonalOwnerPartitionName(options.cookieJar) ||
-      (typeof options.cookieJar === 'string' && /^(?:for-me-owner(?:-[a-z0-9_-]+)?|for-me)$/i.test(options.cookieJar.trim()))
-    ) {
-      throw createForMeLockedError('Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".');
+    if (options.cookieJar !== undefined) {
+      assertPartitionNotLegacyPrivate(options.cookieJar, { cookieJar: options.cookieJar });
     }
     const boundTabId = context?.target?.tabId;
     // The projectId selector is validated before any allocation: it may only
@@ -6099,20 +6103,37 @@ export class BrowserControlPort {
     const isEphemeral = wantsUserPlane ? false : options.ephemeral;
     const plane = wantsUserPlane ? ('user' as const) : ('agent' as const);
 
-    const effectiveProjectId =
-      verified.projectId ??
-      this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, options.projectId);
-    const createOptions = {
-      ephemeral: isEphemeral,
-      ...(options.cookieJar ? { cookieJar: options.cookieJar } : {}),
-      devicePresetId: options.devicePresetId,
-      mobile: options.mobile,
-      ...(verified.capsuleId ? { capsuleId: verified.capsuleId } : {}),
-      ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
-      ...(boundTabId ? { anchorTabId: boundTabId } : {}),
-      ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
-      plane,
-    };
+    const unroutedProjectId = routed
+      ? undefined
+      : this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, options.projectId);
+    const createOptions = (routed && target && target.projectId && target.workspaceId)
+      ? {
+          ephemeral: isEphemeral,
+          ...(options.cookieJar ? { cookieJar: options.cookieJar } : {}),
+          devicePresetId: options.devicePresetId,
+          mobile: options.mobile,
+          ...(verified.capsuleId ? { capsuleId: verified.capsuleId } : {}),
+          // The capsule's own project, so the host stamps the child under it rather than
+          // under whichever project the anchor's window happens to be presenting.
+          // An Unassigned anchor capsule leaves `verified.projectId` unset on purpose:
+          // never fall back to `target.projectId` and stamp a project onto an Unassigned tab.
+          ...(verified.projectId ? { projectId: verified.projectId } : {}),
+          ...(boundTabId ? { anchorTabId: boundTabId } : {}),
+          ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
+          plane,
+        }
+      : {
+          ephemeral: isEphemeral,
+          ...(options.cookieJar ? { cookieJar: options.cookieJar } : {}),
+          devicePresetId: options.devicePresetId,
+          mobile: options.mobile,
+          // `anchorTabId` params are validated transport-side and arrive via the
+          // bound target on the routed branch; the unrouted branch must not
+          // forward a raw caller-supplied anchor past authority checks.
+          ...(unroutedProjectId ? { projectId: unroutedProjectId } : {}),
+          ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
+          plane,
+        };
     const tabId = this.host.createTab(options.url || 'about:blank', options.activate ?? false, createOptions);
     if (boundTabId && this.host.adoptChildTab) {
       // A tab this session cannot own is a tab it can never list, address or
@@ -6825,7 +6846,7 @@ export class BrowserControlPort {
     }, { tabId, signal });
   }
 
-  async agentClick(args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; expectNavigation?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ clicked: boolean; reason?: string; dialog?: JsDialogDescription; documentGenerationRebased?: { from: number; to: number } } & ActionOutcomeFields> {
+  async agentClick(args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; label?: string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; expectNavigation?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ clicked: boolean; reason?: string; dialog?: JsDialogDescription; documentGenerationRebased?: { from: number; to: number } } & ActionOutcomeFields> {
     if (!this.host.agentClick && !this.host.dispatchAgentAction) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'agentClick is not supported by host');
     assertLocatorArguments(args);
     const fenced = this.rebaseUnlessSemanticRef(target, args);
@@ -6845,7 +6866,7 @@ export class BrowserControlPort {
     }, { tabId, signal });
   }
 
-  async agentType(args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; text?: string; secret?: boolean; fromEnv?: string; clear?: boolean; trusted?: boolean; force?: boolean; expectNavigation?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ typed: boolean; verified?: boolean | null; readBack?: string; readBackTruncated?: boolean; hint?: string; dialog?: JsDialogDescription } & ActionOutcomeFields & DocumentGenerationRebase> {
+  async agentType(args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; text?: string; secret?: boolean; fromEnv?: string; clear?: boolean; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; expectNavigation?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ typed: boolean; verified?: boolean | null; readBack?: string; readBackTruncated?: boolean; hint?: string; dialog?: JsDialogDescription } & ActionOutcomeFields & DocumentGenerationRebase> {
     if (!this.host.agentType && !this.host.dispatchAgentAction) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'agentType is not supported by host');
     // Resolved before any admission so a bad or missing secret fails without touching the page.
     const { text, secret } = resolveTypedText(args);
@@ -6907,7 +6928,7 @@ export class BrowserControlPort {
    * actually holds.
    */
   async setControl(
-    args: { ref?: string; selector?: string; locator?: Record<string, unknown>; state?: boolean | string; trusted?: boolean; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' },
+    args: { ref?: string; selector?: string; locator?: Record<string, unknown>; state?: boolean | string; trusted?: boolean; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' },
     target?: BrowserTarget,
     signal?: AbortSignal
   ): Promise<{ applied: boolean; changed: boolean; desired: boolean; before?: unknown; observed?: unknown; reason?: string; locator?: unknown } & DocumentGenerationRebase> {
@@ -6932,6 +6953,7 @@ export class BrowserControlPort {
         state: desired,
         ...(args.trusted !== undefined ? { trusted: args.trusted } : {}),
         ...(args.force !== undefined ? { force: args.force } : {}),
+        ...(args.actionTimeoutMs !== undefined ? { actionTimeoutMs: args.actionTimeoutMs } : {}),
         tabId,
         ...(args.paneId ? { paneId: args.paneId } : {}),
       });
@@ -7040,7 +7062,7 @@ export class BrowserControlPort {
     }, { tabId, signal });
   }
   async agentHover(
-    args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; label?: string; force?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' },
+    args: { selector?: string; ref?: string; locator?: Record<string, unknown>; x?: number; y?: number; label?: string; force?: boolean; actionTimeoutMs?: number; tabId?: string; paneId?: 'desktop' | 'mobile' },
     target?: BrowserTarget,
     signal?: AbortSignal
   ): Promise<DocumentGenerationRebase & ActionOutcomeFields & {
@@ -7154,17 +7176,85 @@ export class BrowserControlPort {
         }
       }
     }
-    // The lock deadline must outlive the slowest navigation the caller asked for.
+    // The lock deadline must outlive the slowest navigation and waitCondition steps the caller asked for.
     const navigationBudgetMs = args.actions.reduce((sum, step) => {
-      const requested = step && step.type === 'navigate' && typeof step.timeoutMs === 'number' && Number.isFinite(step.timeoutMs) ? step.timeoutMs : 0;
-      return sum + Math.min(Math.max(requested, 0), NAVIGATE_TIMEOUT_CEILING_MS);
+      if (!step) return sum;
+      if (step.type === 'navigate') {
+        const requested = typeof step.timeoutMs === 'number' && Number.isFinite(step.timeoutMs) ? step.timeoutMs : 0;
+        return sum + Math.min(Math.max(requested, 0), NAVIGATE_TIMEOUT_CEILING_MS);
+      }
+      if (step.type === 'waitCondition') {
+        const requested = typeof step.timeoutMs === 'number' && Number.isFinite(step.timeoutMs) ? step.timeoutMs : 3_000;
+        return sum + Math.min(Math.max(requested, 0), 15_000);
+      }
+      return sum;
     }, 0);
     const lockTimeoutMs = navigationBudgetMs > 0 ? Math.max(VIEWPORT_GATE_ADMISSION_BUDGET_MS, navigationBudgetMs + 10_000) : undefined;
     try {
       const effectiveTabId = this.resolveTargetTab(fencedTarget, args.tabId, 'write', args as Record<string, unknown>);
       return await this.viewportGate.withLock(async () => {
         this.revalidateTargetInsideLock(fencedTarget, effectiveTabId);
-        const result = await this.host.executeActionSequence!({ ...args, tabId: effectiveTabId });
+        const stageScreenshotArtifact = this.artifacts
+          ? async (input: { data: Buffer; mime: 'image/png' | 'image/jpeg'; tabId: string; paneId: 'desktop' | 'mobile' }) =>
+              this.stageArtifact({
+                kind: 'screenshot',
+                mime: input.mime,
+                data: input.data,
+                runId: fencedTarget?.runtimeId || 'sequence-run',
+                attemptId: `sequence-${Date.now()}`,
+                projectId: fencedTarget?.projectId || CONTROL_PLANE_DEFAULT_PROJECT_ID,
+                workspaceId: fencedTarget?.workspaceId || 'workspace-unbound',
+                maxBytes: 8 * 1024 * 1024,
+                overflowMode: 'reject',
+              })
+          : undefined;
+        let result = await this.host.executeActionSequence!({
+          ...args,
+          tabId: effectiveTabId,
+          ...(stageScreenshotArtifact ? { stageScreenshotArtifact } : {}),
+        });
+        if (
+          stageScreenshotArtifact &&
+          result &&
+          typeof result === 'object' &&
+          !Array.isArray(result) &&
+          typeof (result as Record<string, unknown>).finalScreenshot === 'string' &&
+          ((result as Record<string, unknown>).finalScreenshot as string).length > 0
+        ) {
+          const rawShot = (result as Record<string, unknown>).finalScreenshot as string;
+          const shotBuf = Buffer.from(rawShot, 'base64');
+          if (shotBuf.length > 0) {
+            const shotMime: 'image/png' | 'image/jpeg' =
+              shotBuf.length >= 4 && shotBuf[0] === 0x89 && shotBuf[1] === 0x50 && shotBuf[2] === 0x4e && shotBuf[3] === 0x47
+                ? 'image/png'
+                : 'image/jpeg';
+            try {
+              const staged = await stageScreenshotArtifact({
+                data: shotBuf,
+                mime: shotMime,
+                tabId: effectiveTabId,
+                paneId: args.paneId || 'desktop',
+              });
+              if (staged && typeof staged === 'object' && 'id' in staged && typeof staged.id === 'string') {
+                result = {
+                  ...(result as Record<string, unknown>),
+                  finalScreenshot: {
+                    _type: 'ArtifactRef',
+                    artifactId: staged.id,
+                    id: staged.id,
+                    mimeType: shotMime,
+                    mime: shotMime,
+                    byteLength: staged.byteLength,
+                    sha256: staged.sha256,
+                    ...(staged.path ? { path: staged.path } : {}),
+                  },
+                };
+              }
+            } catch {
+              // Keep host result intact if fallback staging fails.
+            }
+          }
+        }
         const liveDocumentGeneration = this.host.getDocumentGeneration?.(effectiveTabId);
         if (typeof liveDocumentGeneration === 'number' && result && typeof result === 'object' && !Array.isArray(result)) {
           return { ...(result as Record<string, unknown>), liveDocumentGeneration, ...(documentGenerationRebased ? { documentGenerationRebased } : {}) };
@@ -10784,6 +10874,7 @@ export class BrowserControlPort {
     // look like a clean page.
     await this.assertRenderSurface(tabId, effectivePane, 'anti.qa.visual_quality', params.allowDegradedSurface === true);
     const scanOptions = {
+      thresholds: DEFAULT_QA_THRESHOLDS,
       mobile: params.mobile,
       skipPageEnd: params.skipPageEnd,
       scopeSelector: params.scopeSelector,
@@ -12283,5 +12374,195 @@ export function computePixelDiff(
     dimensionsMatch,
     diffBoundingBoxes: diffBoundingBoxes.slice(0, 50),
     ...(diffOverlayPng ? { diffOverlayPng } : {}),
+  };
+}
+
+export const SCREENSHOT_MAX_WIDTH_MIN = 320;
+export const SCREENSHOT_MAX_WIDTH_MAX = 3840;
+export const SCREENSHOT_AUTO_JPEG_THRESHOLD_BYTES = 400 * 1024;
+export const SCREENSHOT_AUTO_JPEG_DEFAULT_QUALITY = 82;
+export const SCREENSHOT_AUTO_JPEG_MIN_SAVINGS_RATIO = 0.2;
+
+export interface ScreenshotNativeImageLike {
+  isEmpty(): boolean;
+  getSize(): { width: number; height: number };
+  resize(options: { width?: number; height?: number; quality?: 'good' | 'better' | 'best' }): ScreenshotNativeImageLike;
+  toPNG(): Buffer;
+  toJPEG(quality: number): Buffer;
+}
+
+export interface ScreenshotNativeImageApi {
+  createFromBuffer(buffer: Buffer): ScreenshotNativeImageLike;
+}
+
+export interface OptimizeScreenshotOptions {
+  /** Explicit format requested by caller; when omitted (and saveTo is not *.png), PNG > 400 KB may auto-convert to JPEG. */
+  requestedFormat?: 'png' | 'jpeg';
+  /** Current encoding of `buffer`. */
+  currentFormat: 'png' | 'jpeg';
+  /** JPEG quality (1-100 or 0-1); defaults to 82 for Auto-JPEG. */
+  quality?: number;
+  /** Opt-in max width in px; clamped to 320..3840, preserving aspect ratio without upscaling. */
+  maxWidth?: number;
+  /** Target save path; when ending in `.png` and `requestedFormat` is omitted, keeps PNG 100%. */
+  saveTo?: string;
+  /** Byte threshold above which Auto-JPEG evaluates PNG -> JPEG conversion (default 400 KB). */
+  autoJpegThresholdBytes?: number;
+  /** Minimum fractional byte savings required for Auto-JPEG (default 0.20 = 20%). */
+  autoJpegMinSavingsRatio?: number;
+  /** Injectable Electron nativeImage API for deterministic unit testing. */
+  nativeImage?: ScreenshotNativeImageApi;
+}
+
+export interface OptimizeScreenshotResult {
+  buffer: Buffer;
+  format: 'png' | 'jpeg';
+  mimeType: 'image/png' | 'image/jpeg';
+  resized: boolean;
+  autoJpegApplied: boolean;
+  width?: number;
+  height?: number;
+  originalBytes: number;
+  outputBytes: number;
+  fallbackReason?: string;
+}
+
+export function clampScreenshotMaxWidth(maxWidth: unknown): number | undefined {
+  if (typeof maxWidth !== 'number' || !Number.isFinite(maxWidth) || maxWidth <= 0) return undefined;
+  return Math.max(SCREENSHOT_MAX_WIDTH_MIN, Math.min(SCREENSHOT_MAX_WIDTH_MAX, Math.round(maxWidth)));
+}
+
+function normalizeScreenshotQuality(quality: unknown, fallback = SCREENSHOT_AUTO_JPEG_DEFAULT_QUALITY): number {
+  if (typeof quality !== 'number' || !Number.isFinite(quality) || quality <= 0) return fallback;
+  const scaled = quality <= 1 ? quality * 100 : quality;
+  return Math.max(1, Math.min(100, Math.round(scaled)));
+}
+
+function loadElectronNativeImage(): ScreenshotNativeImageApi | undefined {
+  try {
+    const electronModule = require('electron') as { nativeImage?: ScreenshotNativeImageApi };
+    if (electronModule?.nativeImage && typeof electronModule.nativeImage.createFromBuffer === 'function') {
+      return electronModule.nativeImage;
+    }
+  } catch {
+    // Non-Electron runtime (e.g. plain Node unit test).
+  }
+  return undefined;
+}
+
+/**
+ * Applies opt-in `maxWidth` downscaling (`320..3840`, aspect-ratio preserving) and smart Auto-JPEG
+ * compression (PNG > 400 KB -> JPEG q=82 when JPEG is >= 20% smaller and caller did not force PNG
+ * via `format: 'png'` or `saveTo: '*.png'`).
+ */
+export function optimizeScreenshotBuffer(
+  buffer: Buffer,
+  options: OptimizeScreenshotOptions
+): OptimizeScreenshotResult {
+  const clampedMaxWidth = clampScreenshotMaxWidth(options.maxWidth);
+  const saveToForcesPng =
+    options.requestedFormat === undefined &&
+    typeof options.saveTo === 'string' &&
+    /\.png$/i.test(options.saveTo.trim());
+  const pngForced = options.requestedFormat === 'png' || saveToForcesPng;
+  const allowAutoJpeg =
+    options.requestedFormat === undefined &&
+    !pngForced &&
+    options.currentFormat === 'png';
+  const thresholdBytes =
+    typeof options.autoJpegThresholdBytes === 'number' && Number.isFinite(options.autoJpegThresholdBytes) && options.autoJpegThresholdBytes >= 0
+      ? options.autoJpegThresholdBytes
+      : SCREENSHOT_AUTO_JPEG_THRESHOLD_BYTES;
+  const minSavingsRatio =
+    typeof options.autoJpegMinSavingsRatio === 'number' && Number.isFinite(options.autoJpegMinSavingsRatio)
+      ? Math.max(0, Math.min(1, options.autoJpegMinSavingsRatio))
+      : SCREENSHOT_AUTO_JPEG_MIN_SAVINGS_RATIO;
+  const effectiveQuality = normalizeScreenshotQuality(options.quality, SCREENSHOT_AUTO_JPEG_DEFAULT_QUALITY);
+
+  const unchanged = (): OptimizeScreenshotResult => ({
+    buffer,
+    format: options.currentFormat,
+    mimeType: options.currentFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
+    resized: false,
+    autoJpegApplied: false,
+    originalBytes: buffer.length,
+    outputBytes: buffer.length,
+  });
+
+  if (buffer.length === 0) return unchanged();
+  if (clampedMaxWidth === undefined && (!allowAutoJpeg || buffer.length <= thresholdBytes)) {
+    return unchanged();
+  }
+
+  const nativeImageApi = options.nativeImage ?? loadElectronNativeImage();
+  if (!nativeImageApi || typeof nativeImageApi.createFromBuffer !== 'function') {
+    return unchanged();
+  }
+
+  let img: ScreenshotNativeImageLike;
+  try {
+    img = nativeImageApi.createFromBuffer(buffer);
+    if (!img || (typeof img.isEmpty === 'function' && img.isEmpty())) {
+      return unchanged();
+    }
+  } catch {
+    return unchanged();
+  }
+
+  let size = typeof img.getSize === 'function' ? img.getSize() : { width: 0, height: 0 };
+  let workingBuffer = buffer;
+  let workingFormat: 'png' | 'jpeg' = options.currentFormat;
+  let resized = false;
+  let autoJpegApplied = false;
+  let fallbackReason: string | undefined;
+
+  if (clampedMaxWidth !== undefined && size.width > clampedMaxWidth && typeof img.resize === 'function') {
+    try {
+      const scaled = img.resize({ width: clampedMaxWidth, quality: 'good' });
+      if (scaled && (typeof scaled.isEmpty !== 'function' || !scaled.isEmpty())) {
+        const reencoded =
+          workingFormat === 'jpeg'
+            ? (typeof scaled.toJPEG === 'function' ? scaled.toJPEG(effectiveQuality) : Buffer.alloc(0))
+            : (typeof scaled.toPNG === 'function' ? scaled.toPNG() : Buffer.alloc(0));
+        if (reencoded.length > 0) {
+          img = scaled;
+          size = typeof img.getSize === 'function'
+            ? img.getSize()
+            : { width: clampedMaxWidth, height: Math.max(1, Math.round(size.height * (clampedMaxWidth / size.width))) };
+          workingBuffer = reencoded;
+          resized = true;
+        }
+      }
+    } catch {
+      // Keep original buffer if resize fails.
+    }
+  }
+
+  if (allowAutoJpeg && workingFormat === 'png' && workingBuffer.length > thresholdBytes && typeof img.toJPEG === 'function') {
+    try {
+      const jpegBuf = img.toJPEG(effectiveQuality);
+      const maxAllowedBytes = workingBuffer.length * (1 - minSavingsRatio) + 1e-9;
+      if (jpegBuf.length > 0 && jpegBuf.length <= maxAllowedBytes) {
+        const savedPct = Math.round(((workingBuffer.length - jpegBuf.length) / workingBuffer.length) * 100);
+        fallbackReason = `Auto-JPEG (PNG ${workingBuffer.length} B > ${thresholdBytes} B; JPEG q=${effectiveQuality} saved ${savedPct}%)`;
+        workingBuffer = jpegBuf;
+        workingFormat = 'jpeg';
+        autoJpegApplied = true;
+      }
+    } catch {
+      // Keep PNG if JPEG encoding fails.
+    }
+  }
+
+  return {
+    buffer: workingBuffer,
+    format: workingFormat,
+    mimeType: workingFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
+    resized,
+    autoJpegApplied,
+    ...(size.width > 0 && size.height > 0 ? { width: size.width, height: size.height } : {}),
+    originalBytes: buffer.length,
+    outputBytes: workingBuffer.length,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }

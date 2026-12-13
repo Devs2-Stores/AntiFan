@@ -19,10 +19,6 @@
  */
 import {
   CapabilityError,
-  PERSONAL_OWNER_CAPSULE_ID,
-  PERSONAL_OWNER_PROJECT_ID,
-  PERSONAL_OWNER_WORKSPACE_ID,
-  isPersonalOwnerProjectId,
   type TargetStaleCause,
 } from '../../shared/control-plane-contracts';
 import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
@@ -48,22 +44,9 @@ export interface TabAmbientAuthorityDeps {
  * nothing here. Building refusal details must never replace the typed refusal itself:
  * a host that cannot name its owner is skipped.
  */
-function isPersonalHost(host: NativeTabHost): boolean {
-  try {
-    if (typeof (host as { isPersonalOwnerHost?: () => boolean }).isPersonalOwnerHost === 'function') {
-      if ((host as { isPersonalOwnerHost: () => boolean }).isPersonalOwnerHost()) return true;
-    }
-    const owner = parseOwnerKey(host.windowOwnerKey());
-    return owner.kind === 'project' && isPersonalOwnerProjectId(owner.projectId);
-  } catch {
-    return false;
-  }
-}
-
 function liveProjectIdsOf(hosts: readonly NativeTabHost[]): string[] {
   const ids: string[] = [];
   for (const host of hosts) {
-    if (isPersonalHost(host)) continue;
     try {
       const owner = parseOwnerKey(host.windowOwnerKey());
       if (owner.kind === 'project' && !ids.includes(owner.projectId)) ids.push(owner.projectId);
@@ -95,18 +78,11 @@ export class TabAmbientAuthority {
    * `UNAUTHENTICATED` in flight.
    */
   ambientHostOrThrow(projectId?: string): NativeTabHost {
-    if (isPersonalOwnerProjectId(projectId)) {
-      throw new CapabilityError('POLICY_DENIED', 'Project "For Me" is locked for owner use only.', {
-        code: 'FOR_ME_LOCKED',
-        reasonCode: 'FOR_ME_LOCKED',
-        locked: true,
-      });
-    }
     const projectHost = projectId ? this.deps.directory.hostForProject(projectId) : undefined;
-    if (projectHost && !isPersonalHost(projectHost)) return projectHost;
-    // The Terminal Manager has no page area, and "For Me" is an owner-only personal window:
-    // counting either would let an unbound call fall back into a protected or page-less window.
-    const hosts = this.deps.directory.hosts().filter((host) => host.canHostTabs() && !isPersonalHost(host));
+    if (projectHost) return projectHost;
+    // The Terminal Manager has no page area: counting it would let an unbound call fall
+    // back into a page-less window.
+    const hosts = this.deps.directory.hosts().filter((host) => host.canHostTabs());
     const automationHost = hosts.find((host) => host.getAutomationTabId() != null);
     if (automationHost) return automationHost;
     if (hosts.length === 1) return hosts[0]!;
@@ -216,13 +192,6 @@ export class TabAmbientAuthority {
   measuredTabAffiliation(tabId: string): MeasuredTabAffiliation {
     const host = this.deps.directory.hostForTab(tabId);
     if (!host || !host.hasTab(tabId)) return undefined;
-    if (isPersonalHost(host)) {
-      return {
-        projectId: PERSONAL_OWNER_PROJECT_ID,
-        workspaceId: PERSONAL_OWNER_WORKSPACE_ID,
-        capsuleId: PERSONAL_OWNER_CAPSULE_ID,
-      };
-    }
     const resolvedTabId = host.resolveTargetTabId ? host.resolveTargetTabId(tabId) : tabId;
     const capsuleId = host.getTabCapsuleId(resolvedTabId ?? tabId);
     return capsuleId ? this.deps.lookupAffiliation?.(capsuleId) : undefined;

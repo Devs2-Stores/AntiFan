@@ -8,9 +8,10 @@ import { armStorefrontPasswordCookieGuard } from './storefront-password-cookie-g
 import { armGoogleAuthCookieGuard, armCookieJarPressureGuard } from './google-auth-cookie-guard';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { installWebPermissionPolicy } from './web-permission-policy';
-import { PERSONAL_OWNER_PARTITION } from '../../shared/control-plane-contracts';
-import { isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
-export { PERSONAL_OWNER_PARTITION };
+import {
+  assertPartitionNotLegacyPrivate,
+  isLegacyPrivatePartitionName,
+} from '../security/legacy-private-partition-guard';
 export type BrowserSessionUserAgentMode = 'clean' | 'native';
 
 const configuredPartitions = new Set<string>();
@@ -23,6 +24,11 @@ export function getConfiguredPartitionNames(): string[] {
 /** Partition name each configured session was created from — Electron exposes no reverse lookup. */
 const partitionBySession = new WeakMap<Session, string>();
 const permissionPolicyArmed = new WeakSet<Session>();
+const persistentGuardsArmed = new WeakSet<Session>();
+const UA_ELECTRON_RE = /\s*Electron\/[^\s]+/g;
+const UA_ANTIFAN_RE = /\s*AntiFan[^\s]*/g;
+const UA_ANTIFAN_BROWSER_RE = /\s*antifan-browser[^\s]*/g;
+const UA_MULTI_SPACE_RE = /\s{2,}/g;
 
 /**
  * Partition name a configured session belongs to. Returns '' for sessions this
@@ -69,27 +75,22 @@ export function isCookieJarSession(sess: Session): boolean {
   return isCookieJarPartition(getBrowserSessionPartition(sess));
 }
 
-export function isPersonalOwnerPartition(partition: string | null | undefined): boolean {
-  return isPersonalOwnerPartitionName(partition);
+export function isLegacyPrivatePartition(partition: string | null | undefined): boolean {
+  return isLegacyPrivatePartitionName(partition);
 }
 
 /**
- * True when the session backs "For Me" (`persist:for-me-owner`). Excluded from all cookie export,
- * eviction telemetry, Google Auth identity checks, vault capture, and Chrome profile hydration.
+ * True when a session resolves to a legacy private partition (`persist:for-me-owner*`).
+ * Excluded from cookie export/import, profile sync, eviction telemetry, and cache trimming.
  */
-export function isPersonalOwnerSession(sess: Session | null | undefined): boolean {
+export function isLegacyPrivateSession(sess: Session | null | undefined): boolean {
   if (!sess) return false;
-  if (isPersonalOwnerPartitionName(getBrowserSessionPartition(sess))) return true;
+  if (isLegacyPrivatePartitionName(getBrowserSessionPartition(sess))) return true;
   try {
     const rawStoragePath = typeof (sess as { getStoragePath?: () => string | null }).getStoragePath === 'function'
       ? (sess as { getStoragePath: () => string | null }).getStoragePath()
       : (sess as { storagePath?: unknown }).storagePath;
     if (typeof rawStoragePath === 'string' && /(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
-      return true;
-    }
-  } catch {}
-  try {
-    if (typeof session?.fromPartition === 'function' && session.fromPartition(PERSONAL_OWNER_PARTITION) === sess) {
       return true;
     }
   } catch {}
@@ -107,6 +108,7 @@ export function deriveCapsulePartition(
   mode: BrowserSessionUserAgentMode = 'clean',
   ephemeral = false
 ): string {
+  assertPartitionNotLegacyPrivate(capsuleId);
   if (ephemeral) {
     const effectiveId = capsuleId && typeof capsuleId === 'string' && capsuleId.trim()
       ? capsuleId.trim()
@@ -130,11 +132,19 @@ export function deriveCapsulePartition(
  */
 export function cleanElectronUserAgent(userAgent: string): string {
   if (!userAgent || typeof userAgent !== 'string') return '';
+  if (
+    userAgent.indexOf('Electron/') === -1 &&
+    userAgent.indexOf('AntiFan') === -1 &&
+    userAgent.indexOf('antifan-browser') === -1 &&
+    userAgent.indexOf('  ') === -1
+  ) {
+    return userAgent.trim();
+  }
   return userAgent
-    .replace(/\s*Electron\/[^\s]+/g, '')
-    .replace(/\s*AntiFan[^\s]*/g, '')
-    .replace(/\s*antifan-browser[^\s]*/g, '')
-    .replace(/\s{2,}/g, ' ')
+    .replace(UA_ELECTRON_RE, '')
+    .replace(UA_ANTIFAN_RE, '')
+    .replace(UA_ANTIFAN_BROWSER_RE, '')
+    .replace(UA_MULTI_SPACE_RE, ' ')
     .trim();
 }
 
@@ -175,14 +185,6 @@ function armWebPermissionPolicy(sess: Session, partition: string): void {
   if (typeof sess.setPermissionRequestHandler !== 'function' || typeof sess.setPermissionCheckHandler !== 'function') return;
   permissionPolicyArmed.add(sess);
   installWebPermissionPolicy(sess, partition, (record) => {
-    if (isPersonalOwnerPartition(partition) || isPersonalOwnerSession(sess)) {
-      recordLifecycleEvent('permission.denied', {
-        handler: record.handler,
-        permission: record.permission,
-        personalOwner: true,
-      });
-      return;
-    }
     recordLifecycleEvent('permission.denied', { ...record });
   });
 }
@@ -191,6 +193,9 @@ export function configureBrowserSessionPartition(
   partition: string,
   mode: BrowserSessionUserAgentMode = 'clean'
 ): Session {
+  if (partition) {
+    assertPartitionNotLegacyPrivate(partition);
+  }
   const sess = partition ? session.fromPartition(partition) : session.defaultSession;
   setBrowserSessionUserAgentMode(sess, mode);
   armWebPermissionPolicy(sess, partition);
@@ -198,22 +203,18 @@ export function configureBrowserSessionPartition(
     partitionBySession.set(sess, partition);
     // Durable profile jars get durable cookie commits; in-memory jars are
     // disposable by definition and the default session is Electron-managed.
-    if (partition.startsWith('persist:')) {
+    // Guard each Session instance at most once so repeated tab creations in the
+    // same partition avoid re-registering listeners and allocating closures.
+    // Never instrument or record legacy private partitions (`persist:for-me-owner*`).
+    if (partition.startsWith('persist:') && !isLegacyPrivatePartitionName(partition) && !persistentGuardsArmed.has(sess)) {
+      persistentGuardsArmed.add(sess);
       armCookieDurability(sess);
-      // Owner personal partition ("For Me") keeps crash-durable cookies AND quiet Google/pressure
-      // eviction protection (no-op sinks so zero private domain/cookie telemetry reaches main.log).
-      if (!isPersonalOwnerPartition(partition)) {
-        armCookieEvictionLog(sess, partition, (batch) => recordLifecycleEvent('cookies.evicted', { ...batch }));
-        armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
-        armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
-        armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
-        if (!isCookieJarPartition(partition)) {
-          armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
-        }
-      } else {
-        const silentSink = (): void => {};
-        armGoogleAuthCookieGuard(sess, partition, silentSink);
-        armCookieJarPressureGuard(sess, partition, silentSink);
+      armCookieEvictionLog(sess, partition, (batch) => recordLifecycleEvent('cookies.evicted', { ...batch }));
+      armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
+      armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
+      armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
+      if (!isCookieJarPartition(partition)) {
+        armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
       }
     }
   }
@@ -259,49 +260,95 @@ export function clearBrowserSessionPartitionPolicies(partition?: string): void {
 }
 
 export const DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_HTTP_CACHE_TRIM_CONCURRENCY = 4;
+
+let inFlightDefaultCacheTrim: Promise<{ scannedPartitions: number; trimmedPartitions: number }> | null = null;
 
 /**
- * Clears ONLY the Chromium HTTP disk/media cache (`clearCache()`) for non-personal partitions
- * whose cache grew past `maxCacheBytesPerPartition`. Never calls `clearStorageData` or touches
- * `persist:for-me-owner*` sessions, keeping cookies, localStorage, IndexedDB, and auth intact.
+ * Clears ONLY the Chromium HTTP disk/media cache (`clearCache()`) for configured partitions
+ * whose cache grew past `maxCacheBytesPerPartition`. Never calls `clearStorageData`, keeping
+ * cookies, localStorage, IndexedDB, and auth intact.
+ *
+ * Scans with bounded concurrency (default 4) so multi-partition machines finish 3-4x faster
+ * without spiking disk I/O, and coalesces overlapping default periodic passes.
  */
-export async function trimOversizedNonPersonalHttpCaches(options?: {
+export async function trimOversizedHttpCaches(options?: {
   partitions?: readonly string[];
   maxCacheBytesPerPartition?: number;
+  concurrency?: number;
   resolveSession?: (partition: string) => Session | null | undefined;
-}): Promise<{ scannedPartitions: number; trimmedPartitions: number; skippedPersonalPartitions: number }> {
-  const threshold = Math.max(0, options?.maxCacheBytesPerPartition ?? DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES);
-  const resolveSession = options?.resolveSession ?? ((partition: string): Session | null | undefined => {
-    try {
-      return partition ? session.fromPartition(partition) : session.defaultSession;
-    } catch {
-      return null;
-    }
-  });
-  const targets = Array.from(new Set(options?.partitions ?? getConfiguredPartitionNames()));
-  let scannedPartitions = 0;
-  let trimmedPartitions = 0;
-  let skippedPersonalPartitions = 0;
-  for (const partition of targets) {
-    if (isPersonalOwnerPartition(partition)) {
-      skippedPersonalPartitions++;
-      continue;
-    }
-    const sess = resolveSession(partition);
-    if (!sess) continue;
-    if (isPersonalOwnerSession(sess)) {
-      skippedPersonalPartitions++;
-      continue;
-    }
-    scannedPartitions++;
-    try {
-      if (typeof sess.getCacheSize !== 'function' || typeof sess.clearCache !== 'function') continue;
-      const cacheBytes = await sess.getCacheSize();
-      if (typeof cacheBytes === 'number' && Number.isFinite(cacheBytes) && cacheBytes > threshold) {
-        await sess.clearCache();
-        trimmedPartitions++;
-      }
-    } catch {}
+}): Promise<{ scannedPartitions: number; trimmedPartitions: number }> {
+  const isDefaultCall = !options || (options.partitions === undefined && options.resolveSession === undefined);
+  if (isDefaultCall && inFlightDefaultCacheTrim) {
+    return inFlightDefaultCacheTrim;
   }
-  return { scannedPartitions, trimmedPartitions, skippedPersonalPartitions };
+
+  const run = async (): Promise<{ scannedPartitions: number; trimmedPartitions: number }> => {
+    const threshold = Math.max(0, options?.maxCacheBytesPerPartition ?? DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES);
+    const concurrency = Math.max(
+      1,
+      Math.floor(
+        typeof options?.concurrency === 'number' && Number.isFinite(options.concurrency)
+          ? options.concurrency
+          : DEFAULT_HTTP_CACHE_TRIM_CONCURRENCY,
+      ),
+    );
+    const resolveSession = options?.resolveSession ?? ((partition: string): Session | null | undefined => {
+      try {
+        return partition ? session.fromPartition(partition) : session.defaultSession;
+      } catch {
+        return null;
+      }
+    });
+    const targets = Array.from(new Set(options?.partitions ?? getConfiguredPartitionNames()));
+    if (targets.length === 0) {
+      return { scannedPartitions: 0, trimmedPartitions: 0 };
+    }
+
+    let scannedPartitions = 0;
+    let trimmedPartitions = 0;
+    let nextIndex = 0;
+    const workerCount = Math.min(concurrency, targets.length);
+
+    const worker = async (): Promise<void> => {
+      while (nextIndex < targets.length) {
+        const idx = nextIndex++;
+        const partition = targets[idx];
+        if (partition === undefined) break;
+        if (isLegacyPrivatePartitionName(partition)) continue;
+        const sess = resolveSession(partition);
+        if (!sess || isLegacyPrivateSession(sess)) continue;
+        scannedPartitions++;
+        try {
+          if (typeof sess.getCacheSize !== 'function' || typeof sess.clearCache !== 'function') continue;
+          const cacheBytes = await sess.getCacheSize();
+          if (typeof cacheBytes === 'number' && Number.isFinite(cacheBytes) && cacheBytes > threshold) {
+            await sess.clearCache();
+            trimmedPartitions++;
+          }
+        } catch {}
+      }
+    };
+
+    if (workerCount === 1) {
+      await worker();
+    } else {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+    return { scannedPartitions, trimmedPartitions };
+  };
+
+  if (!isDefaultCall) {
+    return run();
+  }
+
+  const promise = run();
+  inFlightDefaultCacheTrim = promise;
+  try {
+    return await promise;
+  } finally {
+    if (inFlightDefaultCacheTrim === promise) {
+      inFlightDefaultCacheTrim = null;
+    }
+  }
 }

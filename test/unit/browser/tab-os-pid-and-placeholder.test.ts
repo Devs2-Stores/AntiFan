@@ -264,6 +264,18 @@ describe('placeholder google.com avoidance in unused project windows', () => {
     mcpHost.closeTab('t1', 'mcp');
     assert.deepEqual(createCalls, [], 'background mcp close creates no placeholder tab');
 
+    const mcpToolFocusedHost = buildHost(true);
+    mcpToolFocusedHost.closeTab('t1', 'mcp-tool');
+    assert.deepEqual(createCalls, [], 'focused mcp-tool close creates no placeholder tab and steals no focus');
+
+    const bridgeRpcFocusedHost = buildHost(true);
+    bridgeRpcFocusedHost.closeTab('t1', 'bridge-rpc');
+    assert.deepEqual(createCalls, [], 'focused bridge-rpc close creates no placeholder tab');
+
+    const reaperFocusedHost = buildHost(true);
+    reaperFocusedHost.closeTab('t1', 'orphan-blank-reaper');
+    assert.deepEqual(createCalls, [], 'focused reaper close creates no placeholder tab');
+
     const userUnfocusedHost = buildHost(false);
     userUnfocusedHost.closeTab('t1', 'user');
     assert.deepEqual(createCalls, [{ url: 'https://www.google.com', hibernated: true }]);

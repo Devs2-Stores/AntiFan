@@ -1011,6 +1011,120 @@ describe('A burst of read-only commands on a background tab shares one attach', 
   });
 });
 
+describe('closeTab focus isolation (agent/reap vs user close)', () => {
+  function setupCloseHost(initialActive: 'tab-user' | 'tab-agent') {
+    const focusCalls: string[] = [];
+    let reassertCalls = 0;
+    const user = createTestTab('tab-user');
+    const agent = createTestTab('tab-agent');
+    (user.tab.view!.webContents as unknown as Record<string, unknown>).focus = () => { focusCalls.push('tab-user'); };
+    (agent.tab.view!.webContents as unknown as Record<string, unknown>).focus = () => { focusCalls.push('tab-agent'); };
+    const t = createPresentedHost({
+      tabs: [user, agent],
+      activeTabId: initialActive,
+      attached: [initialActive === 'tab-user' ? user.tab.view : agent.tab.view],
+    });
+    t.host.recentlyClosedTabs = [];
+    t.host.tabPreviewUnsubscribers = new Map();
+    t.host.tombstoneTerminalAgentAffinity = () => {};
+    t.host.rememberClosedTab = () => {};
+    t.host.unindexTabWebContents = () => {};
+    t.host.recordTabClosedTelemetry = () => {};
+    t.host.clearTabAgentWorking = () => {};
+    t.host.destroyOwnedWebContents = () => {};
+    t.host.resumeIdleMedia = () => {};
+    t.host.syncNetworkTrackerPresentationState = () => {};
+    t.host.applyTabThrottling = () => {};
+    t.host.updateLayout = () => {};
+    t.host.isTerminalOnlyWindow = () => false;
+    t.host.reassertPresentedView = () => { reassertCalls += 1; };
+    return { t, focusCalls, getReassertCalls: () => reassertCalls, user, agent };
+  }
+
+  it('closing a selected tab via mcp-tool during active typing switches on agent plane without calling targetWc.focus()', () => {
+    const { t, focusCalls } = setupCloseHost('tab-agent');
+    // Simulate user actively typing in terminal (within USER_INPUT_RECENCY_MS)
+    t.host.lastUserInputAtMs = Date.now();
+    assert.strictEqual(t.host.closeTab('tab-agent', 'mcp-tool'), true);
+    assert.strictEqual(t.host.activeTabId, 'tab-user', 'must cleanly transition to surviving successor instead of leaving deleted activeTabId');
+    assert.deepStrictEqual(focusCalls, [], 'mcp-tool close must never steal keyboard focus via targetWc.focus()');
+  });
+
+  it('closing a background agent tab via mcp-tool or reaper leaves active selection untouched and does not recycle presented view', () => {
+    const { t, focusCalls, getReassertCalls } = setupCloseHost('tab-user');
+    t.host.lastUserInputAtMs = Date.now();
+    assert.strictEqual(t.host.closeTab('tab-agent', 'mcp-tool'), true);
+    assert.strictEqual(t.host.activeTabId, 'tab-user');
+    assert.deepStrictEqual(focusCalls, []);
+    assert.strictEqual(getReassertCalls(), 0, 'closing a background tab must not recycle the presented view');
+  });
+
+  it('actual user-toolbar close of the selected tab still focuses the successor on the user plane', () => {
+    const { t, focusCalls, getReassertCalls } = setupCloseHost('tab-agent');
+    assert.strictEqual(t.host.closeTab('tab-agent', 'user-toolbar'), true);
+    assert.strictEqual(t.host.activeTabId, 'tab-user');
+    assert.deepStrictEqual(focusCalls, ['tab-user'], 'user close must continue focusing the successor tab');
+    assert.ok(getReassertCalls() >= 1);
+  });
+
+  it('closing the last tab via mcp-tool does not spawn a default fallback tab or steal focus', () => {
+    const { t, focusCalls, user } = setupCloseHost('tab-agent');
+    t.host.tabs.delete('tab-user');
+    t.host.tabOrder = ['tab-agent'];
+    let createTabCalls = 0;
+    t.host.createTab = () => { createTabCalls += 1; return user.tab.state; };
+    assert.strictEqual(t.host.closeTab('tab-agent', 'mcp-tool'), true);
+    assert.strictEqual(createTabCalls, 0, 'mcp-tool closing last tab must not mint a Google placeholder tab');
+    assert.strictEqual(t.host.activeTabId, '');
+    assert.deepStrictEqual(focusCalls, []);
+  });
+
+  it('paintingHosts linger reuses an already-parked host without re-running double-rAF warmup and cancels on closeTab', async () => {
+    const presented = createTestTab('tab-visible');
+    const background = createTestTab('tab-bg');
+    const t = createPresentedHost({ tabs: [presented, background], activeTabId: 'tab-visible', attached: [presented.tab.view] });
+    const bgView = background.tab.view!;
+    let evalCalls = 0;
+    (bgView.webContents as unknown as Record<string, unknown>).executeJavaScript = async () => { evalCalls += 1; return true; };
+    t.host.paintingHosts = new Map();
+    t.host.layOutDetachedView = () => {};
+    t.host.reassertPresentedView = () => {};
+    t.host.recentlyClosedTabs = [];
+    t.host.tabPreviewUnsubscribers = new Map();
+    t.host.tombstoneTerminalAgentAffinity = () => {};
+    t.host.rememberClosedTab = () => {};
+    t.host.unindexTabWebContents = () => {};
+    t.host.recordTabClosedTelemetry = () => {};
+    t.host.clearTabAgentWorking = () => {};
+    t.host.destroyOwnedWebContents = () => {};
+
+    let destroyed = false;
+    const hostChildren: unknown[] = [bgView];
+    const fakeWin = {
+      isDestroyed: () => destroyed,
+      destroy: () => { destroyed = true; },
+      contentView: {
+        children: hostChildren,
+        removeChildView: (v: unknown) => {
+          const idx = hostChildren.indexOf(v);
+          if (idx >= 0) hostChildren.splice(idx, 1);
+        },
+      },
+    };
+    t.host.paintingHosts.set(bgView, { window: fakeWin, count: 0 });
+
+    const r1 = await t.host.runOnPaintingHost(bgView, 'tab-bg', 'desktop', async () => 'one', 200);
+    const r2 = await t.host.runOnPaintingHost(bgView, 'tab-bg', 'desktop', async () => 'two', 200);
+    assert.deepStrictEqual([r1.value, r2.value], ['one', 'two']);
+    assert.strictEqual(evalCalls, 0, 'reusing a parked/lingering painting host must skip double-rAF warmup');
+    assert.strictEqual(destroyed, false, 'linger keeps painting host alive between burst calls');
+
+    assert.strictEqual(t.host.closeTab('tab-bg', 'mcp-tool'), true);
+    assert.strictEqual(destroyed, true, 'closing the tab cancels linger and destroys the painting host immediately');
+    assert.strictEqual(t.host.paintingHosts.has(bgView), false);
+  });
+});
+
 after(async () => {
   await lifecycleLogDrained();
   try {

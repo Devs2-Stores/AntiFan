@@ -10,6 +10,7 @@ import {
   RendererActionResponse,
   validateActionResponse,
 } from './semantic-ref-types';
+import { SECRET_FIELD_ATTRIBUTE } from './screenshot-guard-css';
 
 export { ISOLATED_AGENT_WORLD_ID, validateActionResponse };
 
@@ -22,7 +23,123 @@ export { ISOLATED_AGENT_WORLD_ID, validateActionResponse };
 export type IsolatedExecutorRequest = RendererActionRequest & {
   forTyping?: boolean;
   controlState?: boolean;
+  /** Actionability auto-wait timeout in ms (default 1500, clamped 200..10000). */
+  actionTimeoutMs?: number;
+  /** Optional tabId included in structured nextCall recovery hints. */
+  tabId?: string;
 };
+
+export const DEFAULT_ACTION_TIMEOUT_MS = 1500;
+export const MIN_ACTION_TIMEOUT_MS = 200;
+export const MAX_ACTION_TIMEOUT_MS = 10_000;
+
+/** Clamps an optional actionability auto-wait timeout to 200..10000 ms (default 1500). */
+export function clampActionTimeoutMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_ACTION_TIMEOUT_MS;
+  return Math.max(MIN_ACTION_TIMEOUT_MS, Math.min(MAX_ACTION_TIMEOUT_MS, Math.floor(value)));
+}
+
+export interface StructuredNextCall {
+  tool: string;
+  args: Record<string, unknown>;
+  note?: string;
+}
+
+export interface OccludedBySummary {
+  selector: string;
+  tag?: string;
+  id?: string;
+  role?: string;
+  text?: string;
+  relation?: 'foreign' | 'ancestor';
+  isModalLike?: boolean;
+}
+
+/**
+ * Builds structured recovery guidance (`nextCall`, and `occludedBy` for occlusion refusals)
+ * so an agent can self-recover from stale refs or non-actionable/occluded targets in one turn.
+ */
+export function buildActionErrorRecovery(input: {
+  code: string;
+  tabId?: string;
+  ref?: string;
+  selector?: string;
+  reason?: string;
+  occludedBy?: OccludedBySummary;
+  obscuredBy?: string;
+}): { nextCall?: StructuredNextCall; occludedBy?: OccludedBySummary } | undefined {
+  const tabArgs: Record<string, unknown> = input.tabId ? { tabId: input.tabId } : {};
+  const code = String(input.code || '').trim();
+  if (
+    code === 'REF_STALE' ||
+    code === 'REF_NOT_FOUND' ||
+    code === 'REF_DETACHED' ||
+    code === 'REF_AMBIGUOUS'
+  ) {
+    return {
+      nextCall: {
+        tool: 'anti.inspect.snapshot',
+        args: { ...tabArgs, diff: true, compact: true },
+        note: 'Refresh stale or missing semantic refs before retrying',
+      },
+    };
+  }
+  if (code === 'REF_DOCUMENT_MUTATED') {
+    return {
+      nextCall: {
+        tool: 'anti.inspect.snapshot',
+        args: { ...tabArgs, compact: true },
+        note: 'Document URL changed; capture fresh refs on the current page',
+      },
+    };
+  }
+  if (code === 'TARGET_OBSCURED' || (code === 'ELEMENT_NOT_ACTIONABLE' && input.reason === 'covered-by')) {
+    const summary: OccludedBySummary | undefined = input.occludedBy
+      ?? (input.obscuredBy
+        ? {
+            selector: input.obscuredBy,
+            isModalLike: /(?:modal|popup|overlay|backdrop|dialog|drawer|cookie|banner|paywall)/i.test(input.obscuredBy),
+          }
+        : undefined);
+    const nextCall: StructuredNextCall = summary?.isModalLike
+      ? {
+          tool: 'anti.agent.sequence',
+          args: { ...tabArgs, actions: [{ type: 'dismissModals' }] },
+          note: 'Dismiss the covering modal/overlay before retrying',
+        }
+      : {
+          tool: 'anti.agent.cursor.scroll',
+          args: { ...tabArgs, deltaY: -240 },
+          note: 'Scroll the target clear of the covering element before retrying',
+        };
+    return { ...(summary ? { occludedBy: summary } : {}), nextCall };
+  }
+  if (code === 'ELEMENT_OUT_OF_VIEWPORT') {
+    return {
+      nextCall: {
+        tool: 'anti.agent.cursor.scroll',
+        args: { ...tabArgs, ...(input.selector ? { selector: input.selector } : { deltaY: 320 }) },
+        note: 'Scroll the target into the viewport before retrying',
+      },
+    };
+  }
+  if (code === 'ELEMENT_NOT_ACTIONABLE' || code === 'ELEMENT_NOT_VISIBLE' || code === 'ELEMENT_DISABLED' || code === 'TARGET_ZERO_SIZE') {
+    const useDiff = code === 'ELEMENT_NOT_VISIBLE' || code === 'ELEMENT_DISABLED' || input.reason === 'hidden' || input.reason === 'disabled';
+    return {
+      nextCall: {
+        tool: 'anti.inspect.snapshot',
+        args: { ...tabArgs, ...(useDiff ? { diff: true } : {}), compact: true },
+        note:
+          code === 'ELEMENT_DISABLED' || input.reason === 'disabled'
+            ? 'Inspect prerequisite fields to enable this control'
+            : code === 'TARGET_ZERO_SIZE'
+              ? 'Target the visible wrapping label or control ref'
+              : 'Inspect live actionable elements before retrying',
+      },
+    };
+  }
+  return undefined;
+}
 
 /** Longest field value echoed back after typing; the tail is kept because typed text lands last. */
 export const FIELD_READBACK_MAX_CHARS = 500;
@@ -88,11 +205,30 @@ export interface FieldReadBack {
 }
 
 /** Script that reads the focused field once the page has had a moment to revert the edit. */
-export function buildFieldReadBackScript(expectedText: string, clear: boolean): string {
+export function buildFieldReadBackScript(expectedText: string, clear: boolean, delayMs = 40): string {
+  const safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 40;
   return `(async () => {
     try {
       ${FIELD_READBACK_SOURCE}
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      const yieldMacrotask = () => new Promise((resolve) => {
+        if (typeof MessageChannel === 'function') {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => {
+            try { ch.port1.close(); } catch {}
+            try { ch.port2.close(); } catch {}
+            resolve();
+          };
+          ch.port2.postMessage(0);
+        } else {
+          Promise.resolve().then(() => resolve());
+        }
+      });
+      if (${safeDelay} > 0 && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+        await new Promise((resolve) => setTimeout(resolve, ${safeDelay}));
+      } else {
+        await yieldMacrotask();
+        await yieldMacrotask();
+      }
       const result = fieldReadBack(activeEditable(), ${JSON.stringify(expectedText)}, ${clear ? 'true' : 'false'});
       return { ok: true, verified: result.verified, readBack: result.readBack, readBackTruncated: result.readBackTruncated };
     } catch (err) {
@@ -181,7 +317,12 @@ export function parseControlStateInput(value: unknown): boolean {
 }
 
 export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): string {
-  const reqJson = JSON.stringify(request);
+  const resolvedActionTimeoutMs = clampActionTimeoutMs(request.actionTimeoutMs);
+  const normalizedRequest: IsolatedExecutorRequest = {
+    ...request,
+    actionTimeoutMs: resolvedActionTimeoutMs,
+  };
+  const reqJson = JSON.stringify(normalizedRequest);
 
   // The body below is a template literal, so a bare backtick anywhere inside it - including inside a
   // comment - ends the string and turns the following JavaScript into TypeScript. Write markdown-style
@@ -189,13 +330,74 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
   return `(async () => {
     try {
       const req = ${reqJson};
+      const actionTimeoutMs = typeof req.actionTimeoutMs === 'number' && Number.isFinite(req.actionTimeoutMs)
+        ? Math.max(${MIN_ACTION_TIMEOUT_MS}, Math.min(${MAX_ACTION_TIMEOUT_MS}, Math.floor(req.actionTimeoutMs)))
+        : ${DEFAULT_ACTION_TIMEOUT_MS};
+      const tabArgs = typeof req.tabId === 'string' && req.tabId.trim() ? { tabId: req.tabId.trim() } : {};
+
+      function buildSnapshotNextCall(useDiff, note) {
+        return {
+          tool: 'anti.inspect.snapshot',
+          args: { ...tabArgs, ...(useDiff ? { diff: true } : {}), compact: true },
+          ...(note ? { note } : {}),
+        };
+      }
+
+      function buildOcclusionNextCall(summary) {
+        if (summary && summary.isModalLike) {
+          return {
+            tool: 'anti.agent.sequence',
+            args: { ...tabArgs, actions: [{ type: 'dismissModals' }] },
+            note: 'Dismiss the covering modal/overlay before retrying',
+          };
+        }
+        return {
+          tool: 'anti.agent.cursor.scroll',
+          args: { ...tabArgs, deltaY: -240 },
+          note: 'Scroll the target clear of the covering element before retrying',
+        };
+      }
+
+      function summarizeOccludingNode(node, relation) {
+        const selector = describeNode(node);
+        const tag = node && node.tagName ? String(node.tagName).toLowerCase() : 'unknown';
+        const id = node && node.id ? String(node.id) : '';
+        let role = '';
+        let ariaModal = false;
+        let cls = '';
+        let text = '';
+        try {
+          role = node && typeof node.getAttribute === 'function' ? String(node.getAttribute('role') || '').trim().toLowerCase() : '';
+          ariaModal = Boolean(node && typeof node.getAttribute === 'function' && node.getAttribute('aria-modal') === 'true');
+          cls = node ? (typeof node.className === 'string' ? node.className : (node.getAttribute ? String(node.getAttribute('class') || '') : '')) : '';
+          text = node ? String(node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80) : '';
+        } catch {}
+        const isModalLike = Boolean(
+          ariaModal ||
+          role === 'dialog' ||
+          role === 'alertdialog' ||
+          /\\b(modal|popup|overlay|backdrop|dialog|drawer|cookie|banner|paywall|lightbox)\\b/i.test(cls + ' ' + id)
+        );
+        return {
+          selector,
+          tag,
+          ...(id ? { id } : {}),
+          ...(role ? { role } : {}),
+          ...(text ? { text } : {}),
+          ...(relation ? { relation } : {}),
+          isModalLike,
+        };
+      }
 
       // 1. Guard against pre-action navigation / URL mutation
       if (typeof req.documentUrl === 'string' && req.documentUrl.trim() && window.location.href !== req.documentUrl.trim()) {
         return {
           ok: false,
           error: 'Document URL mutated before execution: expected "' + req.documentUrl + '", current "' + window.location.href + '"',
-          code: 'REF_DOCUMENT_MUTATED'
+          code: 'REF_DOCUMENT_MUTATED',
+          metadata: {
+            nextCall: buildSnapshotNextCall(false, 'Document URL changed; capture fresh refs on the current page'),
+          },
         };
       }
 
@@ -478,7 +680,11 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                   ok: false,
                   error: 'Semantic ref ' + (req.ref || '') + ' re-resolve by selector "' + fp.selector + '" matched ' + hits.length + ' elements; ' + snapHint,
                   code: 'REF_AMBIGUOUS',
-                  metadata: { matchCount: hits.length, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' },
+                  metadata: {
+                    matchCount: hits.length,
+                    recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                    nextCall: buildSnapshotNextCall(true, 'Refresh semantic refs after ambiguous selector match'),
+                  },
                 },
               };
             }
@@ -525,7 +731,11 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                 ok: false,
                 error: 'Semantic ref ' + (req.ref || '') + ' is ambiguous after re-resolve (' + candidates.length + ' matching elements); ' + snapHint,
                 code: 'REF_AMBIGUOUS',
-                metadata: { matchCount: candidates.length, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' },
+                metadata: {
+                  matchCount: candidates.length,
+                  recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                  nextCall: buildSnapshotNextCall(true, 'Refresh semantic refs after ambiguous re-resolve'),
+                },
               },
             };
           }
@@ -573,6 +783,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                     durationMs: searchRes.durationMs,
                     truncated: searchRes.truncated,
                     recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                    nextCall: buildSnapshotNextCall(true, 'Refresh semantic refs to disambiguate target'),
                   }
                 }
               };
@@ -590,6 +801,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                     durationMs: searchRes.durationMs,
                     truncated: searchRes.truncated,
                     recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                    nextCall: buildSnapshotNextCall(true, 'Refresh semantic refs after uniqueness search budget limit'),
                   }
                 }
               };
@@ -1178,15 +1390,18 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             // If another visible element sat above this editable target, verify whether it is a harmless field decorator/label or a blocking foreign overlay
             if (blockingForeignNode && !composedContains(candidate, blockingForeignNode) && !composedContains(blockingForeignNode, candidate) && !isFieldDecoratorFor(blockingForeignNode, candidate)) {
               const blockerDesc = describeNode(blockingForeignNode);
+              const occludedBy = summarizeOccludingNode(blockingForeignNode, 'foreign');
               const targetDesc = describeNode(candidate);
               return {
                 element: null,
                 failure: {
                   reason: 'covered-by',
                   obscuredBy: blockerDesc,
+                  occludedBy,
                   target: targetDesc,
                   error: 'Target ' + targetDesc + ' at (' + req.x + ', ' + req.y + ') is covered-by ' + blockerDesc + '; close or dismiss the covering overlay first, or address the field directly with ref, selector or locator',
                   recovery: 'Dismiss ' + blockerDesc + ' first, or pass ref/selector/locator for ' + targetDesc,
+                  nextCall: buildOcclusionNextCall(occludedBy),
                 },
               };
             }
@@ -1309,7 +1524,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             } else {
               resolve(finalRes.element && isTypingAction ? resolveTypingDelegation(finalRes.element) : finalRes.element);
             }
-          }, 1500);
+          }, actionTimeoutMs);
         });
 
         if (targetElement && typeof targetElement === 'object' && 'error' in targetElement && targetElement.error) {
@@ -1324,8 +1539,10 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               code: 'REF_NOT_FOUND',
               metadata: {
                 ref: req.ref,
+                actionTimeoutMs,
                 reResolveAttempted: true,
                 recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                nextCall: buildSnapshotNextCall(true, 'Refresh semantic refs after REF_NOT_FOUND'),
               },
             };
           }
@@ -1337,7 +1554,9 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             code: 'REF_NOT_FOUND',
             metadata: {
               ...(req.selector ? { selector: req.selector } : {}),
+              actionTimeoutMs,
               recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs or verify the selector',
+              nextCall: buildSnapshotNextCall(true, 'Inspect live elements to verify selector or capture fresh refs'),
             },
           };
         }
@@ -1356,6 +1575,12 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             error: 'Nothing editable has focus at (' + req.x + ', ' + req.y + '): click an input, textarea or contenteditable element first, or name the field with ref, selector or locator',
             recovery: 'Click an editable input/textarea/contenteditable element first, or pass ref, selector or locator',
           };
+          const fallbackNextCall = failure.nextCall || buildSnapshotNextCall(
+            failure.reason === 'hidden' || failure.reason === 'disabled',
+            failure.reason === 'covered-by'
+              ? 'Dismiss covering element or locate field directly'
+              : 'Inspect editable input/textarea/contenteditable refs before retrying'
+          );
           return {
             ok: false,
             error: failure.error,
@@ -1364,7 +1589,9 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               reason: failure.reason,
               ...(failure.target ? { target: failure.target } : {}),
               ...(failure.obscuredBy ? { obscuredBy: failure.obscuredBy } : {}),
+              ...(failure.occludedBy ? { occludedBy: failure.occludedBy } : {}),
               recovery: failure.recovery,
+              nextCall: fallbackNextCall,
             },
           };
         }
@@ -1379,16 +1606,40 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         return {
           ok: false,
           error: 'Document URL mutated immediately before event dispatch: expected "' + req.documentUrl + '", current "' + window.location.href + '"',
-          code: 'REF_DOCUMENT_MUTATED'
+          code: 'REF_DOCUMENT_MUTATED',
+          metadata: {
+            nextCall: buildSnapshotNextCall(false, 'Document URL changed; capture fresh refs on the current page'),
+          },
         };
       }
 
       if (req.action === 'probe' && req.controlState === true) {
         if (!targetElement) {
-          return { ok: false, error: 'Target element required for control state read', code: 'REF_NOT_FOUND' };
+          return {
+            ok: false,
+            error: 'Target element required for control state read',
+            code: 'REF_NOT_FOUND',
+            metadata: {
+              nextCall: buildSnapshotNextCall(true, 'Capture fresh refs before reading control state'),
+            },
+          };
         }
         return { ok: true, executed: false, metadata: { controlState: readControlState(targetElement) } };
       }
+
+      const yieldMacrotask = () => new Promise((resolve) => {
+        if (typeof MessageChannel === 'function') {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => {
+            try { ch.port1.close(); } catch {}
+            try { ch.port2.close(); } catch {}
+            resolve(undefined);
+          };
+          ch.port2.postMessage(0);
+        } else {
+          Promise.resolve().then(() => resolve(undefined));
+        }
+      });
 
       // 5. Actionability, Visibility Pre-flight, and Post-Scroll Rect Calculation
       let computedRect = undefined;
@@ -1412,6 +1663,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               reason: 'hidden',
               target: targetDesc,
               recovery: 'Reveal or open the container holding ' + targetDesc + ', or call anti.inspect.snapshot',
+              nextCall: buildSnapshotNextCall(true, 'Element is hidden; inspect live visible controls or open its container'),
             },
           };
         }
@@ -1426,6 +1678,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               reason: 'disabled',
               target: targetDesc,
               recovery: 'Enable ' + targetDesc + ' or satisfy prerequisite inputs before interacting',
+              nextCall: buildSnapshotNextCall(true, 'Control is disabled; inspect prerequisite fields first'),
             },
           };
         }
@@ -1441,6 +1694,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                 reason: typingDiag.reason,
                 target: describeNode(targetElement),
                 recovery: typingDiag.recovery,
+                nextCall: buildSnapshotNextCall(false, 'Target is ' + typingDiag.reason + '; inspect editable input refs'),
               },
             };
           }
@@ -1458,49 +1712,57 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         // settle barrier for visual parity lives in the capture path
         // (verification/capture-settle.ts), where a comparison actually needs it;
         // every agent action would otherwise pay that budget twice.
+        const isHiddenSurface = typeof document !== 'undefined' && document.visibilityState === 'hidden';
         if (!req.force) {
-          const infiniteMotion = hasRunningInfiniteAnimation(targetElement);
-          const tolerance = infiniteMotion ? 4 : 2;
-          const firstRect = targetElement.getBoundingClientRect();
-          let prevX = firstRect.x + firstRect.width / 2;
-          let prevY = firstRect.y + firstRect.height / 2;
-          let consecutiveZeroDelta = 0;
-          for (let frame = 0; frame < 5; frame++) {
-            const frameGate = Promise.withResolvers();
-            let rafFired = false;
-            // The gate resolves on whichever comes first: the compositor's frame, or a 50ms floor
-            // that stops a throttled surface from stalling the action (a 20fps minimum frame rate).
-            // Which one won is the signal below — a timer-sourced gate means the compositor produced
-            // no frame at all, so no later frame can describe motion either.
-            if (typeof requestAnimationFrame === 'function') {
-              requestAnimationFrame(() => {
-                rafFired = true;
-                frameGate.resolve(undefined);
-              });
-            }
-            const frameTimer = setTimeout(() => frameGate.resolve(undefined), 50);
-            await frameGate.promise;
-            clearTimeout(frameTimer);
-            if (!targetElement.isConnected) break;
-            if (!rafFired) {
-              // Surface is throttled (backgrounded or occluded): frame-based drift cannot be
-              // observed here, and paying the floor once per frame would cost more than the whole
-              // actionability budget. One timer-paced measurement is all this context can produce.
-              break;
-            }
-            const currentRect = targetElement.getBoundingClientRect();
-            const centerX = currentRect.x + currentRect.width / 2;
-            const centerY = currentRect.y + currentRect.height / 2;
-            const delta = Math.hypot(prevX - centerX, prevY - centerY);
-            prevX = centerX;
-            prevY = centerY;
-            if (delta <= tolerance) {
-              consecutiveZeroDelta++;
-              if (consecutiveZeroDelta >= 2) {
+          if (isHiddenSurface) {
+            // Hidden/background renderers produce no compositor frames and clamp renderer
+            // setTimeout() to 1 Hz (1000ms). Yield one unthrottled HTML macrotask instead of
+            // burning a throttled timer floor waiting for frames that cannot arrive.
+            await yieldMacrotask();
+          } else {
+            const infiniteMotion = hasRunningInfiniteAnimation(targetElement);
+            const tolerance = infiniteMotion ? 4 : 2;
+            const firstRect = targetElement.getBoundingClientRect();
+            let prevX = firstRect.x + firstRect.width / 2;
+            let prevY = firstRect.y + firstRect.height / 2;
+            let consecutiveZeroDelta = 0;
+            for (let frame = 0; frame < 5; frame++) {
+              const frameGate = Promise.withResolvers();
+              let rafFired = false;
+              // The gate resolves on whichever comes first: the compositor's frame, or a 50ms floor
+              // that stops a throttled surface from stalling the action (a 20fps minimum frame rate).
+              // Which one won is the signal below — a timer-sourced gate means the compositor produced
+              // no frame at all, so no later frame can describe motion either.
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                  rafFired = true;
+                  frameGate.resolve(undefined);
+                });
+              }
+              const frameTimer = setTimeout(() => frameGate.resolve(undefined), 50);
+              await frameGate.promise;
+              clearTimeout(frameTimer);
+              if (!targetElement.isConnected) break;
+              if (!rafFired) {
+                // Surface is throttled (backgrounded or occluded): frame-based drift cannot be
+                // observed here, and paying the floor once per frame would cost more than the whole
+                // actionability budget. One timer-paced measurement is all this context can produce.
                 break;
               }
-            } else {
-              consecutiveZeroDelta = 0;
+              const currentRect = targetElement.getBoundingClientRect();
+              const centerX = currentRect.x + currentRect.width / 2;
+              const centerY = currentRect.y + currentRect.height / 2;
+              const delta = Math.hypot(prevX - centerX, prevY - centerY);
+              prevX = centerX;
+              prevY = centerY;
+              if (delta <= tolerance) {
+                consecutiveZeroDelta++;
+                if (consecutiveZeroDelta >= 2) {
+                  break;
+                }
+              } else {
+                consecutiveZeroDelta = 0;
+              }
             }
           }
         }
@@ -1509,7 +1771,10 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           return {
             ok: false,
             error: 'Document URL mutated during animation stabilization wait: expected "' + req.documentUrl + '", current "' + window.location.href + '"',
-            code: 'REF_DOCUMENT_MUTATED'
+            code: 'REF_DOCUMENT_MUTATED',
+            metadata: {
+              nextCall: buildSnapshotNextCall(false, 'Document URL changed; capture fresh refs on the current page'),
+            },
           };
         }
 
@@ -1517,7 +1782,10 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           return {
             ok: false,
             error: 'Target element detached from DOM during animation stabilization wait',
-            code: 'REF_DETACHED'
+            code: 'REF_DETACHED',
+            metadata: {
+              nextCall: buildSnapshotNextCall(true, 'Target detached during stabilization; refresh semantic refs'),
+            },
           };
         }
 
@@ -1535,6 +1803,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               reason: diag.reason,
               target: describeNode(targetElement),
               recovery: diag.recovery,
+              nextCall: buildSnapshotNextCall(true, 'Target became non-actionable; inspect live controls before retrying'),
             },
           };
         }
@@ -1590,6 +1859,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               height: computedRect.height,
               target: describeNode(targetElement),
               recovery: 'Locate the visible label or wrapper (locator with role/name/text), or use set_control for a toggle',
+              nextCall: buildSnapshotNextCall(false, 'Target has zero size; inspect visible wrapping label or control ref'),
             },
           };
         }
@@ -1620,7 +1890,15 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             return {
               ok: false,
               error: 'Element is outside the viewport after scrolling it into view (rect ' + Math.round(computedRect.x) + ',' + Math.round(computedRect.y) + ' ' + Math.round(computedRect.width) + 'x' + Math.round(computedRect.height) + ' in a ' + (window.innerWidth || 0) + 'x' + (window.innerHeight || 0) + ' viewport); the page may still be scroll-locked',
-              code: 'ELEMENT_OUT_OF_VIEWPORT'
+              code: 'ELEMENT_OUT_OF_VIEWPORT',
+              metadata: {
+                target: describeNode(targetElement),
+                nextCall: {
+                  tool: 'anti.agent.cursor.scroll',
+                  args: { ...tabArgs, ...(req.selector ? { selector: req.selector } : { deltaY: 320 }) },
+                  note: 'Scroll the target into the viewport before retrying',
+                },
+              },
             };
           }
           let obstruction = null;
@@ -1778,6 +2056,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             try {
               receiverText = String(obstruction.receiver.node.textContent || '').trim().slice(0, 80);
             } catch {}
+            const occludedBy = summarizeOccludingNode(obstruction.receiver.node, obstruction.receiver.relation);
             return {
               ok: false,
               error: 'Target obscured by ' + describeNode(obstruction.receiver.node) + ' at every sampled point on ' + describeNode(targetElement) + '; refusing to dispatch input through a covering element. Repeating the same call fails the same way: address the control itself (locator {role, name} or a snapshot @ref) instead of a text node inside it, or close the covering layer first',
@@ -1787,8 +2066,10 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                 obscuredBy: describeNode(obstruction.receiver.node),
                 obscuredByRelation: obstruction.receiver.relation,
                 obscuredByText: receiverText,
+                occludedBy,
                 point: obstruction.point,
                 forceAvailable: true,
+                nextCall: buildOcclusionNextCall(occludedBy),
               },
             };
           }
@@ -2060,10 +2341,17 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         }
 
         targetElement.dispatchEvent(new Event('change', { bubbles: true, cancelable: false, composed: true }));
-        // The page gets one frame to revert the edit (a rich-text editor undoes DOM writes it did
-        // not make, from a mutation observer or the next task) before the field is read back. A
-        // longer fixed wait would land on every synthetic type and push it past its latency budget.
-        await new Promise((resolve) => setTimeout(resolve, 16));
+        // The page gets one turn to revert the edit (a rich-text editor undoes DOM writes it did
+        // not make, from a mutation observer or the next task) before the field is read back. On
+        // hidden tabs Chromium clamps setTimeout() to 1 Hz (1000ms), so yield two unthrottled
+        // MessageChannel macrotasks instead (which still flush microtasks, MutationObservers, and
+        // framework schedulers).
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          await yieldMacrotask();
+          await yieldMacrotask();
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
         const readBack = fieldReadBack(targetElement, textToInsert, Boolean(req.clear));
         return { ok: true, executed: true, executionTier: 'isolated_synthetic', rect: computedRect, verified: readBack.verified, ...(readBack.readBack !== undefined ? { readBack: readBack.readBack } : {}), ...(readBack.readBackTruncated ? { readBackTruncated: true } : {}) };
       } else if (req.action === 'hover' || req.action === 'move') {
@@ -2504,11 +2792,81 @@ export function parseLocatorResolution(raw: unknown): LocatorResolution {
     ...(obj.truncated === true ? { truncated: true } : {}),
   };
 }
-export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string, rootSelector?: string, viewportOnly?: boolean): string {
+export interface CollectorScriptOptions {
+  maxItems?: number;
+  forceFresh?: boolean;
+  cacheTtlMs?: number;
+  /**
+   * Opt-in reading of non-sensitive input/textarea/select values (`state.value`).
+   * Defaults to `false` so the default collector never emits any `.value` read and cannot leak passwords or secret fields.
+   */
+  includeValues?: boolean;
+}
+
+export function buildIsolatedCollectorScript(
+  nonce: string,
+  expectedUrl: string,
+  rootSelector?: string,
+  viewportOnly?: boolean,
+  options?: CollectorScriptOptions
+): string {
   const nonceJson = JSON.stringify(nonce);
   const expectedUrlJson = JSON.stringify(expectedUrl);
   const rootSelectorJson = JSON.stringify(rootSelector || '');
   const isVpOnly = viewportOnly === true;
+  const maxItemsVal =
+    typeof options?.maxItems === 'number' && Number.isFinite(options.maxItems) && options.maxItems >= 1
+      ? Math.min(150, Math.floor(options.maxItems))
+      : 150;
+  const forceFresh = options?.forceFresh === true;
+  const includeValues = options?.includeValues === true;
+  const cacheTtlMs =
+    typeof options?.cacheTtlMs === 'number' && Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs >= 0
+      ? Math.floor(options.cacheTtlMs)
+      : 350;
+
+  const secretAttrJson = JSON.stringify(SECRET_FIELD_ATTRIBUTE);
+  const optionalValueReadSnippet = includeValues
+    ? `
+        const normType = (inputType || '').toLowerCase();
+        const ac = (getAttr('autocomplete') || '').toLowerCase();
+        const fieldHint = (getAttr('name') || '') + ' ' + (el.id || '');
+        const isSensitive =
+          hasAttr(${secretAttrJson}) ||
+          normType === 'password' ||
+          normType === 'hidden' ||
+          normType === 'file' ||
+          ac.includes('password') ||
+          ac.includes('cc-') ||
+          ac.includes('one-time-code') ||
+          SENSITIVE_FIELD_RE.test(fieldHint);
+
+        if (!isSensitive) {
+          if (tag === 'select') {
+            const opt = el.selectedOptions && el.selectedOptions[0];
+            const selText = (opt && (opt.textContent || opt.value)) || el.value;
+            if (typeof selText === 'string' && selText.trim()) {
+              state.value = selText.trim().replace(/\\s+/g, ' ').slice(0, 48);
+              hasAny = true;
+            }
+          } else if (
+            (tag === 'input' &&
+              normType !== 'checkbox' &&
+              normType !== 'radio' &&
+              normType !== 'submit' &&
+              normType !== 'button' &&
+              normType !== 'reset' &&
+              normType !== 'image') ||
+            tag === 'textarea'
+          ) {
+            const rawVal = typeof el.value === 'string' ? el.value : '';
+            if (rawVal.trim()) {
+              state.value = rawVal.trim().replace(/\\s+/g, ' ').slice(0, 48);
+              hasAny = true;
+            }
+          }
+        }`
+    : '';
 
   return `(() => {
     try {
@@ -2519,7 +2877,14 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
       if (window.innerWidth === 0 || window.innerHeight === 0) {
         return { ok: false, error: 'Snapshot requires a non-zero layout viewport' };
       }
+      const MAX_ITEMS = ${maxItemsVal};
+      const FORCE_FRESH = ${forceFresh ? 'true' : 'false'};
+      const INCLUDE_VALUES = ${includeValues ? 'true' : 'false'};
+      const CACHE_TTL_MS = ${cacheTtlMs};
+      const MAX_DEPTH = 32;
+      const MAX_SCAN_CANDIDATES = 800;
       const vpHeight = window.innerHeight || 900;
+      const vpWidth = window.innerWidth || 1280;
 
       if (window.location.href !== expectedDocUrl) {
         return {
@@ -2529,9 +2894,61 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
         };
       }
 
-      const descriptors = [];
-      const MAX_ITEMS = 150;
-      const MAX_DEPTH = 32;
+      // Short-TTL in-world cache (350ms default), fail-closed: only active when MutationObserver tracks DOM mutations.
+      const nowMs = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+      const cacheKey = expectedDocUrl + '|' + targetRootSelector + '|' + (isViewportOnly ? '1' : '0') + '|' + (INCLUDE_VALUES ? '1' : '0') + '|' + MAX_ITEMS + '|' + (window.scrollX || 0) + ',' + (window.scrollY || 0) + '|' + vpWidth + 'x' + vpHeight;
+      let cacheState = null;
+      try {
+        const g = typeof globalThis !== 'undefined' ? globalThis : window;
+        if (g) {
+          cacheState = g.__antifanSnapCacheState || null;
+          if (!cacheState) {
+            cacheState = { mutRev: 0, observerActive: false, entry: null };
+            if (typeof MutationObserver === 'function' && document && document.documentElement) {
+              try {
+                const mo = new MutationObserver(() => { cacheState.mutRev++; });
+                mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+                if (typeof document.addEventListener === 'function') {
+                  const bump = () => { cacheState.mutRev++; };
+                  document.addEventListener('input', bump, { capture: true, passive: true });
+                  document.addEventListener('change', bump, { capture: true, passive: true });
+                }
+                cacheState.observerActive = true;
+              } catch {}
+            }
+            g.__antifanSnapCacheState = cacheState;
+          }
+          if (
+            !FORCE_FRESH &&
+            CACHE_TTL_MS > 0 &&
+            cacheState.observerActive &&
+            cacheState.entry &&
+            cacheState.entry.key === cacheKey &&
+            cacheState.entry.mutRev === cacheState.mutRev &&
+            (nowMs - cacheState.entry.ts) <= CACHE_TTL_MS
+          ) {
+            return {
+              ok: true,
+              nonce: expectedNonce,
+              documentUrl: window.location.href,
+              descriptors: cacheState.entry.descriptors,
+              opaqueFrames: cacheState.entry.opaqueFrames,
+              cacheHit: true
+            };
+          }
+        }
+      } catch {}
+
+      const HINT_ATTRS = ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label'];
+      const scopeStats = new Map();
+      function getScopeStats(scope) {
+        let st = scopeStats.get(scope);
+        if (!st) {
+          st = { ids: new Map(), attrs: new Map(), preseededIds: false };
+          scopeStats.set(scope, st);
+        }
+        return st;
+      }
 
       function getCleanLabel(el) {
         if (!el) return '';
@@ -2555,7 +2972,10 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
         if (title && title.trim()) return title.trim().slice(0, 60);
         const alt = getAttr('alt');
         if (alt && alt.trim()) return alt.trim().slice(0, 60);
-        const txt = el.innerText || el.textContent;
+        const isLeaf = typeof el.childElementCount === 'number'
+          ? el.childElementCount === 0
+          : (!el.children || el.children.length === 0);
+        const txt = isLeaf ? (el.textContent || el.innerText) : (el.innerText || el.textContent);
         if (txt && txt.trim()) {
           return txt.trim().replace(/\\s+/g, ' ').slice(0, 60);
         }
@@ -2592,151 +3012,58 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
         return undefined;
       }
 
-      function scanNode(node, currentPath, depth, frameOffsetX, frameOffsetY) {
-        if (!node || descriptors.length >= MAX_ITEMS || depth > MAX_DEPTH) return;
+      const SENSITIVE_FIELD_RE = /(?:^|[^a-z])(password|passwd|pwd|secret|otp|cvv|cvc|token)(?:$|[^a-z])/i;
+      function getElementState(el, tag, inputType) {
+        const getAttr = (name) => typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+        const hasAttr = (name) => typeof el.hasAttribute === 'function' ? el.hasAttribute(name) : false;
+        const state = {};
+        let hasAny = false;
 
-        const children = Array.from(node.children || []);
-        for (let i = 0; i < children.length; i++) {
-          if (descriptors.length >= MAX_ITEMS) break;
-          const child = children[i];
-          if (!child || !(child instanceof Element)) continue;
-
-          const tag = child.tagName.toLowerCase();
-          const step = { kind: 'dom', index: i, tag, id: child.id || undefined };
-          const stepPath = currentPath.concat([step]);
-
-          // Handle iframes
-          if (tag === 'iframe') {
-            try {
-              const contentDoc = child.contentDocument;
-              if (contentDoc) {
-                const ifrRect = child.getBoundingClientRect();
-                const ifrStep = { kind: 'iframe', index: i, tag: 'iframe', id: child.id || undefined };
-                scanNode(contentDoc, stepPath.concat([ifrStep]), depth + 1, frameOffsetX + ifrRect.left, frameOffsetY + ifrRect.top);
-              }
-            } catch {}
-            continue;
-          }
-
-          // Handle shadow roots
-          if (child.shadowRoot) {
-            try {
-              const shadowStep = { kind: 'shadow', index: i, tag };
-              scanNode(child.shadowRoot, stepPath.concat([shadowStep]), depth + 1, frameOffsetX, frameOffsetY);
-            } catch {}
-          }
-          const hasHiddenAttr = typeof child.hasAttribute === 'function' && child.hasAttribute('hidden');
-          const hasDisplayNone = child.style && (child.style.display === 'none' || child.style.visibility === 'hidden');
-          if (child.hidden || hasHiddenAttr || hasDisplayNone) continue;
-
-          const getAttr = (name) => typeof child.getAttribute === 'function' ? child.getAttribute(name) : null;
-          const hasAttr = (name) => typeof child.hasAttribute === 'function' ? child.hasAttribute(name) : false;
-
-          const role = getAttr('role') || '';
-          const ceAttr = getAttr('contenteditable');
-          const ceNorm = ceAttr !== null && ceAttr !== undefined ? String(ceAttr).trim().toLowerCase() : null;
-          const isChildContentEditable = child.isContentEditable === true || ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only';
-          const isInteractive = (
-            tag === 'button' ||
-            (tag === 'a' && hasAttr('href')) ||
-            tag === 'input' ||
-            tag === 'select' ||
-            tag === 'textarea' ||
-            tag === 'summary' ||
-            role === 'button' ||
-            role === 'link' ||
-            role === 'checkbox' ||
-            role === 'radio' ||
-            role === 'tab' ||
-            role === 'menuitem' ||
-            role === 'textbox' ||
-            role === 'searchbox' ||
-            role === 'combobox' ||
-            isChildContentEditable ||
-            hasAttr('onclick') ||
-            (hasAttr('tabindex') && getAttr('tabindex') !== '-1')
-          );
-
-          if (isInteractive) {
-            const rect = child.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) {
-              const style = window.getComputedStyle ? window.getComputedStyle(child) : null;
-              if (style && (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0)) {
-                continue;
-              }
-              const isStickyOrFixed = style && (style.position === 'fixed' || style.position === 'sticky');
-              if (isViewportOnly && !isStickyOrFixed && !targetRootSelector) {
-                if (rect.bottom < -200 || rect.top > vpHeight * 1.5) {
-                  continue;
-                }
-              }
-              const globalRect = {
-                x: rect.x + frameOffsetX,
-                y: rect.y + frameOffsetY,
-                width: rect.width,
-                height: rect.height,
-                centerX: rect.x + frameOffsetX + rect.width / 2,
-                centerY: rect.y + frameOffsetY + rect.height / 2
-              };
-
-              const label = getCleanLabel(child);
-              const metadata = getStorefrontMetadata(child);
-              const classHint = typeof child.className === 'string' && child.className.trim() ? child.className.trim().slice(0, 50) : undefined;
-              let stableSelector = undefined;
-              try {
-                const scope = typeof child.getRootNode === 'function' && child.getRootNode() && child.getRootNode().nodeType === 11 ? child.getRootNode() : document;
-                const esc = (v) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(String(v)) : String(v).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
-                const isUniqueSel = (sel) => {
-                  try {
-                    const hits = scope.querySelectorAll ? scope.querySelectorAll(sel) : [];
-                    return hits.length === 1 && hits[0] === child;
-                  } catch { return false; }
-                };
-                if (child.id) {
-                  const byId = '#' + esc(child.id);
-                  if (byId.length <= 200 && isUniqueSel(byId)) stableSelector = byId;
-                }
-                if (!stableSelector) {
-                  const hintAttrs = ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label'];
-                  for (let h = 0; h < hintAttrs.length; h++) {
-                    const val = getAttr(hintAttrs[h]);
-                    if (val && val.length < 120) {
-                      const sel = tag + '[' + hintAttrs[h] + '="' + val.replace(/["\\\\]/g, '\\\\$&') + '"]';
-                      if (sel.length <= 200 && isUniqueSel(sel)) {
-                        stableSelector = sel;
-                        break;
-                      }
-                    }
-                  }
-                }
-              } catch {}
-
-              descriptors.push({
-                path: stepPath,
-                fingerprint: {
-                  tag,
-                  role: role || undefined,
-                  id: child.id || undefined,
-                  name: getAttr('name') || undefined,
-                  type: getAttr('type') || undefined,
-                  classHint,
-                  selector: stableSelector
-                },
-                rect: globalRect,
-                label,
-                role: role || (isChildContentEditable ? 'textbox' : tag),
-                type: getAttr('type') || undefined,
-                id: child.id || undefined,
-                metadata
-              });
-            }
-          }
-          // Scan child subtree
-          if (child.children && child.children.length > 0 && !child.shadowRoot) {
-            scanNode(child, stepPath, depth + 1, frameOffsetX, frameOffsetY);
-          }
+        const ariaChecked = getAttr('aria-checked');
+        if (ariaChecked === 'true') {
+          state.checked = true;
+          hasAny = true;
+        } else if (ariaChecked !== 'false' && tag === 'input' && (inputType === 'checkbox' || inputType === 'radio') && el.checked === true) {
+          state.checked = true;
+          hasAny = true;
         }
+
+        if (el.disabled === true || hasAttr('disabled') || getAttr('aria-disabled') === 'true') {
+          state.disabled = true;
+          hasAny = true;
+        }
+
+        const ariaExpanded = getAttr('aria-expanded');
+        if (ariaExpanded === 'true') {
+          state.expanded = true;
+          hasAny = true;
+        } else if (ariaExpanded === 'false') {
+          state.expanded = false;
+          hasAny = true;
+        } else if (tag === 'summary' && el.parentElement && el.parentElement.tagName && el.parentElement.tagName.toLowerCase() === 'details') {
+          state.expanded = el.parentElement.open === true || (typeof el.parentElement.hasAttribute === 'function' && el.parentElement.hasAttribute('open'));
+          hasAny = true;
+        }
+
+        if (getAttr('aria-selected') === 'true' || el.selected === true) {
+          state.selected = true;
+          hasAny = true;
+        }
+
+        if (el.readOnly === true || hasAttr('readonly') || getAttr('aria-readonly') === 'true') {
+          state.readonly = true;
+          hasAny = true;
+        }
+
+        if (el.required === true || hasAttr('required') || getAttr('aria-required') === 'true') {
+          state.required = true;
+          hasAny = true;
+        }
+${optionalValueReadSnippet}
+
+        return hasAny ? state : undefined;
       }
+
       const startNode = targetRootSelector ? document.querySelector(targetRootSelector) : document;
       if (!startNode) {
         return {
@@ -2745,6 +3072,23 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
           code: 'SELECTOR_NOT_FOUND'
         };
       }
+
+      // If scanning a scoped subtree, pre-seed document ID counts in a single O(N) pass (1 querySelectorAll max, not 900x)
+      const rootScope = (startNode !== document && typeof startNode.getRootNode === 'function' && startNode.getRootNode() && startNode.getRootNode().nodeType === 11)
+        ? startNode.getRootNode()
+        : document;
+      if (startNode !== document && typeof rootScope.querySelectorAll === 'function') {
+        try {
+          const st = getScopeStats(rootScope);
+          const allIds = rootScope.querySelectorAll('[id]');
+          for (let k = 0; k < allIds.length; k++) {
+            const elId = allIds[k] && allIds[k].id;
+            if (elId) st.ids.set(elId, (st.ids.get(elId) || 0) + 1);
+          }
+          st.preseededIds = true;
+        } catch {}
+      }
+
       // Paths are walked from the document by every resolver, so a scoped scan starts from the
       // root's own path: document > ... > root (through a shadow root when the root lives in one).
       const rootPath = [];
@@ -2764,22 +3108,254 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
           }
         }
       }
-      scanNode(startNode, rootPath, 0, 0, 0);
-      const vpWidth = window.innerWidth || 1280;
-      descriptors.sort((a, b) => {
-        const aInVp = a.rect.centerY >= 0 && a.rect.centerY <= vpHeight && a.rect.centerX >= 0 && a.rect.centerX <= vpWidth;
-        const bInVp = b.rect.centerY >= 0 && b.rect.centerY <= vpHeight && b.rect.centerX >= 0 && b.rect.centerX <= vpWidth;
+
+      // PHASE 1: Pure DOM walk — collect interactive candidates and build O(1) id/attr frequency Maps.
+      // Zero getBoundingClientRect / getComputedStyle / innerText / querySelectorAll per interactive node!
+      const candidates = [];
+      const opaqueFrames = [];
+      function scanNode(node, currentPath, depth, frameOffsetX, frameOffsetY, scope) {
+        if (!node || depth > MAX_DEPTH) return;
+        const st = getScopeStats(scope);
+        const children = node.children;
+        if (!children || !children.length) return;
+
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (!child || !(child instanceof Element)) continue;
+
+          const tag = child.tagName.toLowerCase();
+          const childId = child.id || '';
+
+          if (childId && !st.preseededIds) {
+            st.ids.set(childId, (st.ids.get(childId) || 0) + 1);
+          }
+
+          const getAttr = (name) => typeof child.getAttribute === 'function' ? child.getAttribute(name) : null;
+          const hasAttr = (name) => typeof child.hasAttribute === 'function' ? child.hasAttribute(name) : false;
+
+          for (let h = 0; h < HINT_ATTRS.length; h++) {
+            const hv = getAttr(HINT_ATTRS[h]);
+            if (hv && hv.length < 120) {
+              const ak = tag + '\\0' + HINT_ATTRS[h] + '\\0' + hv;
+              st.attrs.set(ak, (st.attrs.get(ak) || 0) + 1);
+            }
+          }
+
+          const step = { kind: 'dom', index: i, tag, id: childId || undefined };
+          const stepPath = currentPath.concat([step]);
+
+          // Handle iframes
+          if (tag === 'iframe') {
+            let contentDoc;
+            try { contentDoc = child.contentDocument; } catch { /* opaque origin */ }
+            if (contentDoc) {
+              const ifrRect = child.getBoundingClientRect();
+              const ifrStep = { kind: 'iframe', index: i, tag: 'iframe', id: childId || undefined };
+              scanNode(contentDoc, stepPath.concat([ifrStep]), depth + 1, frameOffsetX + ifrRect.left, frameOffsetY + ifrRect.top, contentDoc);
+            } else if (opaqueFrames.length < 32) {
+              let origin = 'opaque';
+              try {
+                const src = new URL(child.src, window.location.href);
+                if (src.protocol === 'https:' || src.protocol === 'http:') origin = src.origin;
+              } catch { /* omit malformed or private URLs */ }
+              opaqueFrames.push(origin);
+            }
+            continue;
+          }
+
+          // Handle shadow roots
+          if (child.shadowRoot) {
+            try {
+              const shadowStep = { kind: 'shadow', index: i, tag };
+              scanNode(child.shadowRoot, stepPath.concat([shadowStep]), depth + 1, frameOffsetX, frameOffsetY, child.shadowRoot);
+            } catch {}
+          }
+
+          const hasHiddenAttr = hasAttr('hidden');
+          const hasDisplayNone = child.style && (child.style.display === 'none' || child.style.visibility === 'hidden');
+          if (child.hidden || hasHiddenAttr || hasDisplayNone) continue;
+
+          if (candidates.length < MAX_SCAN_CANDIDATES) {
+            const role = getAttr('role') || '';
+            const ceAttr = getAttr('contenteditable');
+            const ceNorm = ceAttr !== null && ceAttr !== undefined ? String(ceAttr).trim().toLowerCase() : null;
+            const isChildContentEditable = child.isContentEditable === true || ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only';
+            const isInteractive = (
+              tag === 'button' ||
+              (tag === 'a' && hasAttr('href')) ||
+              tag === 'input' ||
+              tag === 'select' ||
+              tag === 'textarea' ||
+              tag === 'summary' ||
+              role === 'button' ||
+              role === 'link' ||
+              role === 'checkbox' ||
+              role === 'radio' ||
+              role === 'tab' ||
+              role === 'menuitem' ||
+              role === 'textbox' ||
+              role === 'searchbox' ||
+              role === 'combobox' ||
+              isChildContentEditable ||
+              hasAttr('onclick') ||
+              (hasAttr('tabindex') && getAttr('tabindex') !== '-1')
+            );
+
+            if (isInteractive) {
+              candidates.push({
+                el: child,
+                tag,
+                role,
+                isChildContentEditable,
+                stepPath,
+                frameOffsetX,
+                frameOffsetY,
+                scope
+              });
+            }
+          }
+
+          // Scan child subtree
+          if (child.children && child.children.length > 0 && !child.shadowRoot) {
+            scanNode(child, stepPath, depth + 1, frameOffsetX, frameOffsetY, scope);
+          }
+        }
+      }
+
+      scanNode(startNode, rootPath, 0, 0, 0, rootScope);
+
+      // PHASE 2a: Batch geometry read (single contiguous layout read pass)
+      const rectVisible = [];
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        const rect = c.el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          c.rect = rect;
+          rectVisible.push(c);
+        }
+      }
+
+      // PHASE 2b: Batch computed style read + visibility & viewport filtering
+      const hasGetComputedStyle = typeof window.getComputedStyle === 'function';
+      const visible = [];
+      for (let i = 0; i < rectVisible.length; i++) {
+        const c = rectVisible[i];
+        const style = hasGetComputedStyle ? window.getComputedStyle(c.el) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0)) {
+          continue;
+        }
+        const isStickyOrFixed = style && (style.position === 'fixed' || style.position === 'sticky');
+        if (isViewportOnly && !isStickyOrFixed && !targetRootSelector) {
+          if (c.rect.bottom < -200 || c.rect.top > vpHeight * 1.5) {
+            continue;
+          }
+        }
+        const r = c.rect;
+        c.globalRect = {
+          x: r.x + c.frameOffsetX,
+          y: r.y + c.frameOffsetY,
+          width: r.width,
+          height: r.height,
+          centerX: r.x + c.frameOffsetX + r.width / 2,
+          centerY: r.y + c.frameOffsetY + r.height / 2
+        };
+        visible.push(c);
+      }
+
+      // Sort by viewport priority BEFORE label/metadata/state extraction so off-cap nodes cost zero extra work
+      visible.sort((a, b) => {
+        const aInVp = a.globalRect.centerY >= 0 && a.globalRect.centerY <= vpHeight && a.globalRect.centerX >= 0 && a.globalRect.centerX <= vpWidth;
+        const bInVp = b.globalRect.centerY >= 0 && b.globalRect.centerY <= vpHeight && b.globalRect.centerX >= 0 && b.globalRect.centerX <= vpWidth;
         if (aInVp && !bInVp) return -1;
         if (!aInVp && bInVp) return 1;
-        return (a.rect.y - b.rect.y);
+        return a.globalRect.y - b.globalRect.y;
       });
-      let finalDescriptors = descriptors.slice(0, MAX_ITEMS);
+
+      const capped = visible.slice(0, MAX_ITEMS);
+      const escCss = (v) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(String(v))
+        : String(v).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+
+      // PHASE 3: Assemble final <= MAX_ITEMS descriptors with O(1) uniqueness checks & compact states
+      const descriptors = [];
+      for (let i = 0; i < capped.length; i++) {
+        const c = capped[i];
+        const child = c.el;
+        const tag = c.tag;
+        const role = c.role;
+        const getAttr = (name) => typeof child.getAttribute === 'function' ? child.getAttribute(name) : null;
+        const inputType = getAttr('type') || undefined;
+        const childId = child.id || undefined;
+
+        const label = getCleanLabel(child);
+        const metadata = getStorefrontMetadata(child);
+        const state = getElementState(child, tag, inputType);
+        const classHint = typeof child.className === 'string' && child.className.trim() ? child.className.trim().slice(0, 50) : undefined;
+
+        let stableSelector = undefined;
+        try {
+          const st = scopeStats.get(c.scope);
+          if (childId && st && st.ids.get(childId) === 1) {
+            const byId = '#' + escCss(childId);
+            if (byId.length <= 200) stableSelector = byId;
+          }
+          if (!stableSelector && st) {
+            for (let h = 0; h < HINT_ATTRS.length; h++) {
+              const attrName = HINT_ATTRS[h];
+              const val = getAttr(attrName);
+              if (val && val.length < 120) {
+                const ak = tag + '\\0' + attrName + '\\0' + val;
+                if (st.attrs.get(ak) === 1) {
+                  const sel = tag + '[' + attrName + '="' + val.replace(/["\\\\]/g, '\\\\$&') + '"]';
+                  if (sel.length <= 200) {
+                    stableSelector = sel;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        } catch {}
+
+        const desc = {
+          path: c.stepPath,
+          fingerprint: {
+            tag,
+            role: role || undefined,
+            id: childId,
+            name: getAttr('name') || undefined,
+            type: inputType,
+            classHint,
+            selector: stableSelector
+          },
+          rect: c.globalRect,
+          label,
+          role: role || (c.isChildContentEditable ? 'textbox' : tag),
+          type: inputType,
+          id: childId,
+          metadata
+        };
+        if (state) desc.state = state;
+        descriptors.push(desc);
+      }
+
+      let finalDescriptors = descriptors;
       let payloadJson = JSON.stringify(finalDescriptors);
       while (finalDescriptors.length > 20 && payloadJson.length > 120000) {
         finalDescriptors = finalDescriptors.slice(0, Math.floor(finalDescriptors.length * 0.8));
         payloadJson = JSON.stringify(finalDescriptors);
       }
+
+      if (cacheState && cacheState.observerActive && CACHE_TTL_MS > 0) {
+        cacheState.entry = {
+          key: cacheKey,
+          ts: nowMs,
+          mutRev: cacheState.mutRev,
           opaqueFrames,
+          descriptors: finalDescriptors
+        };
+      }
+
       return {
         ok: true,
         nonce: expectedNonce,

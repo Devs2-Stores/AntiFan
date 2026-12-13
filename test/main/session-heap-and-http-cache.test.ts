@@ -8,8 +8,7 @@ import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
 import { InvocationLedger } from '../../src/main/session/invocation-ledger';
 import {
   DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES,
-  PERSONAL_OWNER_PARTITION,
-  trimOversizedNonPersonalHttpCaches,
+  trimOversizedHttpCaches,
 } from '../../src/main/browser/browser-session-partition';
 import {
   issueRuntimeLease,
@@ -22,7 +21,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-describe('Session heap eviction and non-personal HTTP cache trimming', () => {
+describe('Session heap eviction and HTTP cache trimming', () => {
   it('clears invocationNonces and fires onAttachmentDisposed on revoke and expiry', async () => {
     const dir = makeTempDir('antifan-nonce-evict-');
     const registry = new AttachmentRegistry(undefined, dir);
@@ -128,9 +127,9 @@ describe('Session heap eviction and non-personal HTTP cache trimming', () => {
     }
   });
 
-  it('trimOversizedNonPersonalHttpCaches calls clearCache only above threshold and never touches For Me or storage data', async () => {
+  it('trimOversizedHttpCaches calls clearCache only above threshold and never calls clearStorageData', async () => {
     const calls: Array<{ partition: string; method: string }> = [];
-    const makeSession = (partition: string, cacheSize: number, personalPath = false): Session => ({
+    const makeSession = (partition: string, cacheSize: number): Session => ({
       getCacheSize: async () => {
         calls.push({ partition, method: 'getCacheSize' });
         return cacheSize;
@@ -141,31 +140,52 @@ describe('Session heap eviction and non-personal HTTP cache trimming', () => {
       clearStorageData: async () => {
         calls.push({ partition, method: 'clearStorageData' });
       },
-      ...(personalPath ? { getStoragePath: () => 'C:\\Users\\Admin\\AppData\\Local\\AntiFan\\Partitions\\for-me-owner' } : {}),
     } as unknown as Session);
 
     const sessions = new Map<string, Session>([
       ['persist:profile-heavy', makeSession('persist:profile-heavy', DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES + 1024)],
       ['persist:profile-light', makeSession('persist:profile-light', 1024)],
-      [PERSONAL_OWNER_PARTITION, makeSession(PERSONAL_OWNER_PARTITION, DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES * 4)],
-      ['persist:alias-to-personal', makeSession('persist:alias-to-personal', DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES * 4, true)],
     ]);
 
-    const res = await trimOversizedNonPersonalHttpCaches({
+    const res = await trimOversizedHttpCaches({
       partitions: Array.from(sessions.keys()),
-      resolveSession: (p) => sessions.get(p),
+      resolveSession: (p: string) => sessions.get(p),
     });
 
     assert.deepEqual(res, {
       scannedPartitions: 2,
       trimmedPartitions: 1,
-      skippedPersonalPartitions: 2,
     });
     assert.deepEqual(
       calls.filter((c) => c.method === 'clearCache').map((c) => c.partition),
       ['persist:profile-heavy'],
     );
     assert.equal(calls.some((c) => c.method === 'clearStorageData'), false);
-    assert.equal(calls.some((c) => c.partition === PERSONAL_OWNER_PARTITION || c.partition === 'persist:alias-to-personal'), false);
+  });
+
+  it('trimOversizedHttpCaches bounds concurrent getCacheSize scans', async () => {
+    let active = 0;
+    let peak = 0;
+    const partitions = Array.from({ length: 10 }, (_, idx) => `persist:p-${idx}`);
+    const makeSession = (): Session => ({
+      getCacheSize: async () => {
+        active += 1;
+        if (active > peak) peak = active;
+        await new Promise((r) => setTimeout(r, 15));
+        active -= 1;
+        return 1024;
+      },
+      clearCache: async () => {},
+    } as unknown as Session);
+    const map = new Map(partitions.map((p) => [p, makeSession()]));
+
+    const res = await trimOversizedHttpCaches({
+      partitions,
+      concurrency: 3,
+      resolveSession: (p) => map.get(p),
+    });
+
+    assert.deepEqual(res, { scannedPartitions: 10, trimmedPartitions: 0 });
+    assert.ok(peak >= 2 && peak <= 3, `expected bounded concurrency 2..3, got peak=${peak}`);
   });
 });

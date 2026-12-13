@@ -5,7 +5,7 @@ import { CapabilityError } from '../../shared/control-plane-contracts';
 import type { CapabilityCatalogue } from './capability-catalogue';
 import type { BrowserControlPort } from './browser-control-port';
 import type { ProjectListQuery } from '../project/project-routing';
-import { createForMeLockedError, isPersonalOwnerPath } from '../security/personal-owner-lock';
+import { createLegacyPrivateLockedError, isLegacyPrivatePath } from '../security/legacy-private-partition-guard';
 // Circular edge (browser-capabilities registers this module): resolved lazily inside the registration body.
 import * as browserCaps from './browser-capabilities';
 
@@ -75,8 +75,8 @@ export function registerProjectCapabilities(
     },
     execute: (params: Record<string, unknown> | undefined) => {
       const parsed = parseProjectListQuery(params);
-      if (parsed.workspacePath && isPersonalOwnerPath(parsed.workspacePath)) {
-        throw createForMeLockedError('Project "For Me" is locked for owner use only.', { requiresOwnerUiApproval: false });
+      if (parsed.workspacePath && isLegacyPrivatePath(parsed.workspacePath)) {
+        throw createLegacyPrivateLockedError('Legacy private storage path (AntiFan/for-me, Partitions/for-me-owner) is locked.', { requiresOwnerUiApproval: false });
       }
       return browser.listProjects(parsed);
     },

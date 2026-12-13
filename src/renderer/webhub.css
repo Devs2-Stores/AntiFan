@@ -1,0 +1,208 @@
+:root {
+  color-scheme: dark;
+  --bg: #080c14;
+  --bar: #0b111b;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fg: #e2e8f0;
+  --muted: #94a3b8;
+  --faint: #64748b;
+  --accent: #38bdf8;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 12px/1.45 'Segoe UI', system-ui, sans-serif;
+}
+
+body { display: flex; }
+
+#hubSidebar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 min(var(--hub-width, clamp(144px, 17vw, 176px)), 45vw);
+  min-width: 0;
+  padding: 4px 10px 6px 6px;
+  gap: 4px;
+  background: var(--bar);
+  border-right: 1px solid var(--border);
+}
+
+#hubSidebar header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#hubToggle {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+#hubToggle:hover { background: rgba(255, 255, 255, 0.07); color: var(--fg); }
+#hubToggle:focus-visible { background: var(--accent); color: var(--bg); }
+#hubToggle[aria-expanded='false'] svg { transform: scaleX(-1); }
+
+#hubProjects:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 6px;
+}
+
+#hubSidebar:has(#hubProjects[hidden]) {
+  flex-basis: 32px;
+  padding-inline: 0;
+  align-items: center;
+}
+
+#hubSidebar:has(#hubProjects[hidden]) label,
+#hubProjects[hidden] + #hubResizer { display: none; }
+
+#hubResizer {
+  position: absolute;
+  inset: 0 -1px 0 auto;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+#hubResizer::after {
+  content: '';
+  position: absolute;
+  top: calc(50% - 16px);
+  left: 4px;
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--faint);
+}
+
+#hubResizer:is(:hover, :focus-visible, .is-dragging)::after { background: var(--accent); }
+body:has(#hubResizer.is-dragging) { cursor: col-resize; user-select: none; }
+
+#hubSidebar label {
+  padding-left: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#hubFilter {
+  width: 100%;
+  flex: 0 0 26px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+#hubFilter::placeholder { color: var(--muted); }
+
+#hubFilter:focus-visible { border-color: var(--accent); }
+
+#hubList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--faint) transparent;
+  overflow-y: auto;
+}
+
+#hubList li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--fg);
+}
+
+#hubList li:hover { background: rgba(255, 255, 255, 0.07); }
+#hubList li[aria-selected='true'] { color: #f0f9ff; background: rgba(56, 189, 248, 0.16); }
+
+#hubFilter:focus-visible + #hubList li.is-active {
+  border: 1px solid var(--accent);
+  padding-inline: 5px;
+}
+
+#hubList li .hub-option-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#hubList li .hub-option-count {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+#hubList li .hub-option-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #334155;
+}
+
+#hubList li .hub-option-dot.is-live { background: var(--accent); }
+
+.hub-nomatch { margin: 8px; color: var(--muted); text-align: center; }
+
+/* --- page area --------------------------------------------------------------------------- */
+#hubContent { position: relative; flex: 1; min-width: 0; }
+
+#hubSlot { position: absolute; inset: 0; }
+
+#hubSlot[hidden] { display: none; }
+
+.hub-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 24px;
+  text-align: center;
+  color: var(--faint);
+}
+
+.hub-empty[hidden] { display: none; }
+
+.hub-empty-title { margin: 6px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+
+.hub-empty-text { margin: 0; max-width: 420px; font-size: 12px; color: var(--muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

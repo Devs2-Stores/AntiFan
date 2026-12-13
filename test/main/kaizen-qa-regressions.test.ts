@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { JSDOM } from 'jsdom';
 import { buildDomQuietScript, DEFAULT_DOM_QUIET_IGNORE } from '../../src/main/verification/capture-settle';
 import { computeOrigin, classifyDiagnostics } from '../../src/main/qa/diagnostics-filter';
-import { resolveTabOwnershipFromHost } from '../../src/main/security/personal-owner-lock';
+import { resolveTabOwnershipFromHost } from '../../src/main/security/tab-authority';
 import { BrokenAssetScanner } from '../../src/main/qa/scanners/broken-asset-scanner';
 import { classifyHomeSection, evaluateHomeStructure, HOME_STRUCTURE_RULES, type ClassifiedHomeSection } from '../../src/main/qa/probes/home-structure-rules';
 import { runPdpContract } from '../../src/main/qa/probes/pdp-contract';
@@ -62,13 +62,19 @@ describe('AntiFan QA Kaizen regressions (Batch A-D)', () => {
     assert.strictEqual(classified.warnings.length, 1);
   });
 
-  it('REL-12 / AF-LIVE-04: resolveTabOwnershipFromHost returns undefined for dead/unlisted tabId on personal host', () => {
-    const res = resolveTabOwnershipFromHost('dead-tab-999', {
-      isPersonalOwnerHost: () => true,
-      getTabList: () => [{ id: 'live-tab-1', projectId: 'for-me' }],
-      isPersonalOwnerTab: () => false,
+  it('REL-12 / AF-LIVE-04: resolveTabOwnershipFromHost never invents ownership for an unlisted tabId', () => {
+    const unlisted = resolveTabOwnershipFromHost('dead-tab-999', {
+      getTabList: () => [{ id: 'live-tab-1', projectId: 'proj-live' }],
     });
-    assert.strictEqual(res, undefined, 'dead tabId not in host tab list must not be labeled personalOwnerOnly');
+    assert.strictEqual(unlisted?.canonicalTabId, 'dead-tab-999');
+    assert.strictEqual(unlisted?.projectId, undefined, 'unlisted tabId must not inherit any project');
+
+    const listed = resolveTabOwnershipFromHost('live-tab-1', {
+      getTabList: () => [{ id: 'live-tab-1', projectId: 'proj-live' }],
+    });
+    assert.strictEqual(listed?.projectId, 'proj-live');
+
+    assert.strictEqual(resolveTabOwnershipFromHost('live-tab-1', undefined), undefined);
   });
 
   it('INT-05: BrokenAssetScanner strips query string for type detection and deduplicates protocol-relative URLs', () => {

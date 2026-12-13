@@ -516,10 +516,35 @@ describe('state matrix settle', () => {
     const dom = new JSDOM('<!doctype html><html><body><button data-antifan-sm-trigger="0">Open</button><div data-antifan-sm-panel="0" style="display:none"></div></body></html>', { runScripts: 'outside-only' });
     dom.window.document.getAnimations = () => [];
     const started = Date.now();
-    const res = await dom.window.eval(buildAdaptiveSettleScript(140, 500, { index: 0, kind: 'modal', want: 'open', requireDialogReady: true })) as { settled: boolean; earlyExit: boolean };
+    const res = await dom.window.eval(buildAdaptiveSettleScript(140, 500, { index: 0, kind: 'modal', want: 'open', requireDialogReady: true })) as { settled: boolean; ready?: boolean; earlyExit: boolean };
     assert.strictEqual(res.settled, true);
+    assert.strictEqual(res.ready, false);
     assert.strictEqual(res.earlyExit, false);
     assert.ok(Date.now() - started >= 120, `expected full settle wait, returned in ${Date.now() - started}ms`);
+  });
+
+  it('runStateMatrix does not double-wait via fallback settle when adaptive settle finishes without the panel opening', async () => {
+    const waits: number[] = [];
+    const { deps } = fakeDeps((script) => {
+      if (isDiscover(script)) {
+        return { ok: true, viewport: { width: 1280, height: 800 }, triggers: [{ index: 0, trigger: 'button.broken', panel: '#broken', kind: 'modal', label: 'Broken', closeSelector: null }], skipped: [] };
+      }
+      if (script.includes('const SETTLE_MS =')) {
+        return { settled: true, ready: false, earlyExit: false, waited: 0, elapsedMs: 140 };
+      }
+      if (isMeasureOpen(script)) {
+        return { opened: false, rect: null, effectiveOpacity: 0, visibility: 'hidden', pointerEvents: 'none', withinViewport: false, clippedByAncestor: false, occluded: false, overflowingChildren: [], scrollLocked: false, focusInside: false, closeControl: null, backdropPoint: null };
+      }
+      if (script.includes('restored')) {
+        return { restored: true };
+      }
+      return { ok: true };
+    });
+    deps.wait = async (ms: number) => { waits.push(ms); };
+    const res = await runStateMatrix(deps, { settleMs: 140, gradeVisualQuality: false });
+    assert.strictEqual(res.triggers[0]?.status, 'FAIL');
+    assert.ok(res.triggers[0]?.failures.some((f) => f.code === 'OVERLAY_NOT_OPENED'));
+    assert.strictEqual(waits.includes(140), false, `must not run duplicate fallback settleMs wait; waits=${JSON.stringify(waits)}`);
   });
 });
 

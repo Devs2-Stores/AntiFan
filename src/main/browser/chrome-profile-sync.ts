@@ -595,7 +595,6 @@ export class ChromeProfileSyncManager {
     profileId: string,
     profilePath: string,
     targetSession: Electron.Session,
-    options?: { allowPersonalOwnerTarget?: boolean },
   ): Promise<{ count: number; message: string }> {
     if (await this.isChromeRunning()) {
       return { count: 0, message: 'Chrome đang chạy — app không đụng profile đang mở. Hãy đóng hẳn Chrome rồi đồng bộ lại.' };
@@ -643,9 +642,7 @@ export class ChromeProfileSyncManager {
       if (!reachable) {
         return { count: 0, message: 'Chrome headless CDP không phản hồi (hết thời gian chờ).' };
       }
-      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir, {
-        allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
-      });
+      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir);
       if (!res.success) {
         // A zero-cookie answer is the signature of a profile that cannot be read
         // from outside the browser, not of a failed transfer: a real Chrome
@@ -696,7 +693,7 @@ export class ChromeProfileSyncManager {
   public async syncProfile(
     profileId = 'Default',
     targetSession?: Electron.Session,
-    options?: { allowPersonalOwnerTarget?: boolean; preserveGlobalActiveProfile?: boolean },
+    options?: { preserveGlobalActiveProfile?: boolean },
   ): Promise<{
     success: boolean;
     cookiesCount: number;
@@ -715,16 +712,16 @@ export class ChromeProfileSyncManager {
     // 1. Bookmarks — read-only import from Chrome's Bookmarks JSON
     const bookmarks = this.getChromeBookmarks(profileId);
 
-    // 2. Enforce personal-owner partition guard BEFORE mutating global activeProfileId
+    // 2. Enforce legacy private partition guard BEFORE mutating global activeProfileId
     if (targetSession && targetSession.cookies) {
-      const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
-      if (isPersonalOwnerSession(targetSession) && options?.allowPersonalOwnerTarget !== true) {
+      const { isLegacyPrivateSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
+      if (isLegacyPrivateSession(targetSession)) {
         return {
           success: false,
           cookiesCount: 0,
           bookmarksCount: bookmarks.length,
           hasLiveCookies: false,
-          message: 'FOR_ME_LOCKED: Chrome profile sync cannot write into owner personal partition persist:for-me-owner.',
+          message: 'FOR_ME_LOCKED: Chrome profile sync cannot write into legacy private partition persist:for-me-owner.',
         };
       }
     }
@@ -738,9 +735,7 @@ export class ChromeProfileSyncManager {
     let cdpNote = '';
     if (targetSession && targetSession.cookies) {
       try {
-        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession, {
-          allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
-        });
+        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession);
         if (cdp.count > 0) {
           try {
             const liveCookies = await targetSession.cookies.get({});

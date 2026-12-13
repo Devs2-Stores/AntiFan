@@ -762,10 +762,11 @@ describe('Renderer group header: reachable and operable from the keyboard', () =
     assert.strictEqual(header.getAttribute('aria-current'), null, 'the section must stay unselected');
 
     // The same key aimed at the header itself does pick it — the guard is about the
-    // target, not the key. Picking a project opens its Web Hub; its tab is one click away.
+    // target, not the key. Picking a project with terminals switches straight to its terminal.
     header.dispatch('keydown', { key: 'Enter', target: header });
     await flush();
-    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true, 'Enter on the header opens the section\'s Web Hub');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), false, 'Enter on a project with terminals stays terminal-first');
+    assert.strictEqual(harness.getActiveId(), 'r2', 'Enter on the header activates the section\'s terminal');
     assert.deepStrictEqual(stripIds(harness), ['r2'], 'the section\'s terminal is in the strip');
   });
 });

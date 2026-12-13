@@ -33,8 +33,6 @@ export interface MediaIdleFacts {
   agentPlane: boolean;
   /** A page vetoed unloading (dirty form); never touch it. */
   unloadVetoed: boolean;
-  /** Tab or host belongs to the personal owner ("For Me"); never freeze or pause media. */
-  personalOwner?: boolean;
 }
 
 export type MediaIdleDecision =
@@ -42,7 +40,6 @@ export type MediaIdleDecision =
   | { pause: false; reason: MediaIdleRefusal };
 
 export type MediaIdleRefusal =
-  | 'personal-owner'
   | 'window-in-use'
   | 'agent-plane'
   | 'unload-veto'
@@ -53,12 +50,10 @@ export type MediaIdleRefusal =
 /**
  * Whether the tab's media and animations should be frozen at this sweep.
  *
- * A personal-owner ("For Me") tab, a focused window, and an agent-driven tab are never touched:
- * those are the cases where pausing would break personal playback or work in progress. Everything
- * else waits out the idle floor.
+ * A focused window, an agent-driven tab and audible playback are never touched: those are the cases
+ * where pausing would break playback or work in progress. Everything else waits out the idle floor.
  */
 export function shouldPauseIdleMedia(facts: MediaIdleFacts): MediaIdleDecision {
-  if (facts.personalOwner) return { pause: false, reason: 'personal-owner' };
   if (facts.agentPlane) return { pause: false, reason: 'agent-plane' };
   if (facts.unloadVetoed) return { pause: false, reason: 'unload-veto' };
   if (facts.windowVisibleAndFocused) return { pause: false, reason: 'window-in-use' };

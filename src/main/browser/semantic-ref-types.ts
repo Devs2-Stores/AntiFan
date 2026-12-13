@@ -9,9 +9,49 @@ import { CapabilityError, type CapabilityErrorCode } from '../../shared/control-
 export const ISOLATED_AGENT_WORLD_ID = 1004;
 export const MAX_SNAPSHOT_DESCRIPTORS = 150;
 export const MAX_LABEL_LENGTH = 60;
+export const MAX_STATE_VALUE_LENGTH = 48;
 export const MAX_TOTAL_SERIALIZED_BYTES = 512 * 1024; // 512 KB
 export const MAX_TRAVERSAL_DEPTH = 32;
+export const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 350;
 export type TraversalStepKind = 'dom' | 'shadow' | 'iframe';
+
+export interface ElementStateInfo {
+  checked?: boolean;
+  disabled?: boolean;
+  expanded?: boolean;
+  selected?: boolean;
+  readonly?: boolean;
+  required?: boolean;
+  /** Current value for non-sensitive controls; never populated for password or sensitive inputs. */
+  value?: string;
+}
+
+export interface SnapshotFormatOptions {
+  /** Group repetitive sibling/section nodes while keeping every real @eN ref directly actionable. */
+  compact?: boolean;
+  /** Emit only additions (+), changes (~), and removals (-) relative to the previous snapshot. */
+  diff?: boolean;
+  /** Maximum number of items to include in the formatted output. */
+  maxItems?: number;
+}
+
+export interface SnapshotDiffSummary {
+  diffBase: 'previous' | 'none';
+  baseSnapshotId?: string;
+  added: number;
+  changed: number;
+  removed: number;
+  unchanged: number;
+  totalCurrent: number;
+}
+
+export interface SnapshotTransformResult {
+  formattedText: string;
+  diffSummary?: SnapshotDiffSummary;
+  compacted?: boolean;
+  totalCount: number;
+  emittedCount: number;
+}
 
 export interface TraversalStep {
   kind: TraversalStepKind;
@@ -56,6 +96,7 @@ export interface RawElementDescriptor {
   type?: string;
   id?: string;
   metadata?: StorefrontMetadata;
+  state?: ElementStateInfo;
 }
 
 export interface SemanticElementDescriptor extends RawElementDescriptor {
@@ -76,6 +117,7 @@ export interface SemanticSnapshotRecord {
   sequence: number;
   nonce: string;
   createdAt: number;
+  mutationRevision?: number;
   descriptors: Map<string, SemanticElementDescriptor>;
   formattedText: string;
 }
@@ -182,62 +224,582 @@ export function parseSemanticRefIndex(ref: string): number {
   return parseInt(ref.slice(2), 10);
 }
 
+const DOM_WRAP_ESCAPE_RE = /]]>|<\/storefront_untrusted_dom>|\[(?:SYSTEM|DEVELOPER|INSTRUCTION)\]/gi;
+const PROMPT_INJECTION_RE = /(?:<\/storefront_untrusted_dom>|\[(?:SYSTEM|DEVELOPER|INSTRUCTION)\])/gi;
+const CONTROL_OR_WS_RUN_RE = /[\x00-\x1F\x7F\s]+/g;
+const ESCAPE_QUOTE_SLASH_RE = /[\\"]/g;
+const NEEDS_LABEL_CLEAN_RE = /[\x00-\x1F\x7F<\[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]|\s{2}|^\s|\s$/;
+const NEEDS_META_SANITIZE_RE = /[\x00-\x1F\x7F"\\<\[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]|\s{2}|^\s|\s$/;
+const SENSITIVE_FIELD_RE = /(?:^|[^a-z])(password|passwd|pwd|secret|otp|cvv|cvc|token)(?:$|[^a-z])/i;
+
+export function isSensitiveInputHint(type?: string, name?: string, id?: string): boolean {
+  const normType = type ? type.toLowerCase().trim() : '';
+  if (normType === 'password' || normType === 'hidden' || normType === 'file') return true;
+  if (name && SENSITIVE_FIELD_RE.test(name)) return true;
+  if (id && SENSITIVE_FIELD_RE.test(id)) return true;
+  return false;
+}
+
 export function sanitizeDomTextForPrompt(text: string): string {
-  const safeText = (text || '')
-    .replace(/]]>/g, ']]]]><![CDATA[>')
-    .replace(/<\/storefront_untrusted_dom>/gi, '')
-    .replace(/\[(SYSTEM|DEVELOPER|INSTRUCTION)\]/gi, '');
+  if (!text) return '<storefront_untrusted_dom><![CDATA[]]></storefront_untrusted_dom>';
+  const safeText = text.replace(DOM_WRAP_ESCAPE_RE, (m) => (m === ']]>' ? ']]]]><![CDATA[>' : ''));
   return `<storefront_untrusted_dom><![CDATA[${safeText}]]></storefront_untrusted_dom>`;
 }
 
 export function sanitizeLabel(rawLabel: string | undefined | null): string {
   if (!rawLabel) return '';
-  return String(rawLabel)
-    .replace(/[\r\n\t\x00-\x1F\x7F]+/g, ' ')
-    .replace(/<\/storefront_untrusted_dom>/gi, '')
-    .replace(/\[(SYSTEM|DEVELOPER|INSTRUCTION)\]/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_LABEL_LENGTH);
+  let str = typeof rawLabel === 'string' ? rawLabel : String(rawLabel);
+  if (!NEEDS_LABEL_CLEAN_RE.test(str)) {
+    return str.length <= MAX_LABEL_LENGTH ? str : str.slice(0, MAX_LABEL_LENGTH);
+  }
+  if (str.indexOf('<') !== -1 || str.indexOf('[') !== -1) {
+    str = str.replace(PROMPT_INJECTION_RE, '');
+  }
+  str = str.replace(CONTROL_OR_WS_RUN_RE, ' ').trim();
+  return str.length <= MAX_LABEL_LENGTH ? str : str.slice(0, MAX_LABEL_LENGTH);
+}
+
+function sanitizeStateValue(rawValue: string | undefined | null): string {
+  if (!rawValue) return '';
+  let str = typeof rawValue === 'string' ? rawValue : String(rawValue);
+  if (!NEEDS_LABEL_CLEAN_RE.test(str)) {
+    return str.length <= MAX_STATE_VALUE_LENGTH ? str : str.slice(0, MAX_STATE_VALUE_LENGTH);
+  }
+  if (str.indexOf('<') !== -1 || str.indexOf('[') !== -1) {
+    str = str.replace(PROMPT_INJECTION_RE, '');
+  }
+  str = str.replace(CONTROL_OR_WS_RUN_RE, ' ').trim();
+  return str.length <= MAX_STATE_VALUE_LENGTH ? str : str.slice(0, MAX_STATE_VALUE_LENGTH);
 }
 
 function escapeSnapshotMetaString(value: string | undefined | null): string {
   if (!value) return '';
-  return String(value)
-    .replace(/[\r\n\t\x00-\x1F\x7F]+/g, ' ')
-    .replace(/<\/storefront_untrusted_dom>/gi, '')
-    .replace(/\[(SYSTEM|DEVELOPER|INSTRUCTION)\]/gi, '')
-    .replace(/\s+/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .trim();
-}
-
-export function formatSemanticSnapshotPrompt(descriptors: SemanticElementDescriptor[]): string {
-  const rawFormatted = formatSemanticSnapshot(descriptors);
-  return sanitizeDomTextForPrompt(rawFormatted);
-}
-export function formatSemanticSnapshot(descriptors: SemanticElementDescriptor[]): string {
-  const lines: string[] = [];
-  for (const desc of descriptors) {
-    const rolePart = desc.role + (desc.type ? ':' + desc.type : '');
-    const safeLabel = escapeSnapshotMetaString(desc.label);
-    const labelPart = safeLabel ? `"${safeLabel}"` : '';
-    let line = `${desc.ref} [${rolePart}] ${labelPart}`.trim();
-
-    const meta: string[] = [];
-    if (desc.id) meta.push(`id: "${escapeSnapshotMetaString(desc.id)}"`);
-    if (desc.metadata?.sectionId) meta.push(`section: "${escapeSnapshotMetaString(desc.metadata.sectionId)}"`);
-    if (desc.metadata?.productId) meta.push(`product: "${escapeSnapshotMetaString(desc.metadata.productId)}"`);
-    if (desc.metadata?.blockId) meta.push(`block: "${escapeSnapshotMetaString(desc.metadata.blockId)}"`);
-    if (desc.metadata?.framePath) meta.push(`frame: "${escapeSnapshotMetaString(desc.metadata.framePath)}"`);
-
-    if (meta.length > 0) {
-      line += ` (${meta.join(', ')})`;
-    }
-    lines.push(line);
+  let str = typeof value === 'string' ? value : String(value);
+  if (!NEEDS_META_SANITIZE_RE.test(str)) return str;
+  if (str.indexOf('<') !== -1 || str.indexOf('[') !== -1) {
+    str = str.replace(PROMPT_INJECTION_RE, '');
   }
+  str = str.replace(CONTROL_OR_WS_RUN_RE, ' ').trim();
+  if (str.indexOf('\\') !== -1 || str.indexOf('"') !== -1) {
+    str = str.replace(ESCAPE_QUOTE_SLASH_RE, (ch) => (ch === '\\' ? '\\\\' : '\\"'));
+  }
+  return str;
+}
+
+export function formatElementState(state: ElementStateInfo | undefined): string {
+  if (!state) return '';
+  let out = '';
+  if (state.checked === true) out += 'checked';
+  if (state.disabled === true) out += (out ? ', ' : '') + 'disabled';
+  if (state.expanded === true) out += (out ? ', ' : '') + 'expanded';
+  else if (state.expanded === false) out += (out ? ', ' : '') + 'collapsed';
+  if (state.selected === true) out += (out ? ', ' : '') + 'selected';
+  if (state.readonly === true) out += (out ? ', ' : '') + 'readonly';
+  if (state.required === true) out += (out ? ', ' : '') + 'required';
+  if (typeof state.value === 'string' && state.value.length > 0) {
+    const safeVal = escapeSnapshotMetaString(state.value);
+    if (safeVal) out += (out ? ', ' : '') + `val="${safeVal}"`;
+  }
+  return out ? `[${out}]` : '';
+}
+
+function formatDescriptorLine(desc: SemanticElementDescriptor): string {
+  const rolePart = desc.type ? `${desc.role}:${desc.type}` : desc.role;
+  const safeLabel = desc.label ? escapeSnapshotMetaString(desc.label) : '';
+  let line = safeLabel ? `${desc.ref} [${rolePart}] "${safeLabel}"` : `${desc.ref} [${rolePart}]`;
+
+  const md = desc.metadata;
+  if (desc.id || md) {
+    let metaStr = '';
+    if (desc.id) metaStr = `id: "${escapeSnapshotMetaString(desc.id)}"`;
+    if (md) {
+      if (md.sectionId) metaStr += (metaStr ? ', ' : '') + `section: "${escapeSnapshotMetaString(md.sectionId)}"`;
+      if (md.productId) metaStr += (metaStr ? ', ' : '') + `product: "${escapeSnapshotMetaString(md.productId)}"`;
+      if (md.blockId) metaStr += (metaStr ? ', ' : '') + `block: "${escapeSnapshotMetaString(md.blockId)}"`;
+      if (md.framePath) metaStr += (metaStr ? ', ' : '') + `frame: "${escapeSnapshotMetaString(md.framePath)}"`;
+    }
+    if (metaStr) line += ` (${metaStr})`;
+  }
+
+  const stateStr = formatElementState(desc.state);
+  if (stateStr) line += ` ${stateStr}`;
+
+  return line;
+}
+
+function clampMaxItems(maxItems: number | undefined): number | undefined {
+  if (typeof maxItems !== 'number' || !Number.isFinite(maxItems)) return undefined;
+  const floored = Math.floor(maxItems);
+  if (floored < 1) return 1;
+  return floored;
+}
+
+/**
+ * Compact Playwright-MCP-style formatter:
+ * - Groups elements by sectionId (emitting section header once instead of repeating section/block/id boilerplate)
+ * - Collapses identical (role, label, state) siblings onto a single line while preserving every real @eN ref
+ * - Packs distinct-label siblings of the same role in a section onto concise pipe-delimited lines
+ */
+function formatCompactSnapshot(descriptors: SemanticElementDescriptor[]): string {
+  if (descriptors.length === 0) return '';
+
+  const sectionOrder: string[] = [];
+  const bySection = new Map<string, SemanticElementDescriptor[]>();
+  for (let i = 0; i < descriptors.length; i++) {
+    const desc = descriptors[i]!;
+    const secKey = desc.metadata?.sectionId ? escapeSnapshotMetaString(desc.metadata.sectionId) : '';
+    let bucket = bySection.get(secKey);
+    if (!bucket) {
+      bucket = [];
+      bySection.set(secKey, bucket);
+      sectionOrder.push(secKey);
+    }
+    bucket.push(desc);
+  }
+
+  const lines: string[] = [];
+  const hasMultipleSections = sectionOrder.length > 1 || (sectionOrder.length === 1 && sectionOrder[0] !== '');
+
+  for (let s = 0; s < sectionOrder.length; s++) {
+    const secKey = sectionOrder[s]!;
+    const items = bySection.get(secKey)!;
+    if (hasMultipleSections && secKey) {
+      lines.push(`# section "${secKey}" (${items.length})`);
+    }
+
+    // Group by rolePart preserving first-seen order within section
+    const roleOrder: string[] = [];
+    const byRole = new Map<string, SemanticElementDescriptor[]>();
+    for (let i = 0; i < items.length; i++) {
+      const desc = items[i]!;
+      const rolePart = desc.type ? `${desc.role}:${desc.type}` : desc.role;
+      let roleList = byRole.get(rolePart);
+      if (!roleList) {
+        roleList = [];
+        byRole.set(rolePart, roleList);
+        roleOrder.push(rolePart);
+      }
+      roleList.push(desc);
+    }
+
+    for (let r = 0; r < roleOrder.length; r++) {
+      const rolePart = roleOrder[r]!;
+      const roleItems = byRole.get(rolePart)!;
+
+      // Sub-group identical (label, state, frame) within the same (section, role)
+      const COMPACT_LABEL_MAX = 44;
+      const dupOrder: string[] = [];
+      const dupGroups = new Map<string, { label: string; stateStr: string; frameStr: string; refs: string[] }>();
+      for (let i = 0; i < roleItems.length; i++) {
+        const d = roleItems[i]!;
+        let safeLabel = d.label ? escapeSnapshotMetaString(d.label) : '';
+        if (safeLabel.length > COMPACT_LABEL_MAX) {
+          // Avoid splitting an escape sequence like \" or \\
+          let cut = COMPACT_LABEL_MAX - 1;
+          if (safeLabel.charCodeAt(cut - 1) === 92) cut--;
+          safeLabel = safeLabel.slice(0, cut).trimEnd() + '...';
+        }
+        const stateStr = formatElementState(d.state);
+        const frameStr = d.metadata?.framePath ? escapeSnapshotMetaString(d.metadata.framePath) : '';
+        const dupKey = `${safeLabel}\0${stateStr}\0${frameStr}`;
+        let g = dupGroups.get(dupKey);
+        if (!g) {
+          g = { label: safeLabel, stateStr, frameStr, refs: [] };
+          dupGroups.set(dupKey, g);
+          dupOrder.push(dupKey);
+        }
+        g.refs.push(d.ref);
+      }
+
+      // Emit collapsed duplicate groups first, and pack singleton items of same role concisely
+      const singletons: string[] = [];
+      for (let k = 0; k < dupOrder.length; k++) {
+        const g = dupGroups.get(dupOrder[k]!)!;
+        const suffix = (g.frameStr ? ` (frame: "${g.frameStr}")` : '') + (g.stateStr ? ` ${g.stateStr}` : '');
+        const labelPart = g.label ? ` "${g.label}"` : '';
+        if (g.refs.length >= 2) {
+          lines.push(`[${rolePart}]${labelPart}${suffix} x${g.refs.length}: ${g.refs.join(',')}`);
+        } else {
+          singletons.push(`${g.refs[0]}${labelPart}${suffix}`);
+        }
+      }
+
+      if (singletons.length === 1) {
+        lines.push(`[${rolePart}] ${singletons[0]}`);
+      } else if (singletons.length > 1) {
+        // Pack up to 4 singletons per line to remain scannable and token-dense
+        const CHUNK = 4;
+        for (let c = 0; c < singletons.length; c += CHUNK) {
+          lines.push(`[${rolePart}] ${singletons.slice(c, c + CHUNK).join(' | ')}`);
+        }
+      }
+    }
+  }
+
   return lines.join('\n');
+}
+
+function buildElementIdentityKey(desc: Pick<SemanticElementDescriptor, 'fingerprint' | 'id' | 'path' | 'role' | 'type' | 'metadata' | 'label'>): string {
+  const sel = desc.fingerprint?.selector;
+  if (sel) return `sel:${sel}`;
+  if (desc.id) return `id:${desc.id}|${desc.role}|${desc.type || ''}`;
+  if (Array.isArray(desc.path) && desc.path.length > 0) {
+    let p = '';
+    for (let i = 0; i < desc.path.length; i++) {
+      const s = desc.path[i]!;
+      p += (i > 0 ? '/' : '') + s.kind[0] + s.index + (s.tag ? ':' + s.tag : '') + (s.id ? '#' + s.id : '');
+    }
+    return `path:${p}|${desc.role}|${desc.type || ''}`;
+  }
+  const md = desc.metadata;
+  return `meta:${md?.sectionId || ''}|${md?.productId || ''}|${md?.blockId || ''}|${md?.framePath || ''}|${desc.role}|${desc.type || ''}|${desc.label}`;
+}
+
+function indexDescriptorsByIdentity(descriptors: SemanticElementDescriptor[]): Map<string, SemanticElementDescriptor> {
+  const out = new Map<string, SemanticElementDescriptor>();
+  const seenCounts = new Map<string, number>();
+  for (let i = 0; i < descriptors.length; i++) {
+    const desc = descriptors[i]!;
+    const base = buildElementIdentityKey(desc);
+    const n = seenCounts.get(base) || 0;
+    seenCounts.set(base, n + 1);
+    const uniqueKey = n === 0 ? base : `${base}#${n}`;
+    out.set(uniqueKey, desc);
+  }
+  return out;
+}
+
+export function formatSemanticSnapshot(
+  descriptors: SemanticElementDescriptor[],
+  options?: SnapshotFormatOptions
+): string {
+  const cap = clampMaxItems(options?.maxItems);
+  const sliced = cap !== undefined && descriptors.length > cap ? descriptors.slice(0, cap) : descriptors;
+  const hiddenCount = descriptors.length - sliced.length;
+
+  let body: string;
+  if (options?.compact === true) {
+    body = formatCompactSnapshot(sliced);
+  } else {
+    const len = sliced.length;
+    const lines = new Array<string>(len);
+    for (let i = 0; i < len; i++) {
+      lines[i] = formatDescriptorLine(sliced[i]!);
+    }
+    body = lines.join('\n');
+  }
+
+  if (hiddenCount > 0) {
+    const footer = `... (+${hiddenCount} more elements; pass maxItems or selector to inspect)`;
+    return body ? `${body}\n${footer}` : footer;
+  }
+  return body;
+}
+
+export function formatSemanticSnapshotPrompt(
+  descriptors: SemanticElementDescriptor[],
+  options?: SnapshotFormatOptions
+): string {
+  const rawFormatted = formatSemanticSnapshot(descriptors, options);
+  return sanitizeDomTextForPrompt(rawFormatted || '[No interactive elements found]');
+}
+
+export function formatSemanticSnapshotDiff(
+  currentDescriptors: SemanticElementDescriptor[],
+  previousDescriptors: SemanticElementDescriptor[] | null | undefined,
+  options?: SnapshotFormatOptions & { baseSnapshotId?: string }
+): { rawText: string; summary: SnapshotDiffSummary } {
+  const totalCurrent = currentDescriptors.length;
+  if (!previousDescriptors || previousDescriptors.length === 0) {
+    const fallbackText = formatSemanticSnapshot(currentDescriptors, {
+      compact: options?.compact,
+      maxItems: options?.maxItems,
+    });
+    const header = `[diff: base=none, ${totalCurrent} elements]`;
+    const rawText = fallbackText ? `${header}\n${fallbackText}` : header;
+    return {
+      rawText,
+      summary: {
+        diffBase: 'none',
+        added: totalCurrent,
+        changed: 0,
+        removed: 0,
+        unchanged: 0,
+        totalCurrent,
+      },
+    };
+  }
+
+  const prevMap = indexDescriptorsByIdentity(previousDescriptors);
+  const currMap = indexDescriptorsByIdentity(currentDescriptors);
+
+  const addedDescs: SemanticElementDescriptor[] = [];
+  const changedEntries: Array<{ curr: SemanticElementDescriptor; prev: SemanticElementDescriptor }> = [];
+  const removedDescs: SemanticElementDescriptor[] = [];
+  let unchanged = 0;
+
+  for (const [key, curr] of currMap.entries()) {
+    const prev = prevMap.get(key);
+    if (!prev) {
+      addedDescs.push(curr);
+    } else if (
+      prev.label === curr.label &&
+      prev.role === curr.role &&
+      prev.type === curr.type &&
+      formatElementState(prev.state) === formatElementState(curr.state)
+    ) {
+      unchanged++;
+    } else {
+      changedEntries.push({ curr, prev });
+    }
+  }
+
+  for (const [key, prev] of prevMap.entries()) {
+    if (!currMap.has(key)) {
+      removedDescs.push(prev);
+    }
+  }
+
+  const added = addedDescs.length;
+  const changed = changedEntries.length;
+  const removed = removedDescs.length;
+  const summary: SnapshotDiffSummary = {
+    diffBase: 'previous',
+    ...(options?.baseSnapshotId ? { baseSnapshotId: options.baseSnapshotId } : {}),
+    added,
+    changed,
+    removed,
+    unchanged,
+    totalCurrent,
+  };
+
+  if (added === 0 && changed === 0 && removed === 0) {
+    const header = `[diff: no changes (=${unchanged} unchanged)]`;
+    return { rawText: header, summary };
+  }
+
+  const cap = clampMaxItems(options?.maxItems);
+  const diffLines: string[] = [];
+  const header = `[diff: +${added} ~${changed} -${removed}, =${unchanged} unchanged]`;
+  diffLines.push(header);
+
+  let emitted = 0;
+  let omitted = 0;
+
+  const formatCompactLine = (desc: SemanticElementDescriptor): string => {
+    const rolePart = desc.type ? `${desc.role}:${desc.type}` : desc.role;
+    const safeLabel = desc.label ? escapeSnapshotMetaString(desc.label) : '';
+    const stateStr = formatElementState(desc.state);
+    const secStr = desc.metadata?.sectionId ? ` (section: "${escapeSnapshotMetaString(desc.metadata.sectionId)}")` : '';
+    return `${desc.ref} [${rolePart}]${safeLabel ? ` "${safeLabel}"` : ''}${secStr}${stateStr ? ` ${stateStr}` : ''}`;
+  };
+
+  for (let i = 0; i < addedDescs.length; i++) {
+    if (cap !== undefined && emitted >= cap) {
+      omitted++;
+      continue;
+    }
+    const d = addedDescs[i]!;
+    diffLines.push(`+ ${options?.compact ? formatCompactLine(d) : formatDescriptorLine(d)}`);
+    emitted++;
+  }
+
+  for (let i = 0; i < changedEntries.length; i++) {
+    if (cap !== undefined && emitted >= cap) {
+      omitted++;
+      continue;
+    }
+    const { curr } = changedEntries[i]!;
+    diffLines.push(`~ ${options?.compact ? formatCompactLine(curr) : formatDescriptorLine(curr)}`);
+    emitted++;
+  }
+
+  for (let i = 0; i < removedDescs.length; i++) {
+    if (cap !== undefined && emitted >= cap) {
+      omitted++;
+      continue;
+    }
+    const prev = removedDescs[i]!;
+    const rolePart = prev.type ? `${prev.role}:${prev.type}` : prev.role;
+    const safeLabel = prev.label ? escapeSnapshotMetaString(prev.label) : '';
+    diffLines.push(`- [${rolePart}]${safeLabel ? ` "${safeLabel}"` : ''} (was ${prev.ref})`);
+    emitted++;
+  }
+
+  if (omitted > 0) {
+    diffLines.push(`... (+${omitted} more diff entries; pass maxItems to view more)`);
+  }
+
+  return { rawText: diffLines.join('\n'), summary };
+}
+
+export function formatSemanticSnapshotDiffPrompt(
+  currentDescriptors: SemanticElementDescriptor[],
+  previousDescriptors: SemanticElementDescriptor[] | null | undefined,
+  options?: SnapshotFormatOptions & { baseSnapshotId?: string }
+): { formattedText: string; summary: SnapshotDiffSummary } {
+  const { rawText, summary } = formatSemanticSnapshotDiff(currentDescriptors, previousDescriptors, options);
+  return { formattedText: sanitizeDomTextForPrompt(rawText), summary };
+}
+
+const UNWRAP_CDATA_RE = /^<storefront_untrusted_dom><!\[CDATA\[([\s\S]*)\]\]><\/storefront_untrusted_dom>$/;
+const SNAPSHOT_LINE_RE = /^(@e[1-9]\d*) \[([^:\]]+)(?::([^\]]+))?\](?: "((?:[^"\\]|\\.)*)")?(?: \(([^)]*)\))?(?: \[([^\]]*)\])?$/;
+
+function unescapeMeta(value: string): string {
+  return value.replace(/\\(["\\])/g, '$1');
+}
+
+function parseStateTokenString(raw: string): ElementStateInfo | undefined {
+  if (!raw) return undefined;
+  const state: ElementStateInfo = {};
+  let hasAny = false;
+  const valMatch = raw.match(/(?:^|,\s*)val="((?:[^"\\]|\\.)*)"/);
+  if (valMatch) {
+    state.value = unescapeMeta(valMatch[1] || '');
+    hasAny = true;
+  }
+  const stripped = valMatch ? raw.replace(valMatch[0], '') : raw;
+  for (const part of stripped.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === 'checked') { state.checked = true; hasAny = true; }
+    else if (token === 'disabled') { state.disabled = true; hasAny = true; }
+    else if (token === 'expanded') { state.expanded = true; hasAny = true; }
+    else if (token === 'collapsed') { state.expanded = false; hasAny = true; }
+    else if (token === 'selected') { state.selected = true; hasAny = true; }
+    else if (token === 'readonly') { state.readonly = true; hasAny = true; }
+    else if (token === 'required') { state.required = true; hasAny = true; }
+  }
+  return hasAny ? state : undefined;
+}
+
+/**
+ * Parses a canonical prompt-wrapped (or raw) snapshot string back into lightweight descriptors
+ * for downstream diff/compact/maxItems transformation without altering registry state.
+ */
+export function parseFormattedSnapshot(snapshotText: string): SemanticElementDescriptor[] {
+  if (!snapshotText || snapshotText.startsWith('[Semantic Snapshot Error:')) return [];
+  const match = snapshotText.match(UNWRAP_CDATA_RE);
+  const inner = match ? (match[1] || '').replace(/]]]]><!\[CDATA\[>/g, ']]>') : snapshotText;
+  if (!inner.trim()) return [];
+  const lines = inner.split('\n');
+  const out: SemanticElementDescriptor[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const m = line.match(SNAPSHOT_LINE_RE);
+    if (!m) continue;
+    const ref = m[1]!;
+    const role = m[2]!;
+    const type = m[3] || undefined;
+    const label = m[4] ? unescapeMeta(m[4]) : '';
+    const metaRaw = m[5] || '';
+    const stateRaw = m[6] || '';
+
+    let id: string | undefined;
+    let sectionId: string | undefined;
+    let productId: string | undefined;
+    let blockId: string | undefined;
+    let framePath: string | undefined;
+
+    if (metaRaw) {
+      const pairRe = /(id|section|product|block|frame): "((?:[^"\\]|\\.)*)"/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = pairRe.exec(metaRaw)) !== null) {
+        const k = pm[1];
+        const v = unescapeMeta(pm[2] || '');
+        if (k === 'id') id = v;
+        else if (k === 'section') sectionId = v;
+        else if (k === 'product') productId = v;
+        else if (k === 'block') blockId = v;
+        else if (k === 'frame') framePath = v;
+      }
+    }
+
+    const metadata: StorefrontMetadata | undefined =
+      sectionId || productId || blockId || framePath
+        ? { sectionId, productId, blockId, framePath }
+        : undefined;
+    const state = parseStateTokenString(stateRaw);
+
+    out.push({
+      ref,
+      refIndex: parseInt(ref.slice(2), 10),
+      documentUrl: '',
+      nonce: '',
+      sequence: 0,
+      path: [],
+      fingerprint: { tag: role, role, type, id },
+      rect: { x: 0, y: 0, width: 0, height: 0, centerX: 0, centerY: 0 },
+      label,
+      role,
+      type,
+      id,
+      metadata,
+      ...(state ? { state } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Applies opt-in diff / compact / maxItems transforms to a canonical formatted snapshot string.
+ * When none of diff/compact/maxItems is set, returns the input unchanged.
+ */
+export function transformFormattedSnapshot(
+  currentFormatted: string,
+  previousFormatted: string | null | undefined,
+  options?: SnapshotFormatOptions
+): SnapshotTransformResult {
+  const hasDiff = options?.diff === true;
+  const hasCompact = options?.compact === true;
+  const cap = clampMaxItems(options?.maxItems);
+
+  if (!currentFormatted) {
+    return { formattedText: currentFormatted, totalCount: 0, emittedCount: 0 };
+  }
+
+  const currentDescs = parseFormattedSnapshot(currentFormatted);
+  if (!hasDiff && !hasCompact && cap === undefined) {
+    return {
+      formattedText: currentFormatted,
+      totalCount: currentDescs.length,
+      emittedCount: currentDescs.length,
+    };
+  }
+  const frameNotes = currentFormatted.match(/^\[iframe cross-origin src=[^\r\n\]]+ — use anti\.browser\.evaluate_frame\]/gm);
+  const withFrameNotes = (text: string) => frameNotes
+    ? text.replace(']]></storefront_untrusted_dom>', `\n${frameNotes.join('\n')}]]></storefront_untrusted_dom>`)
+    : text;
+
+  if (hasDiff) {
+    const prevDescs = previousFormatted ? parseFormattedSnapshot(previousFormatted) : null;
+    const { formattedText, summary } = formatSemanticSnapshotDiffPrompt(currentDescs, prevDescs, {
+      compact: hasCompact,
+      maxItems: cap,
+    });
+    const emittedCount = summary.diffBase === 'none'
+      ? Math.min(currentDescs.length, cap ?? currentDescs.length)
+      : Math.min(summary.added + summary.changed + summary.removed, cap ?? (summary.added + summary.changed + summary.removed));
+    return {
+      formattedText: withFrameNotes(formattedText),
+      diffSummary: summary,
+      ...(hasCompact ? { compacted: true } : {}),
+      totalCount: currentDescs.length,
+      emittedCount,
+    };
+  }
+
+  const formattedText = formatSemanticSnapshotPrompt(currentDescs, {
+    compact: hasCompact,
+    maxItems: cap,
+  });
+  return {
+    formattedText: withFrameNotes(formattedText),
+    ...(hasCompact ? { compacted: true } : {}),
+    totalCount: currentDescs.length,
+    emittedCount: cap !== undefined ? Math.min(currentDescs.length, cap) : currentDescs.length,
+  };
 }
 
 export function validateRawDescriptor(raw: unknown, index: number): RawElementDescriptor {
@@ -283,6 +845,35 @@ export function validateRawDescriptor(raw: unknown, index: number): RawElementDe
     throw new CapabilityError('INVALID_ARGUMENT', `Raw descriptor at index ${index} has invalid or non-finite rect`);
   }
 
+  const validatedType = item.type ? String(item.type).trim() : undefined;
+  const validatedId = item.id ? String(item.id).trim() : undefined;
+  const validatedName = item.fingerprint.name ? String(item.fingerprint.name).trim() : undefined;
+
+  let validatedState: ElementStateInfo | undefined;
+  if (item.state && typeof item.state === 'object' && !Array.isArray(item.state)) {
+    const rawState = item.state as Record<string, unknown>;
+    const st: ElementStateInfo = {};
+    let hasState = false;
+    if (rawState.checked === true) { st.checked = true; hasState = true; }
+    if (rawState.disabled === true) { st.disabled = true; hasState = true; }
+    if (typeof rawState.expanded === 'boolean') { st.expanded = rawState.expanded; hasState = true; }
+    if (rawState.selected === true) { st.selected = true; hasState = true; }
+    if (rawState.readonly === true) { st.readonly = true; hasState = true; }
+    if (rawState.required === true) { st.required = true; hasState = true; }
+    if (
+      typeof rawState.value === 'string' &&
+      rawState.value.length > 0 &&
+      !isSensitiveInputHint(validatedType || item.fingerprint.type, validatedName, validatedId || item.fingerprint.id)
+    ) {
+      const cleanVal = sanitizeStateValue(rawState.value);
+      if (cleanVal) {
+        st.value = cleanVal;
+        hasState = true;
+      }
+    }
+    if (hasState) validatedState = st;
+  }
+
   return {
     path: item.path,
     fingerprint: {
@@ -290,7 +881,7 @@ export function validateRawDescriptor(raw: unknown, index: number): RawElementDe
       role: item.fingerprint.role ? String(item.fingerprint.role).trim() : undefined,
       type: item.fingerprint.type ? String(item.fingerprint.type).trim() : undefined,
       id: item.fingerprint.id ? String(item.fingerprint.id).trim() : undefined,
-      name: item.fingerprint.name ? String(item.fingerprint.name).trim() : undefined,
+      name: validatedName,
       classHint: item.fingerprint.classHint ? String(item.fingerprint.classHint).slice(0, 100) : undefined,
       selector: item.fingerprint.selector ? String(item.fingerprint.selector).trim().slice(0, 300) : undefined,
     },
@@ -304,8 +895,8 @@ export function validateRawDescriptor(raw: unknown, index: number): RawElementDe
     },
     label: sanitizeLabel(item.label),
     role: String(item.role || item.fingerprint.tag).toLowerCase().trim(),
-    type: item.type ? String(item.type).trim() : undefined,
-    id: item.id ? String(item.id).trim() : undefined,
+    type: validatedType,
+    id: validatedId,
     metadata: item.metadata
       ? {
           sectionId: item.metadata.sectionId ? String(item.metadata.sectionId).trim() : undefined,
@@ -314,6 +905,7 @@ export function validateRawDescriptor(raw: unknown, index: number): RawElementDe
           framePath: item.metadata.framePath ? String(item.metadata.framePath).trim() : undefined,
         }
       : undefined,
+    ...(validatedState ? { state: validatedState } : {}),
   };
 }
 

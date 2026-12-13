@@ -42,7 +42,7 @@ export const REFUSAL_CODES = {
   EVAL_SELF_SPAWN: "REFUSED_EVAL_SELF_SPAWN",
   /** A Leader's worker names the otp-inbox key file, reads an `ANTIFAN_SECRET_*` variable or dumps the environment. See `planSecretExposure`. */
   SECRET_EXPOSURE: "REFUSED_SECRET_EXPOSURE",
-  /** An agent attempts to read, write, list, or inspect the owner-only "For Me" profile directory or session partition. */
+  /** An agent attempts to read, write, list, or inspect the legacy private storage directory or session partition (`AntiFan/for-me`, `Partitions/for-me-owner*`). */
   PERSONAL_OWNER_LOCKED: "REFUSED_FOR_ME_LOCKED",
 } as const;
 
@@ -175,7 +175,7 @@ const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/\s"'`(=,:])partitions[\\/]+for-me-own
 const FOR_ME_WORKSPACE_PATH_RE = /(?:^|[\\/\s"'`(=,:])antifan[\\/]+for-me(?:[\\/\s"'`;|&)>},]|$)/i;
 const FOR_ME_PARTITION_TOKEN_RE = /(?:^|[:\\/\s"'`(=,])for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/\s"'`;|&)>},]|$)/i;
 const FOR_ME_LOCKED_REASON =
-  `${REFUSAL_CODES.PERSONAL_OWNER_LOCKED}: project "For Me" workspace directory and session partition (Partitions/for-me-owner, AntiFan/for-me) are strictly locked for owner use only.`;
+  `${REFUSAL_CODES.PERSONAL_OWNER_LOCKED}: legacy private workspace directory and session partition (Partitions/for-me-owner, AntiFan/for-me) are locked.`;
 
 function matchesForMeEnvDir(candidate: string, envDir: string): boolean {
   const trimmed = candidate.trim();
@@ -196,7 +196,7 @@ function matchesForMeEnvDir(candidate: string, envDir: string): boolean {
 
 /**
  * Refuses tool targets, shell commands, or eval code that read/write/inspect
- * the protected personal "For Me" directory or session partition.
+ * the legacy private storage directory or session partition (`Partitions/for-me-owner*`, `AntiFan/for-me`, `ANTIFAN_FOR_ME_DIR`).
  */
 export function planPersonalOwnerPathAccess(
   tool: unknown,

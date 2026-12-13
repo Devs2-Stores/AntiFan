@@ -250,13 +250,6 @@ interface AntiFanToolbarApi {
   onCloseRefused?: (callback: (notice: unknown) => void) => () => void;
   /** User-confirmed, sender-scoped force close of this chrome's own window. */
   forceCloseWindow?: () => Promise<unknown>;
-  personalOwnerLock?: {
-    getState: () => Promise<{ pendingRequests: Array<{ id: string; agentLabel: string; agentPid?: number; capability: string; tabId: string; tabTitle?: string; tabUrl?: string }>; activeGrants: Array<{ id: string; agentLabel: string; capability: string; tabId: string; expiresAt: number }> }>;
-    approve: (requestId: string, ttlMinutes?: 15 | 20 | 30) => Promise<{ ok: boolean; grant?: unknown }>;
-    deny: (requestId: string) => Promise<{ ok: boolean }>;
-    lockNow: (grantId?: string) => Promise<{ ok: boolean; revokedCount?: number }>;
-    onStateChanged: (callback: (state: { pendingRequests: Array<{ id: string; agentLabel: string; agentPid?: number; capability: string; tabId: string; tabTitle?: string; tabUrl?: string }>; activeGrants: Array<{ id: string; agentLabel: string; capability: string; tabId: string; expiresAt: number }> }) => void) => () => void;
-  };
 }
 
 declare global {
@@ -1583,13 +1576,7 @@ function openThemeQaSummary() {
 let currentTabs: AntiFanTab[] = [];
 let currentBookmarks: Array<{ id: string; title: string; url: string }> = [];
 let activeTabId: string = '';
-let currentProjectWindow: { owner?: { kind?: string; projectId?: string }; title?: string; personalOwnerOnly?: boolean } | null = null;
-const PERSONAL_OWNER_PROJECT_ID_TOOLBAR = 'project-00000000-0000-4000-8000-000000000002';
-function isPersonalOwnerWindow(): boolean {
-  if (!currentProjectWindow) return false;
-  if (currentProjectWindow.personalOwnerOnly === true) return true;
-  return currentProjectWindow.owner?.kind === 'project' && currentProjectWindow.owner?.projectId === PERSONAL_OWNER_PROJECT_ID_TOOLBAR;
-}
+let currentProjectWindow: { owner?: { kind?: string; projectId?: string }; title?: string } | null = null;
 let isInspecting = false;
 let isFontFinderActive = false;
 let isLensActive = false;
@@ -1630,159 +1617,6 @@ const splitMobileSelect = document.getElementById('splitMobileSelect') as HTMLSe
 const btnSplitFocusDesktop = document.getElementById('btnSplitFocusDesktop') as HTMLButtonElement | null;
 const btnSplitFocusMobile = document.getElementById('btnSplitFocusMobile') as HTMLButtonElement | null;
 const agentActiveBadge = document.getElementById('agentActiveBadge') as HTMLElement | null;
-const forMeLockPill = document.getElementById('forMeLockPill') as HTMLElement | null;
-const forMeLockPillText = document.getElementById('forMeLockPillText') as HTMLElement | null;
-const btnForMeLockNow = document.getElementById('btnForMeLockNow') as HTMLButtonElement | null;
-const forMeApprovalNotice = document.getElementById('forMeApprovalNotice') as HTMLElement | null;
-const forMeToolbarPendingBadge = document.getElementById('forMeToolbarPendingBadge') as HTMLElement | null;
-const forMeToolbarAgent = document.getElementById('forMeToolbarAgent') as HTMLElement | null;
-const forMeToolbarAction = document.getElementById('forMeToolbarAction') as HTMLElement | null;
-const forMeToolbarTab = document.getElementById('forMeToolbarTab') as HTMLElement | null;
-const forMeToolbarUrlRow = document.getElementById('forMeToolbarUrlRow') as HTMLElement | null;
-const forMeToolbarUrl = document.getElementById('forMeToolbarUrl') as HTMLElement | null;
-const btnForMeToolbarDeny = document.getElementById('btnForMeToolbarDeny') as HTMLButtonElement | null;
-const btnForMeToolbarApprove = document.getElementById('btnForMeToolbarApprove') as HTMLButtonElement | null;
-const forMeToolbarTtlBtns = Array.from(document.querySelectorAll('.for-me-toolbar-ttl-btn')) as HTMLButtonElement[];
-
-let toolbarForMeState: {
-  pendingRequests: Array<{ id: string; agentLabel: string; agentPid?: number; capability: string; actionSummary?: string; tabId: string; tabTitle?: string; tabUrl?: string }>;
-  activeGrants: Array<{ id: string; agentLabel: string; capability: string; actionSummary?: string; tabId: string; expiresAt: number }>;
-} = { pendingRequests: [], activeGrants: [] };
-let toolbarForMeTtl: 15 | 20 | 30 = 20;
-let toolbarForMeTimer: ReturnType<typeof setInterval> | null = null;
-let toolbarForMeUnsubscribe: (() => void) | null = null;
-
-function formatToolbarForMeActionLabel(req: { actionSummary?: string; capability?: string }): string {
-  const cap = typeof req?.capability === 'string' ? req.capability.trim() : '';
-  const summary = typeof req?.actionSummary === 'string' ? req.actionSummary.trim() : '';
-  if (summary && cap && summary !== cap) {
-    return `${summary} (${cap})`;
-  }
-  return summary || cap;
-}
-
-function formatToolbarCountdown(ms: number): string {
-  const secTotal = Math.max(0, Math.ceil(ms / 1000));
-  return `${String(Math.floor(secTotal / 60)).padStart(2, '0')}:${String(secTotal % 60).padStart(2, '0')}`;
-}
-
-function updateToolbarForMeTtlButtons(): void {
-  for (const btn of forMeToolbarTtlBtns) {
-    const val = Number(btn.getAttribute('data-for-me-toolbar-ttl'));
-    const selected = val === toolbarForMeTtl;
-    btn.classList.toggle('is-selected', selected);
-    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
-  }
-}
-
-function renderForMeToolbarUi(): void {
-  const now = Date.now();
-  const inForMeWindow = isPersonalOwnerWindow();
-  if (!inForMeWindow) {
-    if (forMeLockPill) {
-      forMeLockPill.classList.remove('is-unlocked');
-      forMeLockPill.style.display = 'none';
-    }
-    if (forMeLockPillText) forMeLockPillText.textContent = '';
-    if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
-    if (forMeApprovalNotice) forMeApprovalNotice.style.display = 'none';
-    releaseOverlay('for-me-approval');
-    if (toolbarForMeTimer) {
-      clearInterval(toolbarForMeTimer);
-      toolbarForMeTimer = null;
-    }
-    return;
-  }
-
-  const grants = toolbarForMeState.activeGrants.filter((g) => typeof g.expiresAt === 'number' && g.expiresAt > now);
-  const pending = toolbarForMeState.pendingRequests;
-
-  if (forMeLockPill && forMeLockPillText) {
-    if (grants.length > 0) {
-      const maxExpiry = Math.max(...grants.map((g) => g.expiresAt));
-      forMeLockPill.classList.add('is-unlocked');
-      forMeLockPillText.textContent = `🔓 Đang mở cho Agent · ${formatToolbarCountdown(maxExpiry - now)}`;
-      forMeLockPill.style.display = 'inline-flex';
-      if (btnForMeLockNow) btnForMeLockNow.style.display = 'inline-flex';
-    } else {
-      forMeLockPill.classList.remove('is-unlocked');
-      forMeLockPillText.textContent = '';
-      forMeLockPill.style.display = 'none';
-      if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
-    }
-  }
-
-  if (forMeApprovalNotice) {
-    const head = pending[0];
-    if (head) {
-      const agentStr = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
-      if (forMeToolbarAgent) forMeToolbarAgent.textContent = agentStr;
-      if (forMeToolbarAction) forMeToolbarAction.textContent = formatToolbarForMeActionLabel(head);
-      if (forMeToolbarTab) forMeToolbarTab.textContent = head.tabTitle || head.tabId || 'For Me';
-      if (forMeToolbarUrlRow && forMeToolbarUrl) {
-        if (head.tabUrl) {
-          forMeToolbarUrl.textContent = head.tabUrl;
-          forMeToolbarUrlRow.style.display = 'flex';
-        } else {
-          forMeToolbarUrl.textContent = '';
-          forMeToolbarUrlRow.style.display = 'none';
-        }
-      }
-      if (forMeToolbarPendingBadge) {
-        if (pending.length > 1) {
-          forMeToolbarPendingBadge.textContent = `+${pending.length - 1} đang chờ`;
-          forMeToolbarPendingBadge.style.display = 'inline-flex';
-        } else {
-          forMeToolbarPendingBadge.textContent = '';
-          forMeToolbarPendingBadge.style.display = 'none';
-        }
-      }
-      updateToolbarForMeTtlButtons();
-      forMeApprovalNotice.style.display = 'flex';
-      const bottom = Math.ceil(forMeApprovalNotice.getBoundingClientRect().bottom);
-      acquireOverlay('for-me-approval', Math.max(220, bottom - 74 + 16));
-    } else {
-      forMeApprovalNotice.style.display = 'none';
-      releaseOverlay('for-me-approval');
-    }
-  }
-
-  if (grants.length > 0 && !toolbarForMeTimer) {
-    toolbarForMeTimer = setInterval(() => {
-      renderForMeToolbarUi();
-    }, 1000);
-  } else if (grants.length === 0 && toolbarForMeTimer) {
-    clearInterval(toolbarForMeTimer);
-    toolbarForMeTimer = null;
-  }
-}
-
-for (const btn of forMeToolbarTtlBtns) {
-  btn.addEventListener('click', () => {
-    const val = Number(btn.getAttribute('data-for-me-toolbar-ttl'));
-    if (val === 15 || val === 20 || val === 30) {
-      toolbarForMeTtl = val;
-      updateToolbarForMeTtlButtons();
-    }
-  });
-}
-
-btnForMeToolbarApprove?.addEventListener('click', () => {
-  const head = toolbarForMeState.pendingRequests[0];
-  if (!head) return;
-  void getApi()?.personalOwnerLock?.approve(head.id, toolbarForMeTtl).catch(() => {});
-});
-
-btnForMeToolbarDeny?.addEventListener('click', () => {
-  const head = toolbarForMeState.pendingRequests[0];
-  if (!head) return;
-  void getApi()?.personalOwnerLock?.deny(head.id).catch(() => {});
-});
-
-btnForMeLockNow?.addEventListener('click', () => {
-  void getApi()?.personalOwnerLock?.lockNow().catch(() => {});
-});
-
 // Zoom Stepper Elements
 const zoomLabel = document.getElementById('zoomLabel')!;
 const btnZoomOutPop = document.getElementById('btnZoomOutPop') as HTMLButtonElement;
@@ -4494,8 +4328,7 @@ function renderChromeProfiles() {
     profileAvatar.textContent = '👤';
   }
   if (!profileDropdownList) return;
-  const personalOnly = isPersonalOwnerWindow();
-  const signature = computeChromeProfilesSignature(availableChromeProfiles || [], activeProfileInfo?.id || '', personalOnly);
+  const signature = computeChromeProfilesSignature(availableChromeProfiles || [], activeProfileInfo?.id || '');
   if (signature === lastChromeProfilesSignature) return;
   lastChromeProfilesSignature = signature;
   profileDropdownList.innerHTML = '';
@@ -4529,48 +4362,46 @@ function renderChromeProfiles() {
     };
     profileDropdownList.appendChild(item);
   });
-  if (!personalOnly) {
-    // Append Session Vault actions to the dropdown (hidden on For Me to preserve one-way isolation)
-    const divider = document.createElement('div');
-    divider.style.height = '1px';
-    divider.style.background = 'rgba(255, 255, 255, 0.1)';
-    divider.style.margin = '4px 0';
-    profileDropdownList.appendChild(divider);
+  // Append Session Vault actions to the dropdown
+  const divider = document.createElement('div');
+  divider.style.height = '1px';
+  divider.style.background = 'rgba(255, 255, 255, 0.1)';
+  divider.style.margin = '4px 0';
+  profileDropdownList.appendChild(divider);
 
-    // Backup Vault Item
-    const backupItem = document.createElement('div');
-    backupItem.className = 'profile-dropdown-item';
-    backupItem.innerHTML = '<span>💾 Sao lưu Session Vault</span><span style="font-size:10px;color:#38bdf8;">Export</span>';
-    backupItem.onclick = async () => {
-      profileDropdownMenu.style.display = 'none';
-      releaseOverlay('profile-dropdown');
-      showToolbarToast('🔄 Đang sao lưu session cookies...');
-      const res = await getApi()?.exportSessionVault?.();
-      if (res?.success) {
-        showToolbarToast(`✅ Đã sao lưu ${res.count} cookies vào session-vault.json`, 4000);
-      } else {
-        showToolbarToast(`⚠️ Lỗi sao lưu: ${res?.error || 'Thất bại'}`, 4000);
-      }
-    };
-    profileDropdownList.appendChild(backupItem);
+  // Backup Vault Item
+  const backupItem = document.createElement('div');
+  backupItem.className = 'profile-dropdown-item';
+  backupItem.innerHTML = '<span>💾 Sao lưu Session Vault</span><span style="font-size:10px;color:#38bdf8;">Export</span>';
+  backupItem.onclick = async () => {
+    profileDropdownMenu.style.display = 'none';
+    releaseOverlay('profile-dropdown');
+    showToolbarToast('🔄 Đang sao lưu session cookies...');
+    const res = await getApi()?.exportSessionVault?.();
+    if (res?.success) {
+      showToolbarToast(`✅ Đã sao lưu ${res.count} cookies vào session-vault.json`, 4000);
+    } else {
+      showToolbarToast(`⚠️ Lỗi sao lưu: ${res?.error || 'Thất bại'}`, 4000);
+    }
+  };
+  profileDropdownList.appendChild(backupItem);
 
-    // Restore Vault Item
-    const restoreItem = document.createElement('div');
-    restoreItem.className = 'profile-dropdown-item';
-    restoreItem.innerHTML = '<span>📥 Khôi phục Session Vault</span><span style="font-size:10px;color:#4ade80;">Import</span>';
-    restoreItem.onclick = async () => {
-      profileDropdownMenu.style.display = 'none';
-      releaseOverlay('profile-dropdown');
-      showToolbarToast('🔄 Đang nạp cookies từ session-vault.json...');
-      const res = await getApi()?.importSessionVault?.();
-      if (res?.success) {
-        showToolbarToast(`✅ Đã khôi phục ${res.importedCount} cookies thành công!`, 4000);
-      } else {
-        showToolbarToast(`⚠️ Lỗi nạp: ${res?.error || 'Chưa có file session-vault.json'}`, 4000);
-      }
-    };
-    profileDropdownList.appendChild(restoreItem);
-  }
+  // Restore Vault Item
+  const restoreItem = document.createElement('div');
+  restoreItem.className = 'profile-dropdown-item';
+  restoreItem.innerHTML = '<span>📥 Khôi phục Session Vault</span><span style="font-size:10px;color:#4ade80;">Import</span>';
+  restoreItem.onclick = async () => {
+    profileDropdownMenu.style.display = 'none';
+    releaseOverlay('profile-dropdown');
+    showToolbarToast('🔄 Đang nạp cookies từ session-vault.json...');
+    const res = await getApi()?.importSessionVault?.();
+    if (res?.success) {
+      showToolbarToast(`✅ Đã khôi phục ${res.importedCount} cookies thành công!`, 4000);
+    } else {
+      showToolbarToast(`⚠️ Lỗi nạp: ${res?.error || 'Chưa có file session-vault.json'}`, 4000);
+    }
+  };
+  profileDropdownList.appendChild(restoreItem);
 
 }
 
@@ -4989,10 +4820,6 @@ function showTabContextMenu(x: number, y: number, tabId: string) {
     } else {
       menuItemCloseTabsToRight.classList.remove('disabled');
     }
-  }
-
-  if (menuItemExportCookie) {
-    menuItemExportCookie.style.display = isPersonalOwnerWindow() ? 'none' : '';
   }
 
   acquireOverlay('tab-context');
@@ -5427,13 +5254,6 @@ async function initToolbar() {
   // miss the only message that explains why this window is still open.
   closeRefusalUnsubscribe?.();
   closeRefusalUnsubscribe = api.onCloseRefused?.((notice) => renderCloseRefusalNotice(notice)) ?? null;
-  toolbarForMeUnsubscribe?.();
-  toolbarForMeUnsubscribe = api.personalOwnerLock?.onStateChanged?.((nextState) => {
-    if (nextState && typeof nextState === 'object') {
-      toolbarForMeState = nextState;
-      renderForMeToolbarUi();
-    }
-  }) ?? null;
 
   // Pushes are subscribed BEFORE the initial pull so none can fall between the two. Every frame
   // carries the main process's `stateSeq`; the initial reply names the sequence it already
@@ -5452,7 +5272,6 @@ async function initToolbar() {
       if (s.projectWindow && typeof s.projectWindow === 'object') {
         currentProjectWindow = s.projectWindow as typeof currentProjectWindow;
       }
-      renderForMeToolbarUi();
       if (s.bookmarks) currentBookmarks = s.bookmarks as unknown as Array<{ id: string; title: string; url: string }>;
       if (s.activeChromeProfile) activeProfileInfo = s.activeChromeProfile;
       if (s.chromeProfiles) availableChromeProfiles = s.chromeProfiles as unknown as unknown[];
@@ -5490,7 +5309,6 @@ async function initToolbar() {
       if (state.projectWindow && typeof state.projectWindow === 'object') {
         currentProjectWindow = state.projectWindow;
       }
-      renderForMeToolbarUi();
       // Kick off the identity read without blocking the toolbar: a main process
       // that stalls here would freeze tabs, profiles and bookmarks. The checklist
       // paints its pending state until the answer lands.
@@ -5535,13 +5353,6 @@ async function initToolbar() {
     renderThemeStudioChecklist();
   });
 
-  try {
-    const initialLock = await api.personalOwnerLock?.getState?.();
-    if (initialLock && typeof initialLock === 'object') {
-      toolbarForMeState = initialLock;
-      renderForMeToolbarUi();
-    }
-  } catch {}
 
   api.onFocusFind(() => {
     showFindBar();
@@ -6418,12 +6229,6 @@ function renderProjectPickerRows(candidates: unknown[]) {
     main.appendChild(title);
     main.appendChild(pathEl);
     row.appendChild(main);
-    if (raw.personalOwnerOnly === true || projectId === PERSONAL_OWNER_PROJECT_ID_TOOLBAR) {
-      const personalTag = document.createElement('span');
-      personalTag.className = 'tab-search-row-personal';
-      personalTag.textContent = '🔒 Cá nhân';
-      row.appendChild(personalTag);
-    }
     if (raw.isCurrent === true) {
       const here = document.createElement('span');
       here.className = 'tab-search-row-project';

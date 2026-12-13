@@ -119,10 +119,10 @@ function applyShellScope(source) {
   // these labels when opened; project shells do not need the cross-project label map.
   if (isSharedManagerShell()) {
     void ensureCapsuleIndex().then((changed) => {
-      if (changed && typeof renderTabs === 'function') renderTabs();
+      if (changed && typeof scheduleRenderTabs === 'function') scheduleRenderTabs();
     });
     void ensureProjectAppearance().then((changed) => {
-      if (changed && typeof renderTabs === 'function') renderTabs();
+      if (changed && typeof scheduleRenderTabs === 'function') scheduleRenderTabs();
     });
   }
 }
@@ -488,6 +488,9 @@ async function refreshBridgeStatus() {
   } catch (err) {
     console.error('[bridge-health] refreshBridgeStatus error:', err);
   }
+  if (typeof isSharedManagerShell === 'function' && isSharedManagerShell() && typeof fetchLeaderNeedsYou === 'function') {
+    void fetchLeaderNeedsYou();
+  }
 }
 
 if (typeof api?.onBridgeStatus === 'function') {
@@ -591,7 +594,7 @@ function clampTerminalSidebarWidth(width) {
 }
 
 /** Paint a layout/width pair. Unknown values are ignored, never guessed. */
-function applyTerminalTabLayout(layout, width) {
+function applyTerminalTabLayout(layout, width, options) {
   const previousLayout = terminalTabLayout;
   if (layout === 'horizontal' || layout === 'sidebar') {
     terminalTabLayout = layout;
@@ -621,7 +624,8 @@ function applyTerminalTabLayout(layout, width) {
   // Grouping is painted by renderTabs (headers only exist in sidebar mode), so a
   // layout flip must repaint the strip. Guarded on an actual change so the
   // plain width echo from main does not re-render on every drag frame.
-  if (previousLayout !== terminalTabLayout && typeof renderTabs === 'function') {
+  const skipRender = Boolean(options && options.skipRender);
+  if (!skipRender && previousLayout !== terminalTabLayout && typeof renderTabs === 'function') {
     renderTabs();
   }
 }
@@ -643,28 +647,34 @@ function persistTerminalTabPrefs() {
         .then((applied) => {
           if (applied && typeof applied === 'object') {
             // Only adopt the echo when main actually carried the field, so an
-            // older/partial reply cannot wipe the local collapse state.
+            // older/partial reply cannot wipe the local collapse state. Batch all
+            // field updates first so the tab strip repaints at most once per echo.
+            let needsRender = false;
             if (Array.isArray(applied.collapsedCategories)) {
               applyCollapsedCategories(applied.collapsedCategories);
-              if (typeof renderTabs === 'function') renderTabs();
+              needsRender = true;
             }
             if (Array.isArray(applied.categories)) {
               applyCategories(applied.categories);
-              if (typeof renderTabs === 'function') renderTabs();
+              needsRender = true;
             }
             if (applied.categoryColors && typeof applied.categoryColors === 'object') {
               applyCategoryColors(applied.categoryColors);
-              if (typeof renderTabs === 'function') renderTabs();
+              needsRender = true;
             }
             if (Array.isArray(applied.starredCategories)) {
               applyStarredCategories(applied.starredCategories);
-              if (typeof renderTabs === 'function') renderTabs();
+              needsRender = true;
             }
             if (Array.isArray(applied.projectOrder)) {
               applyProjectOrder(applied.projectOrder);
-              if (typeof renderTabs === 'function') renderTabs();
+              needsRender = true;
             }
-            applyTerminalTabLayout(applied.layout, applied.sidebarWidth);
+            const layoutBefore = terminalTabLayout;
+            applyTerminalTabLayout(applied.layout, applied.sidebarWidth, { skipRender: true });
+            if ((needsRender || terminalTabLayout !== layoutBefore) && typeof renderTabs === 'function') {
+              renderTabs();
+            }
           }
         })
         .catch(() => {});
@@ -989,7 +999,7 @@ function markPromotionBoundaries(visibleGroups) {
 
 /** Apply a promotion change that was held while the pointer was over the sidebar. */
 function flushPendingPromotion() {
-  if (promotionPending && !isSidebarReorderFrozen()) renderTabs();
+  if (promotionPending && !isSidebarReorderFrozen()) scheduleRenderTabs();
 }
 
 if (tabsEl) {
@@ -1691,7 +1701,10 @@ async function refreshProjectInventory() {
   if (!isSharedManagerShell()) return;
   if (projectAppearancePending) await projectAppearancePending.catch(() => false);
   const changed = await ensureProjectAppearance();
-  if (changed && typeof renderTabs === 'function') renderTabs();
+  if (typeof refreshCustomFolderGroups === 'function') {
+    await refreshCustomFolderGroups(false);
+  }
+  if (changed && typeof scheduleRenderTabs === 'function') scheduleRenderTabs();
 }
 api?.onProjectInventoryChanged?.(() => { void refreshProjectInventory(); });
 
@@ -2014,6 +2027,8 @@ function releaseTerminalPane(id, item, options) {
     }
   } catch {}
   item.writeTarget = null;
+  cancelDeltaReplay(item);
+  cancelTuiRedrawNudge(item);
   try { item.pendingQueue?.clear?.(); } catch {}
   item.onDeltaFlushDone = null;
   try { item.fileLinksProvider?.dispose(); } catch {}
@@ -2030,12 +2045,101 @@ function releaseTerminalPane(id, item, options) {
   sessionSplitPaneWidths.delete(id);
 }
 
+// Input-Quiet Scheduler: defer non-urgent background work (pane parking, idle WebGL trims)
+// for a short quiet window (~180 ms) while the user is typing, scrolling, or clicking so
+// input latency stays flat. Passive + capture listeners never block scroll or input delivery.
+const INPUT_QUIET_WINDOW_MS = 180;
+const INPUT_QUIET_MAX_WAIT_MS = 1_500;
+let lastUserInputAt = 0;
+
+function markUserInputActivity(nowMs = Date.now()) {
+  if (typeof nowMs === 'number' && nowMs > lastUserInputAt) lastUserInputAt = nowMs;
+}
+
+function getInputQuietRemainingMs(nowMs = Date.now(), quietMs = INPUT_QUIET_WINDOW_MS) {
+  if (lastUserInputAt <= 0) return 0;
+  const elapsed = nowMs - lastUserInputAt;
+  if (elapsed < 0) return quietMs;
+  return elapsed < quietMs ? quietMs - elapsed : 0;
+}
+
+function scheduleWhenInputQuiet(task, options) {
+  if (typeof task !== 'function') return () => {};
+  const quietMs = (options && typeof options.quietMs === 'number' && options.quietMs >= 0)
+    ? options.quietMs
+    : INPUT_QUIET_WINDOW_MS;
+  const maxWaitMs = (options && typeof options.maxWaitMs === 'number' && options.maxWaitMs >= quietMs)
+    ? options.maxWaitMs
+    : INPUT_QUIET_MAX_WAIT_MS;
+  const startedAt = Date.now();
+  let timer = null;
+  let idleHandle = null;
+  let cancelled = false;
+
+  const cancel = () => {
+    cancelled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
+      try { cancelIdleCallback(idleHandle); } catch {}
+      idleHandle = null;
+    }
+  };
+
+  const runTask = () => {
+    if (cancelled) return;
+    cancelled = true;
+    timer = null;
+    idleHandle = null;
+    try { task(); } catch {}
+  };
+
+  const attempt = () => {
+    if (cancelled) return;
+    timer = null;
+    const now = Date.now();
+    const remaining = getInputQuietRemainingMs(now, quietMs);
+    const waited = now - startedAt;
+    if (remaining > 0 && waited < maxWaitMs) {
+      timer = setTimeout(attempt, Math.min(remaining, maxWaitMs - waited));
+      try { timer.unref?.(); } catch {}
+      return;
+    }
+    if (typeof requestIdleCallback === 'function' && waited < maxWaitMs) {
+      idleHandle = requestIdleCallback(() => runTask(), { timeout: Math.max(50, maxWaitMs - waited) });
+      return;
+    }
+    runTask();
+  };
+
+  const initialRemaining = getInputQuietRemainingMs(startedAt, quietMs);
+  if (initialRemaining === 0 && typeof requestIdleCallback !== 'function') {
+    runTask();
+  } else {
+    timer = setTimeout(attempt, initialRemaining > 0 ? initialRemaining : 0);
+    try { timer.unref?.(); } catch {}
+  }
+  return cancel;
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  const onPassiveUserInput = () => { markUserInputActivity(); };
+  for (const evt of ['pointerdown', 'wheel', 'keydown']) {
+    try {
+      window.addEventListener(evt, onPassiveUserInput, { passive: true, capture: true });
+    } catch {}
+  }
+}
+
 // Hidden-pane parking (policy: src/shared/terminal-pane-parking.ts). A pane hidden long enough
 // gives up its xterm, scrollback copy and WebGL context; the session keeps its PTY and the pane is
 // rebuilt from the daemon's buffer on the next activation, the same path a never-opened tab takes.
 const TERMINAL_PARK_SWEEP_MS = 15_000;
 let terminalPaneActivationSeq = 0;
 let terminalParkSweepTimer = null;
+let terminalParkQuietCancel = null;
 
 /** Panes that must stay built: anything mid-transition, or a reader's place nothing could restore. */
 function isTerminalPaneParkExempt(id, item) {
@@ -2078,7 +2182,15 @@ function sweepParkedTerminalPanes(nowMs = Date.now()) {
 
 function ensureTerminalParkSweep() {
   if (terminalParkSweepTimer !== null || typeof selectParkedTerminalPanes !== 'function') return;
-  terminalParkSweepTimer = setInterval(() => { sweepParkedTerminalPanes(); }, TERMINAL_PARK_SWEEP_MS);
+  terminalParkSweepTimer = setInterval(() => {
+    if (terminalParkQuietCancel) {
+      try { terminalParkQuietCancel(); } catch {}
+    }
+    terminalParkQuietCancel = scheduleWhenInputQuiet(() => {
+      terminalParkQuietCancel = null;
+      sweepParkedTerminalPanes();
+    });
+  }, TERMINAL_PARK_SWEEP_MS);
   try { terminalParkSweepTimer.unref?.(); } catch {}
 }
 
@@ -2418,14 +2530,21 @@ function getInitialSplitRows(term) {
 }
 
 function scheduleFitTerminal(delay = 50) {
-  requestAnimationFrame(() => {
+  let ran = false;
+  const run = () => {
+    if (ran) return;
+    ran = true;
     fitCurrentTerminal();
     if (delay > 0) {
       setTimeout(() => {
         fitCurrentTerminal();
       }, delay);
     }
-  });
+  };
+  requestAnimationFrame(run);
+  // Same reason as the timestamp above: a window that never paints never runs the
+  // frame callback, so the timer is what keeps the fit from being lost.
+  setTimeout(run, Math.max(0, delay) + 80);
 }
 function writeClipboard(text) {
   if (!text) return;
@@ -2683,7 +2802,14 @@ function focusSplitPane(paneId) {
   for (const pane of splitPanes.values()) pane.paneEl.classList.toggle('is-focused', pane === target);
   mainPane.classList.remove('focused-pane');
   document.querySelectorAll('.terminal-session-pane').forEach((p) => p.classList.remove('focused-pane'));
-  try { target.term.focus(); } catch {}
+  const targetTa = target.term?.textarea || null;
+  if (!targetTa || document.activeElement !== targetTa) {
+    try { target.term.focus(); } catch {}
+  }
+  if (targetTa && document.activeElement === targetTa) {
+    releasedTerminalInput = null;
+    lastUserFocusEl = targetTa;
+  }
   if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
   syncTerminalCursorBlink();
 }
@@ -2697,11 +2823,14 @@ let lastUserGestureAt = 0;
 function userActivationIntentIsFresh() {
   return Date.now() - lastUserGestureAt <= USER_ACTIVATION_INTENT_MS;
 }
+function isIdleFocusElement(el) {
+  return !el || el === document.body || el === document.documentElement;
+}
 /** Put keyboard focus back where the user last had it, when the flip hid it and it is visible again. */
 function restoreUserFocus() {
   const el = lastUserFocusEl;
   if (!el || !el.isConnected) return;
-  const idle = !document.activeElement || document.activeElement === document.body;
+  const idle = isIdleFocusElement(document.activeElement);
   if (!idle || typeof el.focus !== 'function') return;
   if (el.offsetParent === null && el.getClientRects().length === 0) return;
   try { el.focus({ preventScroll: true }); } catch {}
@@ -2709,12 +2838,53 @@ function restoreUserFocus() {
 
 // Only reclaim an abandoned xterm helper. A click outside, a new input or a different
 // pane owns the keyboard until the user returns; never redirect a pending composition.
+const TRANSIENT_BLUR_INPUT_GRACE_MS = 1500;
+const TRANSIENT_BLUR_IDLE_GRACE_MS = 400;
 let releasedTerminalInput = null;
+let lastWindowBlurAt = 0;
+let lastTerminalInputAt = 0;
+let terminalComposing = false;
+
+function hasRecentActiveTerminalInput(now) {
+  if (terminalComposing) return true;
+  const activeAt = lastUserInputAtBySession.get(activeId) || 0;
+  if (activeAt > 0 && now - activeAt <= TRANSIENT_BLUR_INPUT_GRACE_MS) return true;
+  if (splitFocusedId) {
+    const splitAt = lastUserInputAtBySession.get(splitFocusedId) || 0;
+    if (splitAt > 0 && now - splitAt <= TRANSIENT_BLUR_INPUT_GRACE_MS) return true;
+  }
+  return lastTerminalInputAt > 0 && now - lastTerminalInputAt <= TRANSIENT_BLUR_INPUT_GRACE_MS;
+}
+
+// IME composition can begin before xterm emits its first onData. The helper, not
+// the stream coalescing timer, tells us which PTY owns that unfinished input.
+// When the window is hidden or long-term blurred without active typing/IME, yield
+// to intentional external tab switches from Main rather than holding an unbounded lock.
+function terminalOwnsInput() {
+  if (document.hidden) return false;
+  if (!terminalWindowFocused) {
+    const now = Date.now();
+    const graceMs = hasRecentActiveTerminalInput(now)
+      ? TRANSIENT_BLUR_INPUT_GRACE_MS
+      : TRANSIENT_BLUR_IDLE_GRACE_MS;
+    const blurWithinGrace = lastWindowBlurAt > 0 && now - lastWindowBlurAt <= graceMs;
+    if (!blurWithinGrace) return false;
+  }
+  const active = document.activeElement;
+  const el = isIdleFocusElement(active) ? releasedTerminalInput : active;
+  if (!el?.classList?.contains('xterm-helper-textarea')) return false;
+  const base = findSession(activeId);
+  if (!base || base.splitOf || base.state === 'sleeping') return false;
+  if (rawTerminalPool.get(activeId)?.paneEl.contains(el)) return true;
+  const split = findSession(splitFocusedId);
+  return split?.splitOf === activeId && split.state !== 'sleeping' && splitPanes.get(split.id)?.paneEl.contains(el);
+}
+
 function restoreTerminalInput() {
   const el = releasedTerminalInput;
   if (!el || document.hidden || (document.hasFocus && !document.hasFocus())) return;
   releasedTerminalInput = null;
-  if (document.activeElement !== document.body || !el.isConnected || !el.getClientRects().length) return;
+  if (!isIdleFocusElement(document.activeElement) || !el.isConnected || !el.getClientRects().length) return;
   if (rawTerminalPool.get(activeId)?.paneEl.contains(el) || splitPanes.get(splitFocusedId)?.paneEl.contains(el)) {
     el.focus({ preventScroll: true });
   }
@@ -2722,22 +2892,45 @@ function restoreTerminalInput() {
 document.addEventListener('focusout', (e) => {
   if (e.relatedTarget || !e.target?.classList?.contains('xterm-helper-textarea') || lastUserFocusEl !== e.target) return;
   releasedTerminalInput = e.target;
-  requestAnimationFrame(restoreTerminalInput);
+  if (typeof queueMicrotask === 'function') queueMicrotask(restoreTerminalInput);
+  else requestAnimationFrame(restoreTerminalInput);
 }, true);
 document.addEventListener('focusin', (e) => {
   releasedTerminalInput = null;
-  if (e.target && e.target !== document.body) lastUserFocusEl = e.target;
+  if (e.target && !isIdleFocusElement(e.target)) lastUserFocusEl = e.target;
+  if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
+}, true);
+document.addEventListener('compositionstart', (e) => {
+  if (e.target?.classList?.contains('xterm-helper-textarea') && container.contains(e.target)) {
+    terminalComposing = true;
+    lastTerminalInputAt = Date.now();
+    releasedTerminalInput = null;
+    lastUserFocusEl = e.target;
+    if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
+  }
+}, true);
+document.addEventListener('compositionend', (e) => {
+  if (e.target?.classList?.contains('xterm-helper-textarea') && container.contains(e.target)) {
+    terminalComposing = false;
+    lastTerminalInputAt = Date.now();
+  }
 }, true);
 document.addEventListener('pointerdown', (e) => {
   if (!e.isTrusted) return;
   lastUserGestureAt = Date.now();
   if (!container.contains(e.target)) {
+    terminalComposing = false;
     releasedTerminalInput = null;
     lastUserFocusEl = null;
   }
 }, true);
 document.addEventListener('keydown', (e) => {
   if (e.isTrusted && (e.ctrlKey || e.metaKey || e.altKey)) lastUserGestureAt = Date.now();
+  if (e.target?.classList?.contains('xterm-helper-textarea') && container.contains(e.target)) {
+    lastTerminalInputAt = Date.now();
+    lastUserFocusEl = e.target;
+    if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
+  }
 }, true);
 
 function focusMainPane() {
@@ -2754,7 +2947,14 @@ function focusMainPane() {
   const activeItem = terminalPool.get(activeId);
   if (activeItem) {
     activeItem.paneEl.classList.add('focused-pane');
-    try { activeItem.term.focus(); } catch {}
+    const ta = activeItem.term?.textarea || null;
+    if (!ta || document.activeElement !== ta) {
+      try { activeItem.term.focus(); } catch {}
+    }
+    if (ta && document.activeElement === ta) {
+      releasedTerminalInput = null;
+      lastUserFocusEl = ta;
+    }
   }
   if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
   syncTerminalCursorBlink();
@@ -2787,7 +2987,9 @@ function createTerminalOptions(overrides = {}) {
     rows: opts.rows || 30,
     cursorBlink: opts.cursorBlink === true,
     convertEol: false,
-    fontFamily: 'Cascadia Mono, Consolas, monospace',
+    customGlyphs: true,
+    rescaleOverlappingGlyphs: true,
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'CaskaydiaMono Nerd Font', 'Symbols Nerd Font Mono', 'Segoe UI Symbol', 'Segoe UI Emoji', Consolas, monospace",
     fontSize: 12,
     scrollback: 5000,
     scrollOnUserInput: true,
@@ -2805,13 +3007,13 @@ function applyTermCursorBlink(term, shouldBlink) {
 }
 
 // A visible pane the user is not driving (an unfocused split, or any visible pane while
-// the window is blurred/quiet) paints at most once per UNFOCUSED_PANE_PAINT_WINDOW_MS so
-// streaming agents do not keep the GPU compositing while the user is in another window.
+// the window is blurred/quiet) paints at most once per UNFOCUSED_PANE_PAINT_WINDOW_MS (4 fps) so
+// streaming agents do not keep the GPU busy without freezing side-by-side panes for seconds.
 // When the window is hidden/minimized/occluded, writes pause completely with zero paints.
-// A focused pane under continuous non-interactive streaming (e.g. Braille spinner / build logs)
-// is capped to FOCUSED_STREAM_COALESCE_MS (~8 fps), dropping immediately to 0ms while typing.
-const UNFOCUSED_PANE_PAINT_WINDOW_MS = 2000;
-const FOCUSED_STREAM_COALESCE_MS = 125;
+// A focused pane under continuous non-interactive streaming coalesces micro-chunks at
+// FOCUSED_STREAM_COALESCE_MS (~60 fps), dropping immediately to 0ms while typing or once idle.
+const UNFOCUSED_PANE_PAINT_WINDOW_MS = 250;
+const FOCUSED_STREAM_COALESCE_MS = 16;
 const INTERACTIVE_TYPING_WINDOW_MS = 500;
 const FOCUSED_STREAM_WINDOW_MS = 500;
 const FOCUSED_STREAM_BURST_THRESHOLD = 4;
@@ -2838,7 +3040,9 @@ function isSessionFocusedStreaming(sessionId) {
 
 function noteTerminalUserInput(sessionId) {
   if (!sessionId) return;
-  lastUserInputAtBySession.set(sessionId, Date.now());
+  const now = Date.now();
+  lastUserInputAtBySession.set(sessionId, now);
+  lastTerminalInputAt = now;
   const st = focusedStreamStateBySession.get(sessionId);
   if (st) {
     st.active = false;
@@ -2856,14 +3060,18 @@ function noteFocusedStreamChunk(sessionId, owner) {
   const now = Date.now();
   let st = focusedStreamStateBySession.get(sessionId);
   if (!st || now - st.windowStart > FOCUSED_STREAM_WINDOW_MS) {
-    st = { windowStart: now, count: 1, lastChunkAt: now, active: Boolean(st && st.active && now - st.lastChunkAt <= FOCUSED_STREAM_WINDOW_MS) };
+    const keepActive = Boolean(st && st.active && now - st.lastChunkAt <= FOCUSED_STREAM_WINDOW_MS);
+    st = { windowStart: now, count: 1, lastChunkAt: now, active: keepActive };
     focusedStreamStateBySession.set(sessionId, st);
+    if (!keepActive && owner.writeCoalesceMs === FOCUSED_STREAM_COALESCE_MS) {
+      applyPaneWriteCoalesce(owner, 0, false);
+    }
   } else {
     st.count += 1;
     st.lastChunkAt = now;
     if (!st.active && st.count >= FOCUSED_STREAM_BURST_THRESHOLD) {
       st.active = true;
-      // Cap sustained focused streaming without affecting unfocused coalesce windows.
+      // Coalesce sustained focused streaming to 60 fps without affecting unfocused windows.
       if ((owner.writeCoalesceMs || 0) === 0) {
         applyPaneWriteCoalesce(owner, FOCUSED_STREAM_COALESCE_MS, false);
       }
@@ -2940,13 +3148,117 @@ function syncTerminalCursorBlink() {
 let wasHiddenSinceLastVisible = Boolean(document.hidden);
 let lastBridgeRefreshAt = 0;
 
+const DELTA_REPLAY_BATCH_CHARS = 32768;
+const BLUR_WEBGL_TRIM_DELAY_MS = 90_000;
+const BRIDGE_POLL_FOCUSED_MS = 10_000;
+const BRIDGE_POLL_UNFOCUSED_MS = 30_000;
+const AUTOMATIONS_POLL_FOCUSED_MS = 30_000;
+const AUTOMATIONS_POLL_UNFOCUSED_MS = 90_000;
+let blurWebglTrimTimer = null;
+
+function cancelDeltaReplay(item) {
+  if (!item) return;
+  item.deltaReplayToken = (item.deltaReplayToken || 0) + 1;
+  if (item.deltaReplayRafId != null) {
+    try { cancelAnimationFrame(item.deltaReplayRafId); } catch {}
+    item.deltaReplayRafId = null;
+  }
+}
+
+function drainPendingDelta(item) {
+  const q = item && item.pendingQueue;
+  if (!q) return null;
+  const baseSeq = item.lastRenderedSeq || 0;
+  if (typeof q.drainBatches === 'function') {
+    return q.drainBatches(baseSeq, DELTA_REPLAY_BATCH_CHARS);
+  }
+  const drained = q.drain(baseSeq);
+  if (!drained) return null;
+  const data = typeof drained.data === 'string' ? drained.data : '';
+  return {
+    ok: drained.ok,
+    reason: drained.reason,
+    batches: data.length > 0 ? [data] : [],
+    throughSeq: drained.throughSeq,
+    chunkCount: drained.chunkCount,
+    charCount: typeof drained.charCount === 'number' ? drained.charCount : data.length,
+  };
+}
+
+function replayDeltaBatches(item, batches, onDone) {
+  cancelDeltaReplay(item);
+  if (!item || item.released || !Array.isArray(batches) || batches.length === 0) {
+    if (typeof onDone === 'function') onDone();
+    return;
+  }
+  // Enqueue every drained batch synchronously in strict FIFO order into the write dispatcher.
+  // Deferring later batches across rAF while syncState === 'READY' allowed live incoming chunks
+  // to interleave ahead of pending delta batches and scramble ANSI/TUI frames.
+  // globalTerminalWriteDispatcher already slices at 16 KiB with an 8 ms frame budget.
+  for (let i = 0; i < batches.length; i += 1) {
+    const isLast = i === batches.length - 1;
+    if (isLast && typeof onDone === 'function') {
+      item.onDeltaFlushDone = onDone;
+    }
+    writeToTerminalPane(item, batches[i]);
+  }
+}
+
+function scheduleBlurWebglTrim() {
+  if (blurWebglTrimTimer) {
+    clearTimeout(blurWebglTrimTimer);
+    blurWebglTrimTimer = null;
+  }
+  blurWebglTrimTimer = setTimeout(() => {
+    blurWebglTrimTimer = null;
+    // Only trim WebGL contexts when the document is actually hidden/minimized — never drop
+    // WebGL to sluggish software DOM rendering while visible side-by-side with another window.
+    if (!terminalWindowFocused && document.hidden) {
+      scheduleWhenInputQuiet(() => {
+        if (!terminalWindowFocused && document.hidden) {
+          try { terminalWebglLru?.trimTo?.(2); } catch {}
+        }
+      });
+    }
+  }, BLUR_WEBGL_TRIM_DELAY_MS);
+  if (blurWebglTrimTimer && typeof blurWebglTrimTimer.unref === 'function') {
+    blurWebglTrimTimer.unref();
+  }
+}
+
+function cancelBlurWebglTrim() {
+  if (blurWebglTrimTimer) {
+    clearTimeout(blurWebglTrimTimer);
+    blurWebglTrimTimer = null;
+  }
+}
+
+function scheduleBridgePoll() {
+  if (bridgePollInterval) {
+    clearTimeout(bridgePollInterval);
+    bridgePollInterval = null;
+  }
+  const delayMs = terminalWindowFocused ? BRIDGE_POLL_FOCUSED_MS : BRIDGE_POLL_UNFOCUSED_MS;
+  bridgePollInterval = setTimeout(() => {
+    bridgePollInterval = null;
+    if (!document.hidden && !document.body?.classList?.contains('af-quiet')) {
+      lastBridgeRefreshAt = Date.now();
+      void refreshBridgeStatus();
+    }
+    scheduleBridgePoll();
+  }, delayMs);
+  if (bridgePollInterval && typeof bridgePollInterval.unref === 'function') {
+    bridgePollInterval.unref();
+  }
+}
+
 function resumeVisibleTerminalPanes() {
   if (activeId && !isSessionSleeping(activeId)) {
     const item = rawTerminalPool.get(activeId);
     if (item && !item.released && item.paneEl && item.paneEl.classList.contains('active')) {
       if (item.needsRehydrate) {
         item.needsRehydrate = false;
-        const drained = item.pendingQueue ? item.pendingQueue.drain(item.lastRenderedSeq || 0) : null;
+        const drained = drainPendingDelta(item);
         const canApplyDelta = Boolean(
           drained &&
           drained.ok &&
@@ -2960,8 +3272,8 @@ function resumeVisibleTerminalPanes() {
             item.lastRenderedSeq = drained.throughSeq;
             item.pendingWriteAckSeq = drained.throughSeq;
           }
-          if (drained.data.length > 0) {
-            writeToTerminalPane(item, drained.data);
+          if (drained.batches.length > 0) {
+            replayDeltaBatches(item, drained.batches);
           }
         } else if (drained && !drained.ok && drained.reason !== 'empty') {
           void atomicHydratePane(item, activeId);
@@ -2983,23 +3295,40 @@ function resumeVisibleTerminalPanes() {
 
 window.addEventListener('blur', () => {
   terminalWindowFocused = false;
+  lastWindowBlurAt = Date.now();
   document.body?.classList?.toggle('af-unfocused', true);
   syncTerminalCursorBlink();
+  scheduleBlurWebglTrim();
+  if (bridgePollInterval) scheduleBridgePoll();
+  if (typeof scheduleAutomationsRefresh === 'function' && automationsTabOpen) {
+    scheduleAutomationsRefresh();
+  }
 });
 window.addEventListener('focus', () => {
   terminalWindowFocused = true;
+  lastWindowBlurAt = 0;
   if (releasedTerminalInput) requestAnimationFrame(restoreTerminalInput);
   document.body?.classList?.toggle('af-unfocused', false);
   syncTerminalCursorBlink();
-  if (!document.hidden && Date.now() - lastBridgeRefreshAt >= 10_000) {
+  cancelBlurWebglTrim();
+  if (!document.hidden && Date.now() - lastBridgeRefreshAt >= BRIDGE_POLL_FOCUSED_MS) {
     lastBridgeRefreshAt = Date.now();
     void refreshBridgeStatus();
   }
+  if (bridgePollInterval) scheduleBridgePoll();
+  if (typeof automationsTabOpen === 'boolean' && automationsTabOpen && !document.hidden) {
+    if (typeof refreshAutomationsList === 'function') void refreshAutomationsList(true);
+    if (typeof scheduleAutomationsRefresh === 'function') scheduleAutomationsRefresh();
+  }
+});
+window.addEventListener('antifan:memory-pressure', () => {
+  try { terminalWebglLru?.trimTo?.(2); } catch {}
 });
 document.addEventListener('visibilitychange', () => {
   const hidden = Boolean(document.hidden);
   document.body?.classList?.toggle('af-hidden', hidden);
   if (hidden) {
+    terminalComposing = false;
     wasHiddenSinceLastVisible = true;
     syncTerminalCursorBlink();
     try { terminalWebglLru?.evictHidden?.(); } catch {}
@@ -3487,13 +3816,73 @@ function writeTermAsync(term, data) {
 // trailing window for parse cost, but size it to what the scrollback can actually hold.
 // The main process still owns the full transcript for delta recovery.
 const MAX_HYDRATION_WRITE_CHARS = 2 * 1024 * 1024;
+const TUI_REDRAW_NUDGE_DELAY_MS = 50;
+const TUI_REDRAW_NUDGE_COOLDOWN_MS = 2000;
+const lastTuiRedrawNudgeAtBySession = new Map();
+
+function cancelTuiRedrawNudge(item) {
+  if (!item || !item.tuiRedrawNudgeTimer) return;
+  clearTimeout(item.tuiRedrawNudgeTimer);
+  item.tuiRedrawNudgeTimer = null;
+}
+
+/**
+ * Forces a live ConPTY TUI (omp / agy / claude / codex) to perform a full-screen repaint +
+ * terminal-mode re-sync after an authoritative rehydration at identical dimensions.
+ * Windows ConPTY ignores no-op same-size resizes, so nudging `cols - 1` -> `cols` is what
+ * delivers WINDOW_BUFFER_SIZE_EVENT without changing xterm's visual grid.
+ */
+function nudgeLiveTuiRedraw(item, sessionId) {
+  if (!item || item.released || !sessionId || !api?.resizeTerminalTo) return;
+  if (document.hidden || !item.paneEl || !item.paneEl.classList.contains('active')) return;
+  const session = findSession(sessionId);
+  if (!session || session.state !== 'running') return;
+  const cols = item.term?.cols || 0;
+  const rows = item.term?.rows || 0;
+  if (cols <= MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS) return;
+  const now = Date.now();
+  const lastAt = lastTuiRedrawNudgeAtBySession.get(sessionId) || 0;
+  if (now - lastAt < TUI_REDRAW_NUDGE_COOLDOWN_MS) return;
+  lastTuiRedrawNudgeAtBySession.set(sessionId, now);
+  cancelTuiRedrawNudge(item);
+  try {
+    api.resizeTerminalTo(sessionId, cols - 1, rows);
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (item) item.tuiRedrawNudgeTimer = null;
+    if (!item || item.released) return;
+    const curCols = item.term?.cols || cols;
+    const curRows = item.term?.rows || rows;
+    try {
+      api.resizeTerminalTo(sessionId, curCols, curRows);
+    } catch {}
+  }, TUI_REDRAW_NUDGE_DELAY_MS);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  item.tuiRedrawNudgeTimer = timer;
+}
+
+function compactHydrationText(raw) {
+  if (!raw) return { text: '', collapsedFrames: 0, hadTuiSync: false };
+  if (typeof window.compactHydrationTranscript === 'function') {
+    return window.compactHydrationTranscript(raw);
+  }
+  const hadTuiSync = /\x1b\[\?2026[hl]|\x1b\[\?1049h|\x1b\[\d+A/.test(raw);
+  return { text: raw, collapsedFrames: 0, hadTuiSync };
+}
+
 function sliceHydrationTail(snapshot) {
-  if (!snapshot || snapshot.length <= MAX_HYDRATION_WRITE_CHARS) return snapshot || '';
-  let raw = snapshot.slice(-MAX_HYDRATION_WRITE_CHARS);
-  if (raw.charCodeAt(0) >= 0xdc00 && raw.charCodeAt(0) <= 0xdfff) raw = raw.slice(1);
-  const firstNl = raw.indexOf('\n');
-  if (firstNl !== -1 && firstNl < 4096) raw = raw.slice(firstNl + 1);
-  return `\x1b[0m${raw}`;
+  if (!snapshot) return '';
+  let raw = snapshot;
+  if (raw.length > MAX_HYDRATION_WRITE_CHARS) {
+    raw = raw.slice(-MAX_HYDRATION_WRITE_CHARS);
+    if (raw.charCodeAt(0) >= 0xdc00 && raw.charCodeAt(0) <= 0xdfff) raw = raw.slice(1);
+    const firstNl = raw.indexOf('\n');
+    if (firstNl !== -1 && firstNl < 4096) raw = raw.slice(firstNl + 1);
+    raw = `\x1b[0m${raw}`;
+  }
+  return compactHydrationText(raw).text;
 }
 
 async function resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq) {
@@ -3501,14 +3890,35 @@ async function resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq
     try {
       const res = await api.getFullBuffer(sessionId);
       if (res && typeof res.buffer === 'string') {
-        return { snapshot: sliceHydrationTail(res.buffer), snapshotSeq: res.snapshotThroughSeq || 0, authoritative: true };
+        const sliced = res.buffer.length > MAX_HYDRATION_WRITE_CHARS
+          ? (() => {
+            let tail = res.buffer.slice(-MAX_HYDRATION_WRITE_CHARS);
+            if (tail.charCodeAt(0) >= 0xdc00 && tail.charCodeAt(0) <= 0xdfff) tail = tail.slice(1);
+            const firstNl = tail.indexOf('\n');
+            if (firstNl !== -1 && firstNl < 4096) tail = tail.slice(firstNl + 1);
+            return `\x1b[0m${tail}`;
+          })()
+          : res.buffer;
+        const compacted = compactHydrationText(sliced);
+        return {
+          snapshot: compacted.text,
+          snapshotSeq: res.snapshotThroughSeq || 0,
+          authoritative: true,
+          hadTuiSync: compacted.hadTuiSync,
+        };
       }
     } catch {}
   }
   // Preview fallback: `providedSnapshot` is the broadcast tail (a few KiB), not
   // the transcript. Report it non-authoritative so callers never reset() a pane
   // with history on data that cannot replace it.
-  return { snapshot: providedSnapshot || '', snapshotSeq: providedSeq || 0, authoritative: false };
+  const compacted = compactHydrationText(providedSnapshot || '');
+  return {
+    snapshot: compacted.text,
+    snapshotSeq: providedSeq || 0,
+    authoritative: false,
+    hadTuiSync: compacted.hadTuiSync,
+  };
 }
 
 const TERMINAL_SWITCH_SLOW_MS = 100;
@@ -3563,7 +3973,7 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
   item.activeHydratingEpoch = currentEpoch;
 
   try {
-    const { snapshot, snapshotSeq, authoritative } = await resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq);
+    const { snapshot, snapshotSeq, authoritative, hadTuiSync } = await resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq);
     if (item.released || item.hydrationEpoch !== currentEpoch) return;
     if (!authoritative && paneHasRenderedContent(item.term)) {
       // getFullBuffer failed or was scope-refused: only the broadcast preview
@@ -3581,6 +3991,7 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
     } catch {}
     // Clear before awaiting writeTermAsync so chunks arriving while the snapshot
     // writes still mark pendingQueue invalidated instead of being wiped afterward.
+    cancelDeltaReplay(item);
     try { item.pendingQueue?.clear?.(); } catch {}
     item.onDeltaFlushDone = null;
 
@@ -3617,6 +4028,9 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
     } else if (!item.released && item.paneEl && item.paneEl.classList.contains('active') && viewportAtBottom(item.term)) {
       item.term.scrollToBottom();
     }
+    if (authoritative && hadTuiSync && !item.released) {
+      nudgeLiveTuiRedraw(item, sessionId);
+    }
   } finally {
     if (item.hydrationEpoch === currentEpoch) {
       item.activeHydratingEpoch = null;
@@ -3632,7 +4046,7 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
   pane.activeHydratingEpoch = currentEpoch;
 
   try {
-    const { snapshot, snapshotSeq, authoritative } = await resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq);
+    const { snapshot, snapshotSeq, authoritative, hadTuiSync } = await resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq);
 
     if (pane.released || pane.hydrationEpoch !== currentEpoch) return;
 
@@ -3688,14 +4102,15 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
 }
 // A busy TUI redraw costs the DOM renderer a layout + paint pass per frame in this
 // renderer and the GPU process; WebGL draws the same frame from a glyph atlas. Keep
-// up to 8 recently used WebGL contexts warm across tab switches (LRU), evicting only
-// the oldest context when the cap is exceeded; on context loss, log once and retry
-// with backoff before keeping the pane on the DOM renderer.
+// up to 4 recently used WebGL contexts warm across tab switches (LRU — enough for
+// active + split panes while cutting GPU memory/context overhead on <=16 GB hosts),
+// evicting only the oldest context when the cap is exceeded; on context loss, log
+// once and retry with backoff before keeping the pane on the DOM renderer.
 const TerminalWebglLruCtor =
   window.TerminalWebglLru
   || (typeof TerminalWebglLru === 'function' ? TerminalWebglLru : null);
 const terminalWebglLru = typeof TerminalWebglLruCtor === 'function'
-  ? new TerminalWebglLruCtor({ maxContexts: 8, maxRetries: 3, baseBackoffMs: 250 })
+  ? new TerminalWebglLruCtor({ maxContexts: 4, maxRetries: 3, baseBackoffMs: 250 })
   : null;
 
 function paneWebglKey(item) {
@@ -5082,9 +5497,6 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   setupTerminalClipboard(sTerm);
 
   mainPane.appendChild(paneEl);
-  if (globalResizeObserver) {
-    try { globalResizeObserver.observe(paneEl); } catch {}
-  }
   // Propose and apply initial sizing if DOM container has valid layout
   try {
     const propose = sFit.proposeDimensions();
@@ -5185,10 +5597,12 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       ? (typeof snapshot === 'string' ? snapshot : (typeof s.buffer === 'string' ? s.buffer : ''))
       : (typeof s.buffer === 'string' ? s.buffer : '');
     const seq = s.id === currentActiveId ? (snapshotThroughSeq || s.snapshotThroughSeq || 0) : (s.snapshotThroughSeq || 0);
-    // A session with no transcript has nothing to parse, so materializing it cannot
-    // cost startup time; only content-bearing background panes are deferred.
+    // Only the active session materializes an xterm eagerly. Every background session —
+    // including a freshly minted empty worker (terminal.create) — stays lazy until first
+    // activation so background spawns never allocate xterm DOM, fire ResizeObserver refits,
+    // or issue getFullBuffer/resizeTerminalTo/syncTerminalView IPCs while the user types.
     const exists = rawTerminalPool.has(s.id);
-    const isEager = s.id === currentActiveId || !sessionSnapshot;
+    const isEager = s.id === currentActiveId;
     if (!exists && !isEager) {
       // Lazy background session: defer pane creation and transcript parsing until first activation
       continue;
@@ -5215,19 +5629,17 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       const justBecameActive = !wasActive;
       item.paneEl.classList.add('active');
       item.hiddenSinceMs = null;
-      if (justBecameActive || !item.lastActivatedSeq) item.lastActivatedSeq = ++terminalPaneActivationSeq;
+      const needsActivationFit = justBecameActive || !item.lastActivatedSeq;
+      if (needsActivationFit) item.lastActivatedSeq = ++terminalPaneActivationSeq;
       setPaneWebgl(item, true);
-      if (globalResizeObserver) {
-        try { globalResizeObserver.observe(item.paneEl); } catch {}
-      }
-      item.isProgrammaticScroll = true;
+      if (needsActivationFit) item.isProgrammaticScroll = true;
       if (item.needsRehydrate) {
         // Hidden panes buffer contiguous output in pendingQueue; replay only the
         // missing delta without term.reset() unless overflow, gap, or truncation
         // requires falling back to atomicHydratePane.
         const switchStartMs = performance.now();
         item.needsRehydrate = false;
-        const drained = item.pendingQueue ? item.pendingQueue.drain(item.lastRenderedSeq || 0) : null;
+        const drained = drainPendingDelta(item);
         const canApplyDelta = Boolean(
           drained &&
           drained.ok &&
@@ -5241,13 +5653,12 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
             item.lastRenderedSeq = drained.throughSeq;
             item.pendingWriteAckSeq = drained.throughSeq;
           }
-          if (drained.data.length > 0) {
-            item.onDeltaFlushDone = () => {
+          if (drained.batches.length > 0) {
+            replayDeltaBatches(item, drained.batches, () => {
               if (!item.released) {
-                logTerminalSwitchTiming(id, 'delta', switchStartMs, `chars=${drained.data.length}`);
+                logTerminalSwitchTiming(id, 'delta', switchStartMs, `chars=${drained.charCount}`);
               }
-            };
-            writeToTerminalPane(item, drained.data);
+            });
           } else {
             if (drained.throughSeq > 0) {
               scheduleCoalescedAck(id, item.sessionGeneration || 0, drained.throughSeq);
@@ -5268,9 +5679,13 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
           });
         }
       }
+      // Session pushes also report background lifecycle changes. They are not geometry
+      // changes and must not interrupt the terminal with full repaints and refits.
+      if (!needsActivationFit) continue;
+      const activation = item.lastActivatedSeq;
       const doRefit = () => {
         try {
-          if (item.released) return;
+          if (item.released || item.lastActivatedSeq !== activation || !item.paneEl.classList.contains('active')) return;
           const propose = item.fit.proposeDimensions();
           if (propose && propose.cols >= MIN_TERMINAL_COLS && propose.rows >= MIN_TERMINAL_ROWS && item.paneEl.clientWidth > 50) {
             if (item.term.cols !== propose.cols || item.term.rows !== propose.rows) {
@@ -5322,7 +5737,7 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       // layout settles — otherwise the reflow's scroll event reads the pane as bottom-anchored
       // and discards the reader's place for good.
       setTimeout(() => {
-        if (item.released) return;
+        if (item.released || item.lastActivatedSeq !== activation) return;
         item.isProgrammaticScroll = false;
         if (!item.paneEl.classList.contains('active')) return;
         if (typeof item.savedViewportY !== 'number') return;
@@ -5407,6 +5822,13 @@ const spaceSplitsButton = document.getElementById('btnSpaceSplits');
 let spaceSplitsInfo = null;
 let spaceSplitsQueriedFor = '';
 let spaceSplitsRequestSeq = 0;
+
+// Wave 2 state: Custom Folder Groups & sidebar quick-actions chrome (declared before
+// `refreshManagerHubButtons()` runs at boot to avoid any temporal dead zone).
+let customFolderGroups = [];
+let customFolderGroupsLoaded = false;
+const customFolderGroupHeaders = new Map();
+let sidebarFolderGroupsBarEl = null;
 
 // Fix: ONLY ONE listener on btnNewTerminal (prevent duplicate terminals)
 if (btnNewTerminal) {
@@ -5599,11 +6021,10 @@ tabSearchInput.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter' && tabSearchActive) {
     e.preventDefault();
     // A search is also a switcher: Enter opens the first tab that survived the filter.
-    const first = tabsEl.querySelector('.terminal-tab-wrap');
-    const sid = first ? first.getAttribute('data-session-id') : '';
-    if (sid) {
-      api?.switchTerminal(sid);
+    const button = tabsEl.querySelector('.terminal-tab-wrap .terminal-tab');
+    if (button) {
       tabSearchInput.blur();
+      button.click();
     }
   }
 });
@@ -5764,7 +6185,10 @@ function layoutSplitRow() {
   }
   desired.forEach((node, index) => {
     const current = splitRowEl.children[index];
-    if (current !== node) splitRowEl.insertBefore(node, current || null);
+    if (current === node) return;
+    // insertBefore detaches a mounted pane, cancelling its textarea's composition.
+    if (node.parentNode === splitRowEl) splitRowEl.moveBefore(node, current || null);
+    else splitRowEl.insertBefore(node, current || null);
   });
 }
 
@@ -7781,12 +8205,25 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
  * follows: the main process keeps the active session base-scoped, so a split resolves to
  * the parent that owns it, and the pushed session state owns which split is mounted.
  */
+// A push generated before the user's click still carries the previous active session. Applying it
+// after the click reverts the strip (the click "does not change the tab") until the switch echo
+// arrives, so the locally requested selection wins until main echoes it, the request goes stale,
+// or the session disappears.
+let pendingActiveRequest = null;
+const PENDING_ACTIVE_TTL_MS = 4000;
+
 function activateTabLocally(targetId) {
   if (!targetId) return;
   const resolvedId = findSession(targetId)?.splitOf || targetId;
   clearWebSelection();
   closeAutomationsTab(true);
   if (resolvedId === activeId) return;
+  const request = {
+    id: resolvedId,
+    at: Date.now(),
+    confirmedId: pendingActiveRequest?.confirmedId ?? activeId,
+  };
+  pendingActiveRequest = request;
   activeId = resolvedId;
   forEachTabWrap((el) => {
     el.classList.toggle('active', el.getAttribute('data-session-id') === activeId);
@@ -7799,7 +8236,17 @@ function activateTabLocally(targetId) {
   // report is also what keeps a popout's own binding current, so a route that resolves "this
   // window's session" resolves to what the user is looking at. Only a selection reports: traffic
   // stays out of this path (a gap recovered by an ack never repoints anything).
-  api?.switchTerminal(targetId);
+  const undoRefusedSwitch = () => {
+    if (pendingActiveRequest !== request) return;
+    pendingActiveRequest = null;
+    activeId = request.confirmedId;
+    reconcileSplitPanes();
+    renderTabs();
+    syncTerminalPool(sessions, activeId);
+  };
+  void Promise.resolve(api?.switchTerminal(targetId)).then((switched) => {
+    if (switched === false) undoRefusedSwitch();
+  }, undoRefusedSwitch);
 }
 
 /** Group key whose strip must stay on screen after the last tab of that group closes. */
@@ -8942,6 +9389,8 @@ function buildLeaderBoardSection(leader, workers) {
 function leaderBoardFocusTarget(body) {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   if (!active || active === body || typeof active.closest !== 'function' || !body.contains(active)) return null;
+  const needsInputId = typeof active.getAttribute === 'function' ? active.getAttribute('data-needs-input') : null;
+  if (needsInputId) return { kind: 'needs-input', id: needsInputId };
   const row = active.closest('.leader-board-row');
   if (row) return { kind: 'row', id: row.getAttribute('data-session-id') };
   const section = active.closest('.leader-board-section');
@@ -8952,7 +9401,10 @@ function leaderBoardFocusTarget(body) {
 function restoreLeaderBoardFocus(body, target) {
   if (!target || !target.id) return;
   let el = null;
-  if (target.kind === 'row') {
+  if (target.kind === 'needs-input') {
+    el = Array.from(body.querySelectorAll('.needs-you-input'))
+      .find((candidate) => candidate.getAttribute('data-needs-input') === target.id) || null;
+  } else if (target.kind === 'row') {
     const row = Array.from(body.querySelectorAll('.leader-board-row'))
       .find((candidate) => candidate.getAttribute('data-session-id') === target.id);
     el = row ? row.querySelector('.leader-board-row-open') : null;
@@ -8964,11 +9416,295 @@ function restoreLeaderBoardFocus(body, target) {
   try { if (el) el.focus({ preventScroll: true }); } catch {}
 }
 
+let leaderNeedsYouItems = [];
+let leaderNeedsYouFetchInFlight = false;
+const leaderNeedsYouSubmittingIds = new Set();
+const leaderNeedsYouDrafts = new Map();
+const leaderNeedsYouErrors = new Map();
+
+function updateLeaderNeedsYouBadge() {
+  const btn = document.getElementById('btnLeaderBoard');
+  if (!btn) return;
+  const count = Array.isArray(leaderNeedsYouItems) ? leaderNeedsYouItems.length : 0;
+  let badge = document.getElementById('leaderBoardNeedsBadge');
+  if (!badge && count > 0) {
+    badge = document.createElement('span');
+    badge.id = 'leaderBoardNeedsBadge';
+    badge.className = 'leader-board-needs-badge';
+    btn.appendChild(badge);
+  }
+  if (badge) {
+    badge.textContent = count > 99 ? '99+' : String(count);
+    badge.hidden = count === 0;
+  }
+  btn.classList.toggle('has-needs-you', count > 0);
+  btn.title = count > 0
+    ? `Bảng Worker — ${count} mục Cần duyệt (Needs You)`
+    : 'Bảng Worker & Cần duyệt (Needs You)';
+}
+
+async function fetchLeaderNeedsYou() {
+  if (typeof api?.listLeaderNeedsYou !== 'function' || leaderNeedsYouFetchInFlight) return;
+  leaderNeedsYouFetchInFlight = true;
+  let reply;
+  try {
+    reply = await api.listLeaderNeedsYou();
+  } catch {
+    return;
+  } finally {
+    leaderNeedsYouFetchInFlight = false;
+  }
+  if (!reply || typeof reply !== 'object' || reply.ok !== true || !Array.isArray(reply.items)) return;
+  leaderNeedsYouItems = reply.items.filter((item) => item && typeof item === 'object' && typeof item.id === 'string');
+  updateLeaderNeedsYouBadge();
+  refreshLeaderBoard();
+}
+
+let needsYouLightboxOpen = false;
+
+function openNeedsYouLightbox(src, caption) {
+  const overlay = document.getElementById('needsYouLightbox');
+  const img = document.getElementById('needsYouLightboxImg');
+  const cap = document.getElementById('needsYouLightboxCaption');
+  if (!overlay || !img) return;
+  img.src = src;
+  if (cap) cap.textContent = caption || '';
+  needsYouLightboxOpen = true;
+  overlay.style.display = 'flex';
+}
+
+function closeNeedsYouLightbox() {
+  needsYouLightboxOpen = false;
+  const overlay = document.getElementById('needsYouLightbox');
+  if (overlay) overlay.style.display = 'none';
+}
+
+document.getElementById('needsYouLightboxClose')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeNeedsYouLightbox();
+});
+document.getElementById('needsYouLightbox')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeNeedsYouLightbox();
+});
+
+async function submitLeaderNeedsYouAnswer(item, rawAnswer) {
+  const answer = typeof rawAnswer === 'string' ? rawAnswer.trim() : '';
+  if (!item || !item.id) return;
+  if (!answer) {
+    leaderNeedsYouErrors.set(item.id, 'Vui lòng chọn phương án hoặc nhập câu trả lời.');
+    refreshLeaderBoard();
+    return;
+  }
+  if (typeof api?.answerLeaderNeedsYou !== 'function') {
+    leaderNeedsYouErrors.set(item.id, 'Preload chưa hỗ trợ answerLeaderNeedsYou.');
+    refreshLeaderBoard();
+    return;
+  }
+  leaderNeedsYouSubmittingIds.add(item.id);
+  leaderNeedsYouErrors.delete(item.id);
+  refreshLeaderBoard();
+  try {
+    const payload = {
+      id: item.id,
+      source: 'leader-question',
+      answer,
+      ...(item.jobId ? { jobId: item.jobId } : {}),
+    };
+    const res = await api.answerLeaderNeedsYou(payload);
+    if (!res || res.ok !== true) {
+      leaderNeedsYouErrors.set(item.id, res?.error || 'Không gửi được câu trả lời.');
+    } else {
+      leaderNeedsYouItems = leaderNeedsYouItems.filter((x) => x.id !== item.id);
+      leaderNeedsYouDrafts.delete(item.id);
+      leaderNeedsYouErrors.delete(item.id);
+      updateLeaderNeedsYouBadge();
+      showTerminalNotice(`Đã duyệt: ${item.title || item.id}`);
+      void fetchLeaderNeedsYou();
+    }
+  } catch (err) {
+    leaderNeedsYouErrors.set(item.id, err?.message || String(err));
+  } finally {
+    leaderNeedsYouSubmittingIds.delete(item.id);
+    refreshLeaderBoard();
+  }
+}
+
+function normalizeNeedsYouOption(opt) {
+  if (typeof opt === 'string') {
+    return { label: opt, value: opt, recommended: false };
+  }
+  if (opt && typeof opt === 'object') {
+    const label = String(opt.label || opt.text || opt.value || '').trim();
+    const value = String(opt.value ?? opt.label ?? opt.text ?? '').trim();
+    if (!label && !value) return null;
+    return {
+      label: label || value,
+      value: value || label,
+      recommended: Boolean(opt.recommended || opt.isRecommended),
+    };
+  }
+  return null;
+}
+
+function buildLeaderNeedsYouSection() {
+  if (!Array.isArray(leaderNeedsYouItems) || leaderNeedsYouItems.length === 0) return null;
+  const section = document.createElement('section');
+  section.className = 'leader-needs-you-section';
+  section.setAttribute('data-role', 'needs-you-section');
+
+  const head = document.createElement('div');
+  head.className = 'leader-needs-you-head';
+  const title = document.createElement('span');
+  title.className = 'leader-needs-you-title';
+  title.textContent = 'Cần duyệt (Needs You)';
+  const countPill = document.createElement('span');
+  countPill.className = 'leader-needs-you-count';
+  countPill.textContent = String(leaderNeedsYouItems.length);
+  head.append(title, countPill);
+  section.appendChild(head);
+
+  const list = document.createElement('div');
+  list.className = 'leader-needs-you-list';
+
+  for (const item of leaderNeedsYouItems) {
+    const isSubmitting = leaderNeedsYouSubmittingIds.has(item.id);
+    const card = document.createElement('article');
+    card.className = `needs-you-card${isSubmitting ? ' is-submitting' : ''}`;
+    card.setAttribute('data-needs-id', item.id);
+    card.setAttribute('data-needs-source', item.source || 'leader-question');
+
+    const top = document.createElement('div');
+    top.className = 'needs-you-card-top';
+    const cardTitle = document.createElement('span');
+    cardTitle.className = 'needs-you-card-title';
+    cardTitle.textContent = item.title || item.jobId || item.id;
+    const sourceBadge = document.createElement('span');
+    sourceBadge.className = 'needs-you-source-badge is-leader';
+    sourceBadge.textContent = 'Leader';
+    top.append(cardTitle, sourceBadge);
+    card.appendChild(top);
+
+    const questionText = item.question || item.text || item.prompt || item.summary || '';
+    if (questionText) {
+      const q = document.createElement('div');
+      q.className = 'needs-you-question';
+      q.textContent = questionText;
+      card.appendChild(q);
+    }
+
+    const rawAttachments = Array.isArray(item.attachments)
+      ? item.attachments
+      : (Array.isArray(item.images) ? item.images : []);
+    const validThumbs = rawAttachments
+      .map((att) => {
+        if (typeof att === 'string' && att.startsWith('data:image/')) {
+          return { src: att, label: 'Ảnh đính kèm' };
+        }
+        if (att && typeof att === 'object') {
+          const src = att.dataUrl || att.src || '';
+          if (typeof src === 'string' && src.startsWith('data:image/')) {
+            return { src, label: att.label || att.name || att.path || 'Ảnh đính kèm' };
+          }
+        }
+        return null;
+      })
+      .filter(Boolean);
+    if (validThumbs.length > 0) {
+      const thumbsRow = document.createElement('div');
+      thumbsRow.className = 'needs-you-thumbs';
+      for (const thumb of validThumbs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'needs-you-thumb-btn';
+        btn.title = `${thumb.label} — bấm để phóng to`;
+        const img = document.createElement('img');
+        img.className = 'needs-you-thumb-img';
+        img.src = thumb.src;
+        img.alt = thumb.label;
+        btn.appendChild(img);
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          openNeedsYouLightbox(thumb.src, thumb.label);
+        };
+        thumbsRow.appendChild(btn);
+      }
+      card.appendChild(thumbsRow);
+    }
+
+    const options = Array.isArray(item.options)
+      ? item.options.map(normalizeNeedsYouOption).filter(Boolean)
+      : [];
+    if (options.length > 0) {
+      const optRow = document.createElement('div');
+      optRow.className = 'needs-you-options';
+      for (const opt of options) {
+        const optBtn = document.createElement('button');
+        optBtn.type = 'button';
+        optBtn.className = `needs-you-opt-btn${opt.recommended ? ' is-recommended' : ''}`;
+        optBtn.disabled = isSubmitting;
+        optBtn.textContent = opt.recommended ? `★ ${opt.label}` : opt.label;
+        if (opt.recommended) optBtn.title = 'Phương án đề xuất — bấm 1 chạm để duyệt';
+        optBtn.onclick = (e) => {
+          e.stopPropagation();
+          void submitLeaderNeedsYouAnswer(item, opt.value);
+        };
+        optRow.appendChild(optBtn);
+      }
+      card.appendChild(optRow);
+    }
+
+    const replyRow = document.createElement('div');
+    replyRow.className = 'needs-you-reply-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'needs-you-input';
+    input.setAttribute('data-needs-input', item.id);
+    input.placeholder = 'Nhập câu trả lời nhanh…';
+    input.value = leaderNeedsYouDrafts.get(item.id) || '';
+    input.disabled = isSubmitting;
+    input.addEventListener('input', () => {
+      leaderNeedsYouDrafts.set(item.id, input.value);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        void submitLeaderNeedsYouAnswer(item, input.value);
+      }
+    });
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'needs-you-send-btn';
+    sendBtn.textContent = isSubmitting ? 'Đang gửi…' : 'Gửi';
+    sendBtn.disabled = isSubmitting;
+    sendBtn.onclick = (e) => {
+      e.stopPropagation();
+      void submitLeaderNeedsYouAnswer(item, input.value);
+    };
+    replyRow.append(input, sendBtn);
+    card.appendChild(replyRow);
+
+    const errText = leaderNeedsYouErrors.get(item.id);
+    if (errText) {
+      const errEl = document.createElement('div');
+      errEl.className = 'needs-you-error';
+      errEl.textContent = errText;
+      card.appendChild(errEl);
+    }
+
+    list.appendChild(card);
+  }
+  section.appendChild(list);
+  return section;
+}
+
 /** Rebuild the board body from the live `sessions` and `runCards`. */
 function renderLeaderBoardBody(body) {
   const focusTarget = leaderBoardFocusTarget(body);
   body.innerHTML = '';
   while (body.firstChild) body.removeChild(body.firstChild);
+  const needsYouSection = buildLeaderNeedsYouSection();
+  if (needsYouSection) body.appendChild(needsYouSection);
   const list = Array.isArray(sessions) ? sessions : [];
   const leaders = list.filter((s) => s.leader === true && !s.splitOf);
   const leaderIds = new Set(leaders.map((s) => s.id));
@@ -8976,10 +9712,13 @@ function renderLeaderBoardBody(body) {
   // its own so it neither vanishes from the board nor reads as a normal terminal.
   const orphans = list.filter((s) => typeof s.workerOf === 'string' && s.workerOf && !leaderIds.has(s.workerOf) && !s.splitOf);
   if (leaders.length === 0 && orphans.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'leader-board-empty';
-    empty.textContent = 'Chưa có Leader nào. Bấm chuột phải vào một terminal → “Đặt làm Leader”, rồi chạy OMP trong terminal đó để nó điều phối các terminal khác.';
-    body.appendChild(empty);
+    if (!needsYouSection) {
+      const empty = document.createElement('div');
+      empty.className = 'leader-board-empty';
+      empty.textContent = 'Chưa có Leader nào. Bấm chuột phải vào một terminal → “Đặt làm Leader”, rồi chạy OMP trong terminal đó để nó điều phối các terminal khác.';
+      body.appendChild(empty);
+    }
+    restoreLeaderBoardFocus(body, focusTarget);
     return;
   }
   for (const leader of leaders) {
@@ -9019,6 +9758,7 @@ function openLeaderBoard() {
   const close = (returnFocus) => {
     if (closed) return;
     closed = true;
+    closeNeedsYouLightbox();
     dialog.style.display = 'none';
     document.removeEventListener('keydown', onDocumentKeydown);
     document.removeEventListener('click', onDocumentClick);
@@ -9031,10 +9771,18 @@ function openLeaderBoard() {
     }
   };
   const onDocumentClick = (e) => {
+    const lb = document.getElementById('needsYouLightbox');
+    if (needsYouLightboxOpen && lb && lb.contains(e.target)) return;
     if (!modal.contains(e.target)) close();
   };
   const onDocumentKeydown = (e) => {
-    if (e.key === 'Escape') close(true);
+    if (e.key === 'Escape') {
+      if (needsYouLightboxOpen) {
+        closeNeedsYouLightbox();
+        return;
+      }
+      close(true);
+    }
   };
   const render = () => renderLeaderBoardBody(body);
 
@@ -9051,6 +9799,7 @@ function openLeaderBoard() {
   activeLeaderBoardClose = close;
   render();
   fetchLeaderJobs();
+  void fetchLeaderNeedsYou();
   dialog.style.display = 'flex';
   // The click that opened the board is still bubbling: listening for the outside click only
   // after it has passed keeps the board from closing on the gesture that opened it.
@@ -9060,7 +9809,7 @@ function openLeaderBoard() {
     document.addEventListener('keydown', onDocumentKeydown);
   }, 10);
   // "5 giây trước" goes stale between pushes, so the ages are re-read while the board is open.
-  tick = setInterval(() => { if (!document.hidden) { fetchLeaderJobs(); render(); } }, LEADER_BOARD_TICK_MS);
+  tick = setInterval(() => { if (!document.hidden) { fetchLeaderJobs(); void fetchLeaderNeedsYou(); render(); } }, LEADER_BOARD_TICK_MS);
   try { if (closeBtn) closeBtn.focus(); } catch {}
 }
 
@@ -9405,6 +10154,8 @@ function ensureCategoryHeader(group) {
   header.classList.toggle('is-folder-group', isFolderLikeGroup(group));
   header.classList.toggle('is-project-group', group.kind === 'project');
   header.classList.toggle('is-awake-promoted', group.promoted === true);
+  const isSleepSection = isSharedManagerShell() && terminalTabLayout === 'sidebar' && isDerivedGroupKey(group.key) && group.promoted !== true;
+  header.classList.toggle('is-sleep-section', isSleepSection);
   header.setAttribute('data-group-kind', group.kind === 'capsule' || group.kind === 'folder' || group.kind === 'project' || group.kind === 'shell' ? group.kind : 'category');
   // The tab count the strip will show; the right-click menu reads it instead of the row drawing it.
   if (tabStripActive) header.setAttribute('data-tab-count', String(group.items.filter((s) => s && !s.splitOf).length));
@@ -9487,12 +10238,42 @@ function ensureCategoryHeader(group) {
   const titleHint = [group.hint, staleNote].filter(Boolean).join(' · ');
   const reorderHint = header.classList.contains('is-project-draggable')
     ? (group.promoted === true
-      ? 'đang hoạt động: tạm đưa lên đầu, về chỗ cũ khi ngủ · kéo để sắp xếp (Alt+↑/↓)'
-      : 'kéo để sắp xếp (Alt+↑/↓)')
+      ? 'Active — đang hoạt động: tạm đưa lên đầu, tự về mục Sleep khi ngủ · kéo để sắp xếp (Alt+↑/↓)'
+      : 'Sleep — đang ngủ: bấm để mở lại hoặc đánh thức · kéo để sắp xếp (Alt+↑/↓)')
     : '';
   const titleHintFull = [titleHint, reorderHint].filter(Boolean).join(' · ');
   header.title = titleHintFull ? `${collapseTitle} — ${titleHintFull}` : collapseTitle;
   return header;
+}
+
+/** Cached `SLEEP` divider header separating awake projects above from sleeping parent-folder blocks below. */
+let sleepZoneHeaderEl = null;
+
+function ensureSleepZoneHeader(count, hasActiveAbove) {
+  let el = sleepZoneHeaderEl;
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'terminal-tab-zone-header is-zone-sleep';
+    el.setAttribute('data-zone', 'sleep');
+    el.setAttribute('role', 'separator');
+    const indicator = document.createElement('span');
+    indicator.className = 'terminal-tab-zone-icon';
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.textContent = '☾';
+    const label = document.createElement('span');
+    label.className = 'terminal-tab-zone-label';
+    label.textContent = 'Sleep';
+    const badge = document.createElement('span');
+    badge.className = 'terminal-tab-zone-count';
+    el.append(indicator, label, badge);
+    el.title = 'Sleep — Các dự án đang ngủ (chưa chạy terminal)';
+    sleepZoneHeaderEl = el;
+  }
+  const badge = el.querySelector('.terminal-tab-zone-count');
+  const nextText = String(count);
+  if (badge && badge.textContent !== nextText) badge.textContent = nextText;
+  el.classList.toggle('has-active-above', Boolean(hasActiveAbove));
+  return el;
 }
 
 /** Cached parent-folder block headers, by parent key. */
@@ -9742,7 +10523,7 @@ function showProjectHeaderMenu(e, header) {
     projectId = capsuleKey.slice(PROJECT_GROUP_PREFIX.length);
   }
   const folderPath = header.getAttribute('data-folder-path') || '';
-  const capsuleId = isCapsuleGroupKey(capsuleKey)
+  let capsuleId = isCapsuleGroupKey(capsuleKey)
     ? capsuleKey.slice(CAPSULE_GROUP_PREFIX.length)
     : (header.getAttribute('data-capsule-id') || '');
   // A folder section carries no project id, but the stored inventory knows which project(s)
@@ -9754,6 +10535,14 @@ function showProjectHeaderMenu(e, header) {
   const folderProjectIds = !projectId && folderPath ? projectIdsForFolderPath(folderPath) : [];
   const removeViaFolder = !projectId && folderProjectIds.length > 0;
   if (!projectId && folderProjectIds.length === 1) projectId = folderProjectIds[0];
+  if (!capsuleId && typeof resolveCapsuleIdForProject === 'function') {
+    capsuleId = resolveCapsuleIdForProject(projectId, folderPath);
+  }
+  const headerLabel = (header.querySelector('.terminal-tab-category-label')?.textContent || '').trim()
+    || (projectId && (projectStoredInfo.get(projectId) || {}).name)
+    || folderPath
+    || projectId
+    || capsuleId;
   const starred = Boolean(projectId && (projectAppearance.get(projectId) || {}).starred);
   const items = [];
   // A read-out, not an action: how many tabs the strip shows and what their runs are doing.
@@ -9768,8 +10557,24 @@ function showProjectHeaderMenu(e, header) {
     items.push({ label: 'Mở Space (.antifan/space.json)', run: () => openFolderSpace(folderPath, false) });
     items.push({ label: 'Tạo space.json từ trạng thái hiện tại', run: () => openFolderSpace(folderPath, true) });
   }
+  if (folderPath && typeof api?.listGitWorktrees === 'function') {
+    items.push({ label: 'Worktrees (Git)…', run: () => openWorktreeModal(folderPath, headerLabel) });
+  }
   if (capsuleId && typeof api?.capsuleGetBrief === 'function') {
     items.push({ label: 'Ghi chú dự án…', run: () => openCapsuleBriefDialog(capsuleId) });
+  }
+  if (capsuleId || projectId) {
+    items.push({
+      label: 'Đổi tên…',
+      run: () => openRenameProjectOrCapsuleModal({ capsuleId, projectId, currentLabel: headerLabel }),
+    });
+  }
+  if (capsuleId && typeof api?.relocateCapsule === 'function') {
+    items.push({ label: 'Đổi thư mục (Relocate)…', run: () => relocateCapsuleAction(capsuleId, headerLabel) });
+  }
+  if (isSharedManagerShell() && (projectId || capsuleId) && typeof api?.assignProjectToFolderGroup === 'function') {
+    const memberId = projectId || capsuleId;
+    items.push({ label: 'Gán vào nhóm…', run: () => openFolderGroupAssignPopover(e, memberId, header) });
   }
   if (projectId) {
     items.push({ label: starred ? 'Bỏ đánh dấu sao' : 'Đánh dấu sao', run: () => writeProjectAppearance(projectId, { starred: !starred }) });
@@ -9779,9 +10584,17 @@ function showProjectHeaderMenu(e, header) {
   if (projectId && isSharedManagerShell() && typeof api?.openProject === 'function') {
     items.push({ label: 'Mở dự án này', run: () => openProjectWindow(projectId) });
   }
+  if (capsuleId && typeof api?.removeCapsule === 'function') {
+    items.push({ divider: true });
+    items.push({
+      label: 'Gỡ khỏi sidebar',
+      danger: true,
+      run: () => openRemoveCapsuleConfirmModal(capsuleId, headerLabel),
+    });
+  }
   if (typeof api?.removeProject === 'function') {
     const removable = removeViaFolder ? folderProjectIds : (projectId ? [projectId] : []);
-    if (removable.length > 0) items.push({ divider: true });
+    if (removable.length > 0 && !(capsuleId && typeof api?.removeCapsule === 'function')) items.push({ divider: true });
     for (const pid of removable) {
       const stored = (projectStoredInfo.get(pid) || {}).name || pid;
       if (removeViaFolder) {
@@ -9843,18 +10656,23 @@ function showProjectHeaderMenu(e, header) {
  * project shell — shows none of them.
  */
 function refreshManagerHubButtons() {
-  const visible = isSharedManagerShell() && typeof api?.newTerminalInFolder === 'function';
+  const manager = isSharedManagerShell();
+  const visible = manager && typeof api?.newTerminalInFolder === 'function';
   if (btnNewInFolder) btnNewInFolder.style.display = visible ? 'flex' : 'none';
   if (newMenuBuilt) syncNewMenuToggle();
   const boardBtn = document.getElementById('btnLeaderBoard');
-  if (boardBtn) boardBtn.style.display = isSharedManagerShell() ? '' : 'none';
+  if (boardBtn) boardBtn.style.display = manager ? '' : 'none';
   const autoTabBtn = document.getElementById('btnAutomationsTab');
   if (autoTabBtn) autoTabBtn.style.display = typeof api?.automationList === 'function' ? '' : 'none';
   // Every "own window" entry now opens the Terminal Manager; inside it they would only
   // re-focus the window already in front of the user.
   for (const id of ['btnPopoutWindow', 'btnNewTerminalWindow']) {
     const btn = document.getElementById(id);
-    if (btn) btn.style.display = isSharedManagerShell() ? 'none' : '';
+    if (btn) btn.style.display = manager ? 'none' : '';
+  }
+  if (manager && typeof customFolderGroupsLoaded === 'boolean' && !customFolderGroupsLoaded && typeof refreshCustomFolderGroups === 'function') {
+    customFolderGroupsLoaded = true;
+    void refreshCustomFolderGroups(true);
   }
 }
 
@@ -10535,18 +11353,13 @@ function reorderTabChildren(ordered) {
   // One pinned row instead of two loose buttons: the search field and both create
   // actions travel together, and no tab drag can reorder them apart.
   const pinned = (tabToolbar && tabToolbar.parentNode === tabsEl) ? tabToolbar : null;
-  let ref = null;
-  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+  const offset = pinned ? 1 : 0;
+  if (pinned && tabsEl.firstChild !== pinned) tabsEl.insertBefore(pinned, tabsEl.firstChild);
+  for (let i = 0; i < ordered.length; i++) {
+    const at = tabsEl.children[i + offset];
     const el = ordered[i];
-    if (ref && ref.parentNode === tabsEl) {
-      tabsEl.insertBefore(el, ref);
-    } else {
-      tabsEl.appendChild(el);
-    }
-    ref = el;
-  }
-  if (pinned && tabsEl.firstChild !== pinned) {
-    tabsEl.insertBefore(pinned, tabsEl.firstChild);
+    // Re-inserting a row that already sits here blurs its focused descendant.
+    if (at !== el) tabsEl.insertBefore(el, at || null);
   }
 }
 
@@ -10557,7 +11370,113 @@ function reorderTabChildren(ordered) {
  */
 let revealedActiveKey = '';
 
+let renderTabsCallCount = 0;
+let skippedRedundantTabRenders = 0;
+let hasRenderedTabsAtLeastOnce = false;
+let lastRenderedSessionFingerprint = '';
+let renderTabsScheduledFrame = 0;
+let renderTabsScheduledPending = false;
+// Use native requestAnimationFrame coalescing in the live browser renderer; fall back
+// to synchronous execution in headless/vm harnesses whose stubbed rAF is non-native so
+// existing sync assertions stay deterministic (tests can opt in via setRenderTabsCoalescingMode).
+let renderTabsCoalescingMode = (typeof requestAnimationFrame === 'function'
+  && /\[native code\]/.test(Function.prototype.toString.call(requestAnimationFrame)))
+  ? 'raf'
+  : 'sync';
+
+function setRenderTabsCoalescingMode(mode) {
+  renderTabsCoalescingMode = mode === 'raf' ? 'raf' : 'sync';
+}
+
+function cancelScheduledRenderTabs() {
+  if (renderTabsScheduledFrame && typeof cancelAnimationFrame === 'function') {
+    try { cancelAnimationFrame(renderTabsScheduledFrame); } catch {}
+  }
+  renderTabsScheduledFrame = 0;
+  renderTabsScheduledPending = false;
+}
+
+const SESSION_PROJECTION_VOLATILE_KEYS = new Set([
+  'buffer',
+  'snapshot',
+  'snapshotThroughSeq',
+  'cols',
+  'rows',
+  'lastSeq',
+  'generation',
+  'tail',
+  'chunks',
+]);
+
+/**
+ * Compact structural fingerprint of the session list projection + strip state that
+ * `renderTabs()` reads. Excludes volatile terminal buffer/snapshot payloads so duplicate
+ * session broadcasts from Main can skip redundant DOM reconciliation while any metadata
+ * flip (`leader`, `workerOf`, `role`, `state`, `name`, `category`, etc.) always repaints.
+ */
+function computeSessionProjectionFingerprint(list, currentActiveId) {
+  const arr = Array.isArray(list) ? list : [];
+  const parts = [
+    currentActiveId || '',
+    terminalTabLayout || '',
+    tabSearchQuery || '',
+    stripSelectedGroupKey || '',
+    webSelectedProjectId || '',
+    promotionPending ? '1' : '0',
+    String(arr.length),
+  ];
+  for (let i = 0; i < arr.length; i += 1) {
+    const s = arr[i];
+    if (!s || typeof s !== 'object') {
+      parts.push('~');
+      continue;
+    }
+    const keys = Object.keys(s).sort();
+    const fields = [];
+    for (let k = 0; k < keys.length; k += 1) {
+      const key = keys[k];
+      if (SESSION_PROJECTION_VOLATILE_KEYS.has(key)) continue;
+      const val = s[key];
+      if (val === undefined) continue;
+      if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+        fields.push(`${key}=${String(val)}`);
+      } else if (Array.isArray(val)) {
+        fields.push(`${key}=[${val.map((item) => (item && typeof item === 'object' ? JSON.stringify(item) : String(item))).join(',')}]`);
+      } else {
+        try { fields.push(`${key}=${JSON.stringify(val)}`); } catch { fields.push(`${key}=?`); }
+      }
+    }
+    parts.push(fields.join('\x1f'));
+  }
+  return parts.join('\x1e');
+}
+
+/**
+ * Coalesce burst tab-strip repaints into a single animation frame while keeping
+ * `renderTabs()` itself synchronous for direct user gestures and test harnesses.
+ */
+function scheduleRenderTabs(options) {
+  const forceSync = Boolean(options && options.sync);
+  if (forceSync || renderTabsCoalescingMode !== 'raf' || typeof requestAnimationFrame !== 'function') {
+    cancelScheduledRenderTabs();
+    renderTabs();
+    return false;
+  }
+  if (renderTabsScheduledPending) return true;
+  renderTabsScheduledPending = true;
+  renderTabsScheduledFrame = requestAnimationFrame(() => {
+    renderTabsScheduledFrame = 0;
+    renderTabsScheduledPending = false;
+    renderTabs();
+  });
+  return true;
+}
+
 function renderTabs() {
+  cancelScheduledRenderTabs();
+  renderTabsCallCount += 1;
+  hasRenderedTabsAtLeastOnce = true;
+  lastRenderedSessionFingerprint = computeSessionProjectionFingerprint(sessions, activeId);
   const currentWraps = new Map();
   forEachTabWrap((el) => {
     const sid = el.getAttribute('data-session-id');
@@ -10724,8 +11643,89 @@ function renderTabs() {
   // business, and it stays reachable in the horizontal strip as a full-width row.
   const triageNode = ensureTriageSection();
   if (triageNode) ordered.push(triageNode);
+
+  // Manager sidebar custom folder groups bar & pinned custom groups at the top.
+  const showCustomGroupsChrome = isSharedManagerShell() && isSidebarLayout && !tabSearchActive;
+  const claimedByCustomGroup = new Set();
+  if (showCustomGroupsChrome) {
+    const bar = ensureSidebarFolderGroupsBar();
+    if (bar) ordered.push(bar);
+    if (Array.isArray(customFolderGroups) && customFolderGroups.length > 0) {
+      const liveCustomIds = new Set(customFolderGroups.map((cg) => cg.id));
+      for (const [cgId, el] of Array.from(customFolderGroupHeaders.entries())) {
+        if (!liveCustomIds.has(cgId)) {
+          el.remove();
+          customFolderGroupHeaders.delete(cgId);
+        }
+      }
+      for (const cg of customFolderGroups) {
+        const memberSet = new Set(Array.isArray(cg.memberIds) ? cg.memberIds : []);
+        const members = visibleGroups.filter((g) => {
+          if (claimedByCustomGroup.has(g.key)) return false;
+          const pid = typeof g.projectId === 'string' ? g.projectId : '';
+          const cid = typeof g.capsuleId === 'string' ? g.capsuleId : '';
+          return (pid && memberSet.has(pid)) || (cid && memberSet.has(cid));
+        });
+        const cgHeader = ensureCustomFolderGroupHeader(cg, members.length);
+        ordered.push(cgHeader);
+        for (const mg of members) {
+          claimedByCustomGroup.add(mg.key);
+          const header = ensureCategoryHeader(tabStripActive && mg.kind === 'category' ? stripShellGroupOf(mg) : mg);
+          if (header) {
+            header.classList.add('is-custom-group-member');
+            header.classList.toggle('is-parent-collapsed', Boolean(cg.collapsed));
+            ordered.push(header);
+          }
+          if (tabStripActive) continue;
+          const isCollapsed = Boolean(cg.collapsed) || (mg.key !== UNCATEGORIZED_CATEGORY && isGroupCollapsed(mg.key));
+          for (const s of orderGroupItems(mg.items)) {
+            const wrap = ensureTerminalTabWrap(s, currentWraps);
+            wrap.classList.toggle('is-sleeping', s.state === 'sleeping');
+            wrap.classList.toggle('is-split-pane', Boolean(s.splitOf));
+            wrap.draggable = false;
+            wrap.classList.toggle('is-category-collapsed', isCollapsed);
+            applyCategoryChip(wrap, mg, isSidebarLayout, s);
+            updateTabActivityUi(s.id);
+            applyRunCardToWrap(wrap, s.id);
+            ordered.push(wrap);
+          }
+        }
+      }
+    } else {
+      for (const [cgId, el] of Array.from(customFolderGroupHeaders.entries())) {
+        el.remove();
+        customFolderGroupHeaders.delete(cgId);
+      }
+    }
+  } else {
+    if (sidebarFolderGroupsBarEl && sidebarFolderGroupsBarEl.parentNode) sidebarFolderGroupsBarEl.remove();
+    for (const [cgId, el] of Array.from(customFolderGroupHeaders.entries())) {
+      el.remove();
+      customFolderGroupHeaders.delete(cgId);
+    }
+  }
+
+  const showZoneHeaders = isSharedManagerShell() && isSidebarLayout;
+  let activeZoneCount = 0;
+  let sleepZoneCount = 0;
+  if (showZoneHeaders) {
+    for (const g of visibleGroups) {
+      if (claimedByCustomGroup.has(g.key) || !isDerivedGroupKey(g.key)) continue;
+      if (g.promoted === true) activeZoneCount += 1;
+      else sleepZoneCount += 1;
+    }
+  }
+  let emittedSleepZone = false;
+
   let lastParentKey = '';
   for (const group of visibleGroups) {
+    if (claimedByCustomGroup.has(group.key)) continue;
+    if (showZoneHeaders && isDerivedGroupKey(group.key) && group.promoted !== true) {
+      if (!emittedSleepZone && sleepZoneCount > 0) {
+        ordered.push(ensureSleepZoneHeader(sleepZoneCount, activeZoneCount > 0));
+        emittedSleepZone = true;
+      }
+    }
     const parentKey = isSidebarLayout ? drawnParentKeyOf(group) : '';
     if (parentKey && parentKey !== lastParentKey && parentInfo.has(parentKey)) {
       const parentHeader = ensureParentHeader(parentInfo.get(parentKey));
@@ -10739,6 +11739,7 @@ function renderTabs() {
       // strip the sidebar still needs one row to name it.
       const header = ensureCategoryHeader(tabStripActive && group.kind === 'category' ? stripShellGroupOf(group) : group);
       if (header) {
+        header.classList.remove('is-custom-group-member');
         header.classList.toggle('is-parent-collapsed', parentCollapsed);
         ordered.push(header);
       }
@@ -10762,6 +11763,9 @@ function renderTabs() {
       applyRunCardToWrap(wrap, s.id);
       ordered.push(wrap);
     }
+  }
+  if (!emittedSleepZone && sleepZoneHeaderEl && sleepZoneHeaderEl.parentNode === tabsEl) {
+    sleepZoneHeaderEl.remove();
   }
   // A filtered-out strip says so rather than just looking empty. The notice joins the
   // ordered run so its position stays deterministic across renders.
@@ -10857,7 +11861,9 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
   if (tabStripHintEl.textContent !== hint) tabStripHintEl.textContent = hint;
   if (hint) ordered.push(tabStripHintEl);
   // The sleeping bucket is no project, so a terminal opened from it would land elsewhere.
-  if (tabStripActive && !(group && group.kind === 'sleep')) ordered.push(tabStripAddBtn);
+  if (tabStripActive && !(group && group.kind === 'sleep')) {
+    ordered.push(tabStripAddBtn);
+  }
   // Manager only: the project's pinned Web tab sits first.
   const webProjectId = isSharedManagerShell() && tabStripActive ? webProjectIdForStrip(group) : '';
   if (webProjectId && api && api.projectWeb) {
@@ -10928,17 +11934,18 @@ function selectStripGroup(key) {
 }
 
 /**
- * A project picked in the sidebar opens on its Web Hub (owner, 04/12/2026: "mặc định giờ luôn là
- * Web"); its terminals stay one click away in the strip. A project whose terminal is already on
- * screen keeps that terminal, so working in one is not interrupted by re-clicking its row.
+ * A project picked in the sidebar is terminal-first: when the project has at least one terminal
+ * (live or sleeping), clicking its header switches the strip to that project's terminals; when the
+ * project has no terminals at all, clicking its header opens its Web Hub so the area is never left
+ * blank. The project's pinned Web tab stays one click away in the strip.
  */
 function enterStripProject(key) {
   const group = stripGroupsByKey.get(key);
   const projectId = webProjectIdOfGroup(group);
   const tabs = group ? group.items.filter((s) => s && !s.splitOf) : [];
-  const onTerminalHere = tabs.some((s) => s.id === activeId);
-  if (projectId && api && api.projectWeb && tabStripActive
-    && (!onTerminalHere || webSelectedProjectId === projectId)) {
+  // A header click switches the strip to that project's terminals. Web only answers the click
+  // when the project has no terminal at all, i.e. when there is nothing else to show.
+  if (projectId && !tabs.length && api && api.projectWeb && tabStripActive) {
     if (document.activeElement && container.contains(document.activeElement)) document.activeElement.blur();
     selectWebForProject(projectId);
     return;
@@ -11007,13 +12014,13 @@ function ensureWebTabChrome() {
   webDetachBtn = document.createElement('button');
   webDetachBtn.type = 'button';
   webDetachBtn.className = 'terminal-tab-strip-detach';
-  webDetachBtn.textContent = '⇱ Tách cửa sổ';
-  webDetachBtn.title = 'Mở Web Hub của dự án này trong cửa sổ riêng';
+  webDetachBtn.textContent = '⇱ Web Hub';
+  webDetachBtn.title = 'Mở Web Hub của dự án này trong cửa sổ quản lý Web';
   webDetachBtn.addEventListener('click', () => {
     const projectId = webSelectedProjectId;
-    if (!projectId) return;
+    if (!projectId || !api || !api.webHub) return;
     clearWebSelection(true);
-    void api.projectWeb({ op: 'detach', projectId }).then(applyWebState).catch(() => {});
+    void api.webHub({ op: 'open', projectId }).catch(() => {});
   });
 }
 
@@ -11022,12 +12029,78 @@ function webSlotRect() {
   return { x: r.left, y: r.top, width: r.width, height: r.height };
 }
 
-document.getElementById('btnConnectors')?.addEventListener('click', () => {
-  const projectId = webProjectIdForStrip(stripGroupsByKey.get(stripShownGroupKey));
-  window.openProjectConnectors(projectId);
-});
+/**
+ * Web lives in one window of its own: a single Web Hub lists every project and shows the pages
+ * of the one picked there, so this manager stays dedicated to terminals while Web Hub handles
+ * web pages. The flag mirrors whether that window is open, which Main reports, so it cannot
+ * drift when the person closes it by its title bar.
+ */
+let webWindowMode = false;
+
+function applyWebWindowMode() {
+  document.body.classList.toggle('web-window-mode', webWindowMode);
+  const btn = document.getElementById('btnWebWindowMode');
+  if (btn) {
+    btn.setAttribute('aria-pressed', webWindowMode ? 'true' : 'false');
+    btn.classList.toggle('is-on', webWindowMode);
+    btn.title = webWindowMode
+      ? 'Web Hub đang mở (bấm để đóng cửa sổ quản lý Web)'
+      : 'Web Hub: mở cửa sổ quản lý Web của mọi dự án';
+  }
+}
+
+/** Last project whose Web tabs this window showed; leaving the mode re-docks it when known. */
+function toggleWebWindowMode() {
+  if (!api || !api.webHub) return;
+  const projectId = webSelectedProjectId || webDockedProjectId || '';
+  if (webWindowMode) {
+    void api.webHub({ op: 'close' }).catch(() => {});
+    if (projectId) selectWebForProject(projectId);
+    return;
+  }
+  clearWebSelection(true, true);
+  void api.webHub({ op: 'open', projectId }).catch(() => {});
+}
+
+// Main is the only authority on whether the hub window exists: its title-bar close arrives
+// here as a state push, and the button follows it instead of keeping a private belief.
+if (api && api.onWebHubEvent) {
+  api.onWebHubEvent((state) => setIsWebHubOpen(Boolean(state && state.open)));
+}
+
+/** Last project whose Web this window showed; the entry returns to that project when the hub closes. */
+let lastWebProjectId = '';
+
+function setIsWebHubOpen(open) {
+  if (webWindowMode === open) return;
+  webWindowMode = open;
+  applyWebWindowMode();
+  if (open) {
+    // The hub owns Web: this window drops its docked Web slot and its Web entry.
+    if (webSelectedProjectId || webDockedProjectId) clearWebSelection(true, true);
+    return;
+  }
+  // Return the Web entry, but never dock the page over an editor the user moved to.
+  if (lastWebProjectId && tabStripActive && !terminalOwnsInput()) selectWebForProject(lastWebProjectId);
+  else scheduleRenderTabs();
+}
+
+function openWebHubFor(projectId) {
+  if (!api || !api.webHub) return;
+  if (webSelectedProjectId || webDockedProjectId) clearWebSelection(true, true);
+  void api.webHub({ op: 'open', projectId }).catch(() => {});
+}
+
+document.getElementById('btnWebWindowMode')?.addEventListener('click', toggleWebWindowMode);
+applyWebWindowMode();
+
 function selectWebForProject(projectId) {
   if (!api || !api.projectWeb || !tabStripActive) return;
+  if (webWindowMode) {
+    // The hub window is the only place Web may appear in this mode; the slot stays empty.
+    openWebHubFor(projectId);
+    return;
+  }
   // The strip shows one project; bring it to the one whose terminal opens pages in `projectId`,
   // the strip on screen first.
   const shown = stripGroupsByKey.get(stripShownGroupKey);
@@ -11041,10 +12114,12 @@ function selectWebForProject(projectId) {
   }
   webSelectedProjectId = projectId;
   webSelectedAtActiveId = activeId;
+  lastWebProjectId = projectId;
   closeAutomationsTab(true);
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = projectId;
+  syncWebOverlayObserver();
   void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
 }
 
@@ -11055,13 +12130,41 @@ function clearWebSelection(skipHide, skipRender) {
   webSelectedProjectId = '';
   webDockedProjectId = '';
   webOverlayHidden = false;
+  syncWebOverlayObserver();
   document.body.classList.remove('is-web-shown');
   if (docked && !skipHide && api && api.projectWeb) void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
   if (tabStripActive && !skipRender) renderTabs();
+  // The terminal was hidden behind the Web Hub; its grid must match the box it returns to.
+  scheduleFitTerminal(60);
 }
 
 let webOverlayHidden = false;
+let webOverlayObserver = null;
+let webOverlayObserving = false;
+let webOverlayFrame = 0;
 const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .terminal-tab-category-menu, .tab-context-menu';
+
+function syncWebOverlayObserver() {
+  if (!webOverlayObserver) return;
+  if (webDockedProjectId) {
+    if (!webOverlayObserving && document.body) {
+      webOverlayObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden'],
+      });
+      webOverlayObserving = true;
+    }
+  } else if (webOverlayObserving) {
+    try { webOverlayObserver.disconnect(); } catch {}
+    webOverlayObserving = false;
+    if (webOverlayFrame) {
+      try { cancelAnimationFrame(webOverlayFrame); } catch {}
+      webOverlayFrame = 0;
+    }
+  }
+}
 
 function managerOverlayOpen() {
   for (const el of document.querySelectorAll(WEB_OVERLAY_SELECTOR)) if (el.getClientRects().length > 0) return true;
@@ -11094,12 +12197,14 @@ function wireWebDock() {
   webDockWired = true;
   if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleWebRect).observe(container);
   window.addEventListener('resize', scheduleWebRect);
-  let overlayFrame = 0;
   if (typeof MutationObserver === 'function') {
-    new MutationObserver(() => {
-      if (!webDockedProjectId || overlayFrame) return;
-      overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
-    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+    // Only connect while a native Web Hub view is actually docked; keeping a permanent
+    // document.body subtree observer fires on every terminal DOM/cursor/tab update.
+    webOverlayObserver = new MutationObserver(() => {
+      if (!webDockedProjectId || webOverlayFrame) return;
+      webOverlayFrame = requestAnimationFrame(() => { webOverlayFrame = 0; syncWebOverlay(); });
+    });
+    syncWebOverlayObserver();
   }
   api.onProjectWebEvent((event) => {
     if (!event) return;
@@ -11114,7 +12219,29 @@ let initialPushReceived = false;
 api?.onTerminalSession((state) => {
   initialPushReceived = true;
   sessions = state.sessions || [];
-  activeId = state.activeSessionId || activeId;
+  const pushedActiveId = state.activeSessionId || '';
+  const request = pendingActiveRequest;
+  const hasExplicitExternalIntent = state.userInitiated === true || state.explicitSwitch === true;
+  if (request && !request.preserveInput && pushedActiveId !== request.id
+    && Date.now() - request.at <= PENDING_ACTIVE_TTL_MS
+    && sessions.some((s) => s.id === request.id)) {
+    request.confirmedId = pushedActiveId;
+    activeId = request.id;
+  } else if (pushedActiveId !== activeId && Boolean(activeId)
+    && sessions.some((s) => s.id === activeId)
+    && !hasExplicitExternalIntent
+    && terminalOwnsInput()) {
+    // Don't unmount the focused editor when a background activation wins in Main,
+    // including across short transient window blurs while actively typing or composing.
+    // Yield immediately for hidden/long-blurred windows or explicit external intent.
+    if (api?.switchTerminal && (!request?.preserveInput || Date.now() - request.at > PENDING_ACTIVE_TTL_MS)) {
+      pendingActiveRequest = { id: activeId, at: Date.now(), confirmedId: pushedActiveId, preserveInput: true };
+      void Promise.resolve(api.switchTerminal(activeId)).catch(() => {});
+    }
+  } else {
+    pendingActiveRequest = null;
+    activeId = pushedActiveId || (sessions.some((s) => s.id === activeId) ? activeId : '');
+  }
   if (closeKeepGroupKey && !sessions.some((s) => s.id === closeKeepSessionId)) {
     // The project's last tab just closed: main moved the active session elsewhere, the strip stays.
     stripSelectedGroupKey = closeKeepGroupKey;
@@ -11122,9 +12249,16 @@ api?.onTerminalSession((state) => {
     closeKeepGroupKey = '';
   }
   reconcileSplitPanes();
-  renderTabs();
+  const nextProjectionFingerprint = computeSessionProjectionFingerprint(sessions, activeId);
+  if (!hasRenderedTabsAtLeastOnce || renderTabsScheduledPending || nextProjectionFingerprint !== lastRenderedSessionFingerprint) {
+    scheduleRenderTabs();
+  } else {
+    skippedRedundantTabRenders += 1;
+  }
   refreshLeaderBoard();
-  syncTerminalPool(sessions, activeId, state.snapshot, state.snapshotThroughSeq || 0);
+  // A snapshot belongs to the tab named by the push, not to a pending local click.
+  const snapshotMatches = pushedActiveId === activeId;
+  syncTerminalPool(sessions, activeId, snapshotMatches ? state.snapshot : undefined, snapshotMatches ? state.snapshotThroughSeq : 0);
   // The pane for a woken session exists only after the pool sync above, so the
   // keystroke that caused the wake is delivered here.
   flushDeferredWakeInput();
@@ -11344,29 +12478,896 @@ async function bootstrapTerminalState() {
   lastBridgeRefreshAt = Date.now();
   void refreshBridgeStatus();
   if (!bridgePollInterval) {
-    bridgePollInterval = setInterval(() => {
-      if (document.hidden || document.body?.classList?.contains('af-quiet')) return;
-      lastBridgeRefreshAt = Date.now();
-      void refreshBridgeStatus();
-    }, 10000);
-    if (bridgePollInterval && typeof bridgePollInterval.unref === 'function') {
-      bridgePollInterval.unref();
-    }
+    scheduleBridgePoll();
   }
 }
+// ---------------------------------------------------------------------------
+// WAVE 2 UI: Custom Folder Groups, Bulk Register, Capsule Actions & Git Worktrees
+// ---------------------------------------------------------------------------
+
+function openAfDialog({ title, renderBody, actions }) {
+  const overlay = document.getElementById('afDialogOverlay');
+  const titleEl = document.getElementById('afDialogTitle');
+  const bodyEl = document.getElementById('afDialogBody');
+  const errorEl = document.getElementById('afDialogError');
+  const actionsEl = document.getElementById('afDialogActions');
+  if (!overlay || !bodyEl || !actionsEl) return null;
+
+  if (titleEl) titleEl.textContent = title || 'Hành động';
+  bodyEl.textContent = '';
+  actionsEl.textContent = '';
+  if (errorEl) errorEl.textContent = '';
+
+  const setError = (msg) => {
+    if (errorEl) errorEl.textContent = msg || '';
+  };
+
+  if (typeof renderBody === 'function') {
+    renderBody(bodyEl, { setError, close: closeAfDialog });
+  }
+
+  for (const act of (actions || [])) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `automations-btn${act.primary ? ' is-primary' : ''}${act.danger ? ' is-danger' : ''}`;
+    btn.textContent = act.label;
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      if (typeof act.onClick !== 'function') {
+        closeAfDialog();
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await act.onClick({ setError, close: closeAfDialog, button: btn });
+      } catch (err) {
+        setError(err?.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    actionsEl.appendChild(btn);
+  }
+
+  overlay.style.display = 'flex';
+  const firstInput = bodyEl.querySelector('input, select, textarea');
+  if (firstInput && typeof firstInput.focus === 'function') {
+    try { firstInput.focus(); } catch {}
+  }
+  return { close: closeAfDialog, setError };
+}
+
+function closeAfDialog() {
+  const overlay = document.getElementById('afDialogOverlay');
+  if (overlay) overlay.style.display = 'none';
+}
+
+document.getElementById('btnAfDialogClose')?.addEventListener('click', closeAfDialog);
+document.getElementById('afDialogOverlay')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeAfDialog();
+});
+
+async function refreshCustomFolderGroups(rerender = true) {
+  if (typeof api?.listFolderGroups !== 'function') return;
+  try {
+    const res = await api.listFolderGroups();
+    if (!res || res.ok !== true || !Array.isArray(res.groups)) return;
+    customFolderGroups = res.groups;
+    customFolderGroupsLoaded = true;
+    if (rerender && typeof scheduleRenderTabs === 'function') scheduleRenderTabs();
+  } catch {}
+}
+
+function ensureSidebarFolderGroupsBar() {
+  if (sidebarFolderGroupsBarEl) return sidebarFolderGroupsBarEl;
+  const bar = document.createElement('div');
+  bar.className = 'sidebar-folder-groups-bar';
+  bar.setAttribute('data-role', 'folder-groups-bar');
+
+  const btnNewGroup = document.createElement('button');
+  btnNewGroup.type = 'button';
+  btnNewGroup.className = 'sidebar-group-action-btn';
+  btnNewGroup.textContent = '+ Nhóm';
+  btnNewGroup.title = 'Tạo nhóm dự án tuỳ chỉnh mới';
+  btnNewGroup.onclick = (e) => {
+    e.stopPropagation();
+    openCreateFolderGroupModal();
+  };
+
+  const btnBulkScan = document.createElement('button');
+  btnBulkScan.type = 'button';
+  btnBulkScan.className = 'sidebar-group-action-btn';
+  btnBulkScan.textContent = 'Quét thư mục';
+  btnBulkScan.title = 'Quét thư mục hàng loạt (Bulk Register) và gom vào nhóm';
+  btnBulkScan.onclick = (e) => {
+    e.stopPropagation();
+    void startBulkRegisterScan();
+  };
+
+  bar.append(btnNewGroup, btnBulkScan);
+  sidebarFolderGroupsBarEl = bar;
+  return bar;
+}
+
+let customGroupHeaderMenuEl = null;
+function hideCustomGroupHeaderMenu() {
+  if (customGroupHeaderMenuEl) customGroupHeaderMenuEl.style.display = 'none';
+}
+
+function showCustomGroupHeaderMenu(e, group) {
+  e.preventDefault();
+  e.stopPropagation();
+  hideContextMenu();
+  hideProjectHeaderMenu();
+  if (!customGroupHeaderMenuEl) {
+    customGroupHeaderMenuEl = document.createElement('div');
+    customGroupHeaderMenuEl.className = 'tab-context-menu';
+    customGroupHeaderMenuEl.setAttribute('role', 'menu');
+    document.body.appendChild(customGroupHeaderMenuEl);
+    document.addEventListener('click', (ev) => {
+      if (customGroupHeaderMenuEl && !customGroupHeaderMenuEl.contains(ev.target)) hideCustomGroupHeaderMenu();
+    });
+    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') hideCustomGroupHeaderMenu(); });
+  }
+  const menu = customGroupHeaderMenuEl;
+  menu.textContent = '';
+  const items = [
+    { label: 'Quét thêm dự án vào nhóm…', run: () => startBulkRegisterScan({ groupId: group.id, groupName: group.name }) },
+    { label: 'Đổi tên nhóm…', run: () => openRenameFolderGroupModal(group) },
+    { divider: true },
+    { label: 'Xoá nhóm (giữ nguyên dự án)', danger: true, run: () => openDeleteFolderGroupModal(group) },
+  ];
+  for (const item of items) {
+    if (item.divider) {
+      const div = document.createElement('div');
+      div.className = 'context-divider';
+      menu.appendChild(div);
+      continue;
+    }
+    const row = document.createElement('div');
+    row.className = `context-item${item.danger ? ' danger' : ''}`;
+    row.setAttribute('role', 'menuitem');
+    row.textContent = item.label;
+    row.onclick = (ev) => {
+      ev.stopPropagation();
+      hideCustomGroupHeaderMenu();
+      void item.run();
+    };
+    menu.appendChild(row);
+  }
+  menu.style.display = 'flex';
+  const x = Math.min(e.clientX || 20, window.innerWidth - 220);
+  const y = Math.min(e.clientY || 20, window.innerHeight - 140);
+  menu.style.left = `${Math.max(10, x)}px`;
+  menu.style.top = `${Math.max(10, y)}px`;
+}
+
+function ensureCustomFolderGroupHeader(group, memberCount) {
+  let header = customFolderGroupHeaders.get(group.id);
+  if (!header) {
+    header = document.createElement('div');
+    header.className = 'terminal-custom-group-header';
+    header.setAttribute('data-custom-group-id', group.id);
+    header.setAttribute('role', 'button');
+    header.tabIndex = 0;
+
+    const toggle = document.createElement('span');
+    toggle.className = 'terminal-custom-group-toggle';
+    const dot = document.createElement('span');
+    dot.className = 'terminal-custom-group-dot';
+    const label = document.createElement('span');
+    label.className = 'terminal-custom-group-label';
+    const count = document.createElement('span');
+    count.className = 'terminal-custom-group-count';
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'terminal-custom-group-more';
+    more.textContent = '⋯';
+    more.title = 'Tuỳ chọn nhóm';
+    more.setAttribute('aria-label', 'Tuỳ chọn nhóm');
+    more.onclick = (e) => {
+      const live = customFolderGroups.find((g) => g.id === group.id) || group;
+      showCustomGroupHeaderMenu(e, live);
+    };
+
+    header.append(toggle, dot, label, count, more);
+
+    const toggleCollapse = () => {
+      const live = customFolderGroups.find((g) => g.id === group.id);
+      if (!live) return;
+      const next = !Boolean(live.collapsed);
+      live.collapsed = next;
+      renderTabs();
+      void api?.setFolderGroupCollapsed?.(live.id, next);
+    };
+    header.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleCollapse();
+    });
+    header.addEventListener('keydown', (e) => {
+      if (e.target !== header) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleCollapse();
+      }
+    });
+    header.addEventListener('contextmenu', (e) => {
+      const live = customFolderGroups.find((g) => g.id === group.id) || group;
+      showCustomGroupHeaderMenu(e, live);
+    });
+    customFolderGroupHeaders.set(group.id, header);
+  }
+  const collapsed = Boolean(group.collapsed);
+  header.classList.toggle('is-collapsed', collapsed);
+  header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  const toggle = header.querySelector('.terminal-custom-group-toggle');
+  if (toggle) toggle.textContent = collapsed ? '▸' : '▾';
+  const dot = header.querySelector('.terminal-custom-group-dot');
+  if (dot) {
+    dot.style.background = group.color || '#38bdf8';
+    dot.style.display = group.color ? '' : 'none';
+  }
+  const label = header.querySelector('.terminal-custom-group-label');
+  if (label && label.textContent !== group.name) label.textContent = group.name;
+  const count = header.querySelector('.terminal-custom-group-count');
+  const countText = String(memberCount);
+  if (count && count.textContent !== countText) count.textContent = countText;
+  return header;
+}
+
+function openCreateFolderGroupModal() {
+  let nameInput = null;
+  let colorInput = null;
+  openAfDialog({
+    title: 'Tạo nhóm thư mục mới',
+    renderBody: (body) => {
+      const nameField = document.createElement('label');
+      nameField.className = 'automations-field';
+      const lbl = document.createElement('span');
+      lbl.className = 'automations-label';
+      lbl.textContent = 'Tên nhóm';
+      nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'automations-input';
+      nameInput.placeholder = 'Ví dụ: Storefront Themes, Core Apps…';
+      nameInput.maxLength = 80;
+      nameField.append(lbl, nameInput);
+
+      const colorField = document.createElement('label');
+      colorField.className = 'automations-field';
+      const clbl = document.createElement('span');
+      clbl.className = 'automations-label';
+      clbl.textContent = 'Màu đánh dấu';
+      colorInput = document.createElement('input');
+      colorInput.type = 'color';
+      colorInput.className = 'af-color-input';
+      colorInput.value = '#38bdf8';
+      colorField.append(clbl, colorInput);
+
+      body.append(nameField, colorField);
+    },
+    actions: [
+      { label: 'Huỷ', onClick: ({ close }) => close() },
+      {
+        label: 'Tạo nhóm',
+        primary: true,
+        onClick: async ({ setError, close }) => {
+          const name = (nameInput?.value || '').trim();
+          if (!name) { setError('Vui lòng nhập tên nhóm.'); return; }
+          const res = await api?.createFolderGroup?.({ name, color: colorInput?.value || undefined });
+          if (!res || res.ok !== true) {
+            setError(res?.error || 'Không thể tạo nhóm mới.');
+            return;
+          }
+          close();
+          showTerminalNotice(`Đã tạo nhóm "${name}".`);
+          await refreshCustomFolderGroups(true);
+        },
+      },
+    ],
+  });
+}
+
+function openRenameFolderGroupModal(group) {
+  let nameInput = null;
+  openAfDialog({
+    title: `Đổi tên nhóm — ${group.name}`,
+    renderBody: (body) => {
+      const field = document.createElement('label');
+      field.className = 'automations-field';
+      const lbl = document.createElement('span');
+      lbl.className = 'automations-label';
+      lbl.textContent = 'Tên nhóm mới';
+      nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'automations-input';
+      nameInput.value = group.name || '';
+      nameInput.maxLength = 80;
+      field.append(lbl, nameInput);
+      body.appendChild(field);
+    },
+    actions: [
+      { label: 'Huỷ', onClick: ({ close }) => close() },
+      {
+        label: 'Lưu tên',
+        primary: true,
+        onClick: async ({ setError, close }) => {
+          const nextName = (nameInput?.value || '').trim();
+          if (!nextName) { setError('Tên nhóm không được để trống.'); return; }
+          const res = await api?.renameFolderGroup?.(group.id, nextName);
+          if (!res || res.ok !== true) {
+            setError(res?.error || 'Không thể đổi tên nhóm.');
+            return;
+          }
+          close();
+          showTerminalNotice(`Đã đổi tên nhóm thành "${nextName}".`);
+          await refreshCustomFolderGroups(true);
+        },
+      },
+    ],
+  });
+}
+
+function openDeleteFolderGroupModal(group) {
+  openAfDialog({
+    title: `Xoá nhóm "${group.name}"?`,
+    renderBody: (body) => {
+      const note = document.createElement('div');
+      note.className = 'af-dialog-note';
+      note.textContent = 'Chỉ xoá nhóm gom trên sidebar. Tất cả dự án, terminal và file trên đĩa được giữ nguyên 100%.';
+      body.appendChild(note);
+    },
+    actions: [
+      { label: 'Huỷ', onClick: ({ close }) => close() },
+      {
+        label: 'Xoá nhóm',
+        danger: true,
+        onClick: async ({ setError, close }) => {
+          const res = await api?.deleteFolderGroup?.(group.id);
+          if (!res || res.ok !== true) {
+            setError(res?.error || 'Không thể xoá nhóm.');
+            return;
+          }
+          close();
+          showTerminalNotice(`Đã xoá nhóm "${group.name}".`);
+          await refreshCustomFolderGroups(true);
+        },
+      },
+    ],
+  });
+}
+
+async function startBulkRegisterScan(preset = {}) {
+  if (typeof api?.scanAndRegisterFolderGroup !== 'function') {
+    showTerminalNotice('Preload chưa hỗ trợ scanAndRegisterFolderGroup.', 'error');
+    return;
+  }
+  let preview;
+  try {
+    preview = await api.scanAndRegisterFolderGroup({
+      ...(preset.rootDir ? { rootDir: preset.rootDir } : {}),
+      ...(preset.groupId ? { groupId: preset.groupId } : {}),
+      ...(preset.groupName ? { groupName: preset.groupName } : {}),
+      dryRun: true,
+    });
+  } catch (err) {
+    showTerminalNotice(`Lỗi quét thư mục: ${err?.message || String(err)}`, 'error');
+    return;
+  }
+  if (!preview || preview.canceled) return;
+  if (preview.ok !== true) {
+    showTerminalNotice(preview.error || 'Không quét được thư mục.', 'error');
+    return;
+  }
+  const candidates = Array.isArray(preview.candidates) ? preview.candidates : [];
+  const rootDir = preview.rootDir || '';
+  const defaultGroupName = preset.groupName || rootDir.split(/[\\/]+/).filter(Boolean).pop() || 'Nhóm mới';
+  const newCount = candidates.filter((c) => !c.alreadyRegistered).length;
+
+  let groupNameInput = null;
+  openAfDialog({
+    title: 'Quét thư mục hàng loạt (Bulk Register)',
+    renderBody: (body) => {
+      const rootInfo = document.createElement('div');
+      rootInfo.className = 'af-dialog-path';
+      rootInfo.textContent = rootDir;
+      body.appendChild(rootInfo);
+
+      if (!preset.groupId) {
+        const field = document.createElement('label');
+        field.className = 'automations-field';
+        const lbl = document.createElement('span');
+        lbl.className = 'automations-label';
+        lbl.textContent = 'Tên nhóm sẽ tạo / gom vào';
+        groupNameInput = document.createElement('input');
+        groupNameInput.type = 'text';
+        groupNameInput.className = 'automations-input';
+        groupNameInput.value = defaultGroupName;
+        groupNameInput.maxLength = 80;
+        field.append(lbl, groupNameInput);
+        body.appendChild(field);
+      }
+
+      const summary = document.createElement('div');
+      summary.className = 'af-dialog-note';
+      summary.textContent = candidates.length === 0
+        ? 'Không tìm thấy dự án/theme nào trong thư mục đã chọn (tối đa 2 cấp).'
+        : `Tìm thấy ${candidates.length} dự án (${newCount} mới, ${candidates.length - newCount} đã có sẵn).`;
+      body.appendChild(summary);
+
+      if (candidates.length > 0) {
+        const list = document.createElement('div');
+        list.className = 'bulk-scan-list';
+        for (const c of candidates) {
+          const row = document.createElement('div');
+          row.className = `bulk-scan-row${c.alreadyRegistered ? ' is-existing' : ''}`;
+          const nameEl = document.createElement('span');
+          nameEl.className = 'bulk-scan-name';
+          nameEl.textContent = c.name || c.leafName || c.path;
+          nameEl.title = c.path || '';
+          const kindEl = document.createElement('span');
+          kindEl.className = 'bulk-scan-badge';
+          kindEl.textContent = c.kind || 'project';
+          const stateEl = document.createElement('span');
+          stateEl.className = 'bulk-scan-state';
+          stateEl.textContent = c.alreadyRegistered ? 'đã có' : 'mới';
+          row.append(nameEl, kindEl, stateEl);
+          list.appendChild(row);
+        }
+        body.appendChild(list);
+      }
+    },
+    actions: [
+      { label: 'Đóng', onClick: ({ close }) => close() },
+      ...(candidates.length > 0
+        ? [{
+          label: `Đăng ký & gom nhóm (${candidates.length})`,
+          primary: true,
+          onClick: async ({ setError, close }) => {
+            const gName = (groupNameInput?.value || defaultGroupName).trim();
+            const res = await api.scanAndRegisterFolderGroup({
+              rootDir,
+              ...(preset.groupId ? { groupId: preset.groupId } : { groupName: gName }),
+              dryRun: false,
+            });
+            if (!res || res.ok !== true) {
+              setError(res?.error || 'Không thể đăng ký dự án.');
+              return;
+            }
+            close();
+            showTerminalNotice(`Đã đăng ký ${res.registeredCount ?? newCount} dự án vào nhóm "${res.group?.name || gName}".`);
+            await ensureProjectAppearance();
+            await refreshCustomFolderGroups(true);
+            renderTabs();
+          },
+        }]
+        : []),
+    ],
+  });
+}
+
+function hideFolderGroupAssignPopover() {
+  const pop = document.getElementById('folderGroupAssignPopover');
+  if (pop) pop.style.display = 'none';
+}
+
+function openFolderGroupAssignPopover(e, memberId, anchorEl) {
+  const pop = document.getElementById('folderGroupAssignPopover');
+  if (!pop) return;
+  pop.textContent = '';
+
+  const title = document.createElement('div');
+  title.className = 'af-popover-title';
+  title.textContent = 'Gán vào nhóm tuỳ chỉnh';
+  pop.appendChild(title);
+
+  const currentGroup = customFolderGroups.find((g) => Array.isArray(g.memberIds) && g.memberIds.includes(memberId));
+  if (customFolderGroups.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'af-popover-empty';
+    empty.textContent = 'Chưa có nhóm nào.';
+    pop.appendChild(empty);
+  } else {
+    for (const g of customFolderGroups) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `af-popover-item${currentGroup && currentGroup.id === g.id ? ' is-selected' : ''}`;
+      const dot = document.createElement('span');
+      dot.className = 'terminal-custom-group-dot';
+      dot.style.background = g.color || '#38bdf8';
+      const lbl = document.createElement('span');
+      lbl.textContent = g.name;
+      btn.append(dot, lbl);
+      if (currentGroup && currentGroup.id === g.id) {
+        const chk = document.createElement('span');
+        chk.className = 'af-popover-check';
+        chk.textContent = '✓';
+        btn.appendChild(chk);
+      }
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        hideFolderGroupAssignPopover();
+        const res = await api?.assignProjectToFolderGroup?.(g.id, memberId);
+        if (res && res.ok === true) {
+          showTerminalNotice(`Đã gán vào nhóm "${g.name}".`);
+          await refreshCustomFolderGroups(true);
+        } else if (res?.error) {
+          showTerminalNotice(res.error, 'error');
+        }
+      };
+      pop.appendChild(btn);
+    }
+  }
+
+  if (currentGroup) {
+    const unassignBtn = document.createElement('button');
+    unassignBtn.type = 'button';
+    unassignBtn.className = 'af-popover-item is-muted';
+    unassignBtn.textContent = 'Bỏ khỏi nhóm hiện tại';
+    unassignBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      hideFolderGroupAssignPopover();
+      const res = await api?.assignProjectToFolderGroup?.(null, memberId);
+      if (res && res.ok === true) {
+        showTerminalNotice('Đã bỏ dự án khỏi nhóm.');
+        await refreshCustomFolderGroups(true);
+      }
+    };
+    pop.appendChild(unassignBtn);
+  }
+
+  const createBtn = document.createElement('button');
+  createBtn.type = 'button';
+  createBtn.className = 'af-popover-item is-accent';
+  createBtn.textContent = '+ Tạo nhóm mới…';
+  createBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    hideFolderGroupAssignPopover();
+    openCreateFolderGroupModal();
+  };
+  pop.appendChild(createBtn);
+
+  pop.style.display = 'flex';
+  const rect = anchorEl && typeof anchorEl.getBoundingClientRect === 'function' ? anchorEl.getBoundingClientRect() : null;
+  const x = e && typeof e.clientX === 'number' ? e.clientX : (rect ? rect.right : 40);
+  const y = e && typeof e.clientY === 'number' ? e.clientY : (rect ? rect.top : 40);
+  pop.style.left = `${Math.max(10, Math.min(window.innerWidth - 230, x))}px`;
+  pop.style.top = `${Math.max(10, Math.min(window.innerHeight - 240, y))}px`;
+}
+
+// --- Capsule Actions (Rename / Relocate / Safe Remove from Sidebar) ---
+
+function resolveCapsuleIdForProject(projectId, folderPath) {
+  if (typeof capsuleIndex !== 'undefined' && capsuleIndex instanceof Map) {
+    const normPath = (typeof folderPath === 'string' ? folderPath : '').replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    for (const [cid, cap] of capsuleIndex.entries()) {
+      if (!cap) continue;
+      if (projectId && cap.projectId === projectId) return cid;
+      if (normPath && typeof cap.workspacePath === 'string') {
+        const ws = cap.workspacePath.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+        if (ws === normPath) return cid;
+      }
+    }
+  }
+  return '';
+}
+
+function openRenameProjectOrCapsuleModal({ capsuleId, projectId, currentLabel }) {
+  let input = null;
+  openAfDialog({
+    title: 'Đổi tên dự án / capsule',
+    renderBody: (body) => {
+      const field = document.createElement('label');
+      field.className = 'automations-field';
+      const lbl = document.createElement('span');
+      lbl.className = 'automations-label';
+      lbl.textContent = 'Tên hiển thị mới';
+      input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'automations-input';
+      input.value = currentLabel || '';
+      input.maxLength = 120;
+      field.append(lbl, input);
+      body.appendChild(field);
+    },
+    actions: [
+      { label: 'Huỷ', onClick: ({ close }) => close() },
+      {
+        label: 'Đổi tên',
+        primary: true,
+        onClick: async ({ setError, close }) => {
+          const nextName = (input?.value || '').trim();
+          if (!nextName) { setError('Tên không được để trống.'); return; }
+          let res;
+          if (capsuleId && typeof api?.renameCapsule === 'function') {
+            res = await api.renameCapsule(capsuleId, nextName);
+          } else if (projectId && typeof api?.renameProject === 'function') {
+            res = await api.renameProject({ projectId, name: nextName });
+          }
+          if (!res || (res.ok === false) || (res.status && res.status !== 'RENAMED' && res.status !== 'UPDATED' && res.ok !== true)) {
+            setError(res?.error || res?.message || 'Không thể đổi tên.');
+            return;
+          }
+          close();
+          showTerminalNotice(`Đã đổi tên thành "${nextName}".`);
+          await ensureProjectAppearance();
+          if (typeof loadCapsules === 'function') void loadCapsules();
+          renderTabs();
+        },
+      },
+    ],
+  });
+}
+
+async function relocateCapsuleAction(capsuleId, label) {
+  if (!capsuleId || typeof api?.relocateCapsule !== 'function') return;
+  try {
+    const res = await api.relocateCapsule(capsuleId);
+    if (!res || res.canceled) return;
+    if (res.ok !== true) {
+      showTerminalNotice(res.error || `Không đổi được thư mục cho "${label}".`, 'error');
+      return;
+    }
+    showTerminalNotice(`Đã đổi thư mục cho "${label}".`);
+    await ensureProjectAppearance();
+    if (typeof loadCapsules === 'function') void loadCapsules();
+    renderTabs();
+  } catch (err) {
+    showTerminalNotice(`Lỗi đổi thư mục: ${err?.message || String(err)}`, 'error');
+  }
+}
+
+function openRemoveCapsuleConfirmModal(capsuleId, label) {
+  openAfDialog({
+    title: `Gỡ "${label}" khỏi sidebar?`,
+    renderBody: (body) => {
+      const note = document.createElement('div');
+      note.className = 'af-dialog-note';
+      note.textContent = 'Thao tác này chỉ gỡ mục dự án khỏi danh sách sidebar của AntiFan — TUYỆT ĐỐI KHÔNG xóa thư mục hay bất kỳ file nào trên đĩa.';
+      body.appendChild(note);
+    },
+    actions: [
+      { label: 'Huỷ', onClick: ({ close }) => close() },
+      {
+        label: 'Gỡ khỏi sidebar',
+        danger: true,
+        onClick: async ({ setError, close }) => {
+          const res = await api?.removeCapsule?.(capsuleId);
+          if (!res || res.ok !== true) {
+            setError(res?.error || 'Không thể gỡ khỏi sidebar.');
+            return;
+          }
+          close();
+          showTerminalNotice(`Đã gỡ "${label}" khỏi sidebar (không xóa file trên đĩa).`);
+          await ensureProjectAppearance();
+          await refreshCustomFolderGroups(false);
+          if (typeof loadCapsules === 'function') void loadCapsules();
+          renderTabs();
+        },
+      },
+    ],
+  });
+}
+
+// --- Git Worktrees Modal ---
+let worktreeModalRepoPath = '';
+
+function closeWorktreeModal() {
+  const overlay = document.getElementById('worktreeModalOverlay');
+  if (overlay) overlay.style.display = 'none';
+  worktreeModalRepoPath = '';
+}
+
+async function refreshWorktreeList() {
+  const listEl = document.getElementById('worktreeList');
+  const errEl = document.getElementById('worktreeModalError');
+  if (!listEl || !worktreeModalRepoPath) return;
+  listEl.textContent = '';
+  if (errEl) errEl.textContent = '';
+  const loading = document.createElement('div');
+  loading.className = 'af-popover-empty';
+  loading.textContent = 'Đang tải danh sách git worktree…';
+  listEl.appendChild(loading);
+
+  try {
+    const res = await api?.listGitWorktrees?.(worktreeModalRepoPath);
+    listEl.textContent = '';
+    if (!res || res.ok !== true) {
+      if (errEl) errEl.textContent = res?.error || 'Thư mục này không phải git repository hoặc không đọc được worktrees.';
+      return;
+    }
+    const items = Array.isArray(res.worktrees) ? res.worktrees : [];
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'af-popover-empty';
+      empty.textContent = 'Chưa có worktree nào.';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const wt of items) {
+      const row = document.createElement('div');
+      row.className = 'worktree-row';
+      const info = document.createElement('div');
+      info.className = 'worktree-info';
+      const headLine = document.createElement('div');
+      headLine.className = 'worktree-head-line';
+      const branch = document.createElement('span');
+      branch.className = 'worktree-branch';
+      branch.textContent = wt.branch || (wt.isDetached ? '(detached HEAD)' : '(bare)');
+      headLine.appendChild(branch);
+      if (wt.isMain) {
+        const b = document.createElement('span');
+        b.className = 'worktree-badge is-main';
+        b.textContent = 'MAIN';
+        headLine.appendChild(b);
+      }
+      if (wt.isDirty) {
+        const b = document.createElement('span');
+        b.className = 'worktree-badge is-dirty';
+        b.textContent = 'DIRTY';
+        headLine.appendChild(b);
+      }
+      const pathLine = document.createElement('div');
+      pathLine.className = 'worktree-path';
+      pathLine.textContent = wt.path || '';
+      pathLine.title = wt.path || '';
+      info.append(headLine, pathLine);
+
+      const actions = document.createElement('div');
+      actions.className = 'worktree-actions';
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'automations-btn is-sm is-primary';
+      openBtn.textContent = 'Mở Terminal';
+      openBtn.onclick = () => {
+        closeWorktreeModal();
+        void createTerminalInFolder(wt.path);
+      };
+      actions.appendChild(openBtn);
+      if (!wt.isMain && typeof api?.removeGitWorktree === 'function') {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'automations-btn is-sm is-danger';
+        delBtn.textContent = 'Xoá';
+        delBtn.onclick = async () => {
+          delBtn.disabled = true;
+          if (errEl) errEl.textContent = '';
+          try {
+            const delRes = await api.removeGitWorktree(worktreeModalRepoPath, wt.path, false);
+            if (delRes && delRes.ok === true) {
+              showTerminalNotice(`Đã xoá worktree ${wt.branch || wt.path}.`);
+              await refreshWorktreeList();
+              return;
+            }
+            if (delRes && delRes.code === 'DIRTY_WORKTREE') {
+              const confirmed = typeof window.confirm === 'function'
+                ? window.confirm(`Worktree "${wt.branch || wt.path}" đang có thay đổi chưa commit. Bắt buộc xoá (--force)?`)
+                : false;
+              if (confirmed) {
+                const forceRes = await api.removeGitWorktree(worktreeModalRepoPath, wt.path, true);
+                if (forceRes && forceRes.ok === true) {
+                  showTerminalNotice(`Đã xoá bắt buộc worktree ${wt.branch || wt.path}.`);
+                  await refreshWorktreeList();
+                  return;
+                }
+                if (errEl) errEl.textContent = forceRes?.error || 'Không xoá được worktree.';
+              }
+            } else if (errEl) {
+              errEl.textContent = delRes?.error || 'Không xoá được worktree.';
+            }
+          } catch (err) {
+            if (errEl) errEl.textContent = err?.message || String(err);
+          } finally {
+            delBtn.disabled = false;
+          }
+        };
+        actions.appendChild(delBtn);
+      }
+      row.append(info, actions);
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    listEl.textContent = '';
+    if (errEl) errEl.textContent = err?.message || String(err);
+  }
+}
+
+function openWorktreeModal(repoPath, titleLabel) {
+  const overlay = document.getElementById('worktreeModalOverlay');
+  const titleEl = document.getElementById('worktreeModalTitle');
+  const pathEl = document.getElementById('worktreeModalPath');
+  const branchIn = document.getElementById('worktreeBranchInput');
+  const dirIn = document.getElementById('worktreeDirInput');
+  if (!overlay) return;
+  worktreeModalRepoPath = repoPath;
+  if (titleEl) titleEl.textContent = `Git Worktrees — ${titleLabel || 'Repo'}`;
+  if (pathEl) pathEl.textContent = repoPath;
+  if (branchIn) branchIn.value = '';
+  if (dirIn) dirIn.value = '';
+  overlay.style.display = 'flex';
+  void refreshWorktreeList();
+}
+
+document.getElementById('btnWorktreeModalClose')?.addEventListener('click', closeWorktreeModal);
+document.getElementById('btnWorktreeRefresh')?.addEventListener('click', () => void refreshWorktreeList());
+document.getElementById('worktreeModalOverlay')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeWorktreeModal();
+});
+document.getElementById('worktreeCreateForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const branchIn = document.getElementById('worktreeBranchInput');
+  const dirIn = document.getElementById('worktreeDirInput');
+  const errEl = document.getElementById('worktreeModalError');
+  const btn = document.getElementById('btnWorktreeCreate');
+  const branch = (branchIn?.value || '').trim();
+  const targetDir = (dirIn?.value || '').trim();
+  if (!branch) {
+    if (errEl) errEl.textContent = 'Vui lòng nhập tên nhánh (branch).';
+    return;
+  }
+  if (!worktreeModalRepoPath || typeof api?.createGitWorktree !== 'function') return;
+  if (errEl) errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.createGitWorktree(worktreeModalRepoPath, branch, targetDir || undefined);
+    if (!res || res.ok !== true) {
+      if (errEl) errEl.textContent = res?.error || 'Không tạo được worktree.';
+      return;
+    }
+    if (branchIn) branchIn.value = '';
+    if (dirIn) dirIn.value = '';
+    showTerminalNotice(`Đã tạo worktree cho nhánh "${branch}".`);
+    await refreshWorktreeList();
+  } catch (err) {
+    if (errEl) errEl.textContent = err?.message || String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.addEventListener('click', (e) => {
+  const assignPop = document.getElementById('folderGroupAssignPopover');
+  if (assignPop && assignPop.style.display === 'flex' && !assignPop.contains(e.target)) {
+    hideFolderGroupAssignPopover();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  hideFolderGroupAssignPopover();
+  const wt = document.getElementById('worktreeModalOverlay');
+  if (wt && wt.style.display === 'flex') closeWorktreeModal();
+  const dlg = document.getElementById('afDialogOverlay');
+  if (dlg && dlg.style.display === 'flex') closeAfDialog();
+});
+
 bootstrapTerminalState();
 
 // Coalesced to at most one fit/refresh pass per animation frame: resize storms
-// (window resize, split drags, observer bursts) collapse into a single pass.
-let fitScheduledThisFrame = false;
+// (window resize, split drags, observer bursts) collapse into a single pass. A
+// timestamp, not a frame latch: an occluded or minimized window does not paint, so
+// the frame callback that would clear a latch may never run and every later fit
+// would be dropped, leaving a pane at the geometry it had before the layout change.
+let lastFitAtMs = 0;
+
+let fitTrailingTimer = 0;
 
 function fitCurrentTerminal() {
   if (splitting || splitPaneDrag) return;
-  if (fitScheduledThisFrame) return;
-  fitScheduledThisFrame = true;
-  requestAnimationFrame(() => {
-    fitScheduledThisFrame = false;
-  });
+  const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  // Coalesce bursts, never drop: a fit asked for inside the 16 ms window runs on a trailing
+  // timer, otherwise the last resize of a burst (a maximize right after a restore) is the one
+  // lost and the session keeps the columns of the smaller box it was fitted into.
+  if (nowMs - lastFitAtMs < 16) {
+    if (!fitTrailingTimer) {
+      fitTrailingTimer = setTimeout(() => {
+        fitTrailingTimer = 0;
+        fitCurrentTerminal();
+      }, 20);
+    }
+    return;
+  }
+  lastFitAtMs = nowMs;
   if (activeId && !isSessionSleeping(activeId)) {
     const item = terminalPool.get(activeId);
     if (item && item.paneEl.classList.contains('active')) {
@@ -11381,12 +13382,12 @@ function fitCurrentTerminal() {
             didResize = true;
           }
         }
-        // Full-line refresh is only needed when the grid actually resized.
+        // Full-line refresh and viewport anchor are only needed when the grid actually resized.
         if (didResize) {
           item.term.refresh(0, item.term.rows - 1);
-        }
-        if (!item.isUserScrolledUp && viewportAtBottom(item.term)) {
-          item.term.scrollToBottom();
+          if (!item.isUserScrolledUp && viewportAtBottom(item.term)) {
+            item.term.scrollToBottom();
+          }
         }
       } catch {} finally {
         setTimeout(() => {
@@ -11410,8 +13411,14 @@ if (window.ResizeObserver) {
 
 window.addEventListener('beforeunload', () => {
   if (bridgePollInterval) {
-    clearInterval(bridgePollInterval);
+    clearTimeout(bridgePollInterval);
     bridgePollInterval = null;
+  }
+  cancelBlurWebglTrim();
+  cancelScheduledRenderTabs();
+  if (terminalParkQuietCancel) {
+    try { terminalParkQuietCancel(); } catch {}
+    terminalParkQuietCancel = null;
   }
   if (typeof bridgeStatusUnsubscribe === 'function') {
     try { bridgeStatusUnsubscribe(); } catch {}
@@ -11425,6 +13432,10 @@ window.addEventListener('beforeunload', () => {
   closeLeaderBoard();
   if (globalResizeObserver) {
     try { globalResizeObserver.disconnect(); } catch {}
+  }
+  if (webOverlayObserver) {
+    try { webOverlayObserver.disconnect(); } catch {}
+    webOverlayObserving = false;
   }
 });
 window.addEventListener('unload', () => {
@@ -11447,9 +13458,54 @@ window.addEventListener('unload', () => {
 window.addEventListener('resize', () => {
   fitCurrentTerminal();
   requestAnimationFrame(() => fitCurrentTerminal());
+  // A resize that lands before the font or the grid settled leaves xterm at the old columns;
+  // one late fit after the burst is what makes the grid match the box actually on screen.
+  scheduleFitTerminal(200);
 });
+// A window that was occluded (or shown after a restore) never resized, so its first fit is the
+// one that matters when focus comes back to it.
+window.addEventListener('focus', () => scheduleFitTerminal(60));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleFitTerminal(60);
+});
+function refreshTerminalFontAtlases() {
+  for (const item of rawTerminalPool.values()) {
+    if (!item || item.released) continue;
+    try { item.webglAddon?.clearTextureAtlas?.(); } catch {}
+    try { item.term?.clearTextureAtlas?.(); } catch {}
+    try {
+      if (item.paneEl?.classList?.contains('active') && item.term) {
+        item.term.refresh(0, Math.max(0, (item.term.rows || 1) - 1));
+      }
+    } catch {}
+  }
+  for (const pane of splitPanes.values()) {
+    if (!pane || pane.released) continue;
+    try { pane.webglAddon?.clearTextureAtlas?.(); } catch {}
+    try { pane.term?.clearTextureAtlas?.(); } catch {}
+    try {
+      if (pane.term) pane.term.refresh(0, Math.max(0, (pane.term.rows || 1) - 1));
+    } catch {}
+  }
+}
+
+try {
+  // Chromium lazy-loads @font-face only when referenced by DOM text; canvas/WebGL needs
+  // an explicit document.fonts.load() so bundled Symbols Nerd Font Mono decodes before
+  // xterm caches tofu glyphs into its WebGL texture atlas.
+  if (typeof document.fonts?.load === 'function') {
+    void document.fonts.load("12px 'Symbols Nerd Font Mono'").then(() => {
+      requestAnimationFrame(() => {
+        refreshTerminalFontAtlases();
+        fitCurrentTerminal();
+      });
+    }).catch(() => {});
+  }
+} catch {}
+
 document.fonts?.ready?.then?.(() => {
   requestAnimationFrame(() => {
+    refreshTerminalFontAtlases();
     fitCurrentTerminal();
     setTimeout(() => fitCurrentTerminal(), 120);
   });
@@ -11653,12 +13709,31 @@ const AUTOMATION_STATUS_LABELS = Object.freeze({
   timeout: 'Hết giờ',
   skipped_precheck: 'Bỏ qua precheck',
   missed: 'Bỏ lỡ',
+  queued: 'Đang xếp hàng',
 });
 
 const AUTOMATION_TRIGGER_LABELS = Object.freeze({
   manual: 'Thủ công',
   scheduled: 'Định kỳ',
 });
+
+const AUTOMATION_OUTCOME_LABELS = Object.freeze({
+  ok: 'Thành công',
+  timeout: 'Hết giờ',
+  spawn_error: 'Lỗi khởi chạy',
+  signal_terminated: 'Bị dừng bởi tín hiệu',
+  nonzero_exit: 'Thoát khác 0',
+  structured_json_error: 'Lỗi JSON cấu trúc',
+  structured_status_error: 'Lỗi trạng thái đầu ra',
+  unhandled_exception: 'Ngoại lệ chưa bắt',
+  stderr_fatal_error: 'Lỗi nghiêm trọng stderr',
+  skipped_precheck: 'Bỏ qua precheck',
+  missed: 'Bỏ lỡ',
+  expired: 'Quá hạn',
+  queued: 'Đang xếp hàng',
+});
+
+const FIXED_AGY_AUTOMATION_MODEL = 'gemini-4-neon-high';
 
 let automationsTabOpen = false;
 let automationsItems = [];
@@ -11667,6 +13742,33 @@ let automationsPendingDeleteId = '';
 let automationsRunningLocalIds = new Set();
 let automationHistoryTargetId = '';
 let automationFormEditId = '';
+let automationFormEditSnapshot = null;
+
+function resolveAutomationDisplayModel(item) {
+  if (!item) return '';
+  if (typeof item.effectiveAgentModel === 'string' && item.effectiveAgentModel.trim()) {
+    return item.effectiveAgentModel.trim();
+  }
+  const rawModel = typeof item.agentTurn?.model === 'string' ? item.agentTurn.model.trim() : '';
+  if (item.agentTurn?.cli === 'agy') return FIXED_AGY_AUTOMATION_MODEL;
+  return rawModel;
+}
+
+function stripAgyModelFlagsFromExtraArgs(extraArgs) {
+  if (!Array.isArray(extraArgs)) return [];
+  const out = [];
+  for (let i = 0; i < extraArgs.length; i++) {
+    const token = String(extraArgs[i] || '').trim();
+    if (!token) continue;
+    if (token === '--model' || token === '-m') {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--model=') || token.startsWith('-m=')) continue;
+    out.push(token);
+  }
+  return out;
+}
 
 function formatAutomationDateTime(iso) {
   if (!iso) return '—';
@@ -11745,17 +13847,71 @@ function renderAutomationsTable() {
     tr.className = 'automations-row';
     tr.setAttribute('data-automation-id', item.id);
 
-    // 1. Tên
+    // 1. Tên + Badges (BELL / PROMPT / AGENT / RETRY)
     const tdName = document.createElement('td');
     tdName.className = 'automations-name-cell';
     tdName.setAttribute('data-label', 'Tên');
     const nameMain = document.createElement('div');
     nameMain.className = 'automations-name-main';
-    nameMain.textContent = item.name;
+    const nameText = document.createElement('span');
+    nameText.textContent = item.name;
+    nameMain.appendChild(nameText);
+
+    const scheduleStr = String(item.schedule || '').trim();
+    const isBell = scheduleStr.startsWith('once@') || scheduleStr.startsWith('once:');
+    const actionKind = item.actionKind || 'shell';
+    const badgesWrap = document.createElement('span');
+    badgesWrap.className = 'automations-kind-badges';
+    if (isBell) {
+      const b = document.createElement('span');
+      b.className = 'automations-kind-badge kind-bell';
+      b.textContent = 'BELL';
+      b.title = 'Chuông chạy 1 lần';
+      badgesWrap.appendChild(b);
+    }
+    if (actionKind === 'terminal-prompt') {
+      const b = document.createElement('span');
+      b.className = 'automations-kind-badge kind-prompt';
+      b.textContent = 'PROMPT';
+      b.title = 'Gửi prompt vào terminal đang mở (0 MB RAM)';
+      badgesWrap.appendChild(b);
+    } else if (actionKind === 'agent-turn') {
+      const b = document.createElement('span');
+      b.className = 'automations-kind-badge kind-agent';
+      const cliName = item.agentTurn?.cli || 'omp';
+      const displayModel = resolveAutomationDisplayModel(item);
+      b.textContent = `AGENT · ${cliName.toUpperCase()}`;
+      b.title = displayModel ? `CLI: ${cliName} • Model: ${displayModel}` : `CLI: ${cliName}`;
+      badgesWrap.appendChild(b);
+    }
+    if (item.retryPolicy && Number(item.retryPolicy.maxRetries) > 0) {
+      const b = document.createElement('span');
+      const count = Number(item.retryCount) || 0;
+      const maxR = Number(item.retryPolicy.maxRetries);
+      b.className = `automations-kind-badge kind-retry${item.nextRetryAt ? ' is-armed' : ''}`;
+      b.textContent = `RETRY ${count}/${maxR}`;
+      b.title = item.nextRetryAt
+        ? `Thử lại lúc ${formatAutomationFullTime(item.nextRetryAt)}`
+        : `Tự động thử lại tối đa ${maxR} lần`;
+      badgesWrap.appendChild(b);
+    }
+    if (badgesWrap.children.length > 0) {
+      nameMain.appendChild(badgesWrap);
+    }
+
     const nameSub = document.createElement('div');
     nameSub.className = 'automations-name-sub';
-    nameSub.textContent = item.command;
-    nameSub.title = item.cwd ? `${item.command}\ncwd: ${item.cwd}` : item.command;
+    const previewBody = actionKind === 'shell'
+      ? (item.command || '')
+      : (item.prompt || item.command || '');
+    const displayModel = actionKind === 'agent-turn' ? resolveAutomationDisplayModel(item) : '';
+    const previewPrefix = actionKind === 'agent-turn' && displayModel
+      ? `[${displayModel}] `
+      : (actionKind === 'terminal-prompt' && item.terminalTarget?.labelMatch
+        ? `[→ ${item.terminalTarget.labelMatch}] `
+        : '');
+    nameSub.textContent = `${previewPrefix}${previewBody}`;
+    nameSub.title = item.cwd ? `${previewPrefix}${previewBody}\ncwd: ${item.cwd}` : `${previewPrefix}${previewBody}`;
     tdName.append(nameMain, nameSub);
 
     // 2. Lịch
@@ -11765,17 +13921,55 @@ function renderAutomationsTable() {
     schedCode.className = 'automations-schedule-code';
     schedCode.textContent = item.schedule;
     tdSchedule.appendChild(schedCode);
+    if (item.timezone) {
+      const tzNote = document.createElement('div');
+      tzNote.className = 'automations-sub-meta';
+      tzNote.textContent = `TZ: ${item.timezone}`;
+      tzNote.title = `Múi giờ đánh giá lịch: ${item.timezone}`;
+      tdSchedule.appendChild(tzNote);
+    }
+    if (item.notAfter) {
+      const deadlineNote = document.createElement('div');
+      deadlineNote.className = 'automations-sub-meta';
+      deadlineNote.textContent = `≤ ${formatAutomationDateTime(item.notAfter)}`;
+      deadlineNote.title = `Hạn chót (notAfter): ${formatAutomationFullTime(item.notAfter)}`;
+      tdSchedule.appendChild(deadlineNote);
+    }
 
-    // 3. Lần chạy tới
+    // 3. Lần chạy tới (+ nextRetryAt)
     const tdNext = document.createElement('td');
     tdNext.className = `automations-time-cell${item.enabled ? '' : ' is-muted'}`;
     tdNext.setAttribute('data-label', 'Lần chạy tới');
-    tdNext.textContent = item.enabled ? formatAutomationDateTime(item.nextRunAt) : 'Đang tắt';
+    const nextMain = document.createElement('div');
+    nextMain.textContent = item.enabled ? formatAutomationDateTime(item.nextRunAt) : 'Đang tắt';
+    tdNext.appendChild(nextMain);
+    if (item.nextRetryAt) {
+      const retryLine = document.createElement('div');
+      retryLine.className = 'automations-next-retry';
+      retryLine.textContent = `Retry: ${formatAutomationDateTime(item.nextRetryAt)}`;
+      retryLine.title = `Lần thử lại tiếp theo: ${formatAutomationFullTime(item.nextRetryAt)}`;
+      tdNext.appendChild(retryLine);
+    }
 
     // 4. Trạng thái lần cuối
     const tdStatus = document.createElement('td');
     tdStatus.setAttribute('data-label', 'Trạng thái lần cuối');
-    tdStatus.appendChild(createAutomationBadge(item.lastRun?.status || '', isRunning));
+    const displayStatus = !isRunning && item.queued ? 'queued' : (item.lastRun?.status || '');
+    const statusBadge = createAutomationBadge(displayStatus, isRunning);
+    if (item.lastRun?.outcomeCode && item.lastRun.outcomeCode !== 'ok') {
+      const outcomeText = AUTOMATION_OUTCOME_LABELS[item.lastRun.outcomeCode] || item.lastRun.outcomeCode;
+      statusBadge.title = item.lastRun.error
+        ? `${outcomeText} (${item.lastRun.outcomeCode}): ${item.lastRun.error}`
+        : `${outcomeText} (${item.lastRun.outcomeCode})`;
+    }
+    tdStatus.appendChild(statusBadge);
+    if (!isRunning && !item.queued && item.lastRun?.outcomeCode && item.lastRun.outcomeCode !== 'ok' && item.lastRun.outcomeCode !== item.lastRun.status) {
+      const outcomeNote = document.createElement('div');
+      outcomeNote.className = 'automations-sub-meta';
+      outcomeNote.textContent = AUTOMATION_OUTCOME_LABELS[item.lastRun.outcomeCode] || item.lastRun.outcomeCode;
+      outcomeNote.title = item.lastRun.outcomeCode;
+      tdStatus.appendChild(outcomeNote);
+    }
 
     // 5. Thời lượng
     const tdDuration = document.createElement('td');
@@ -11872,9 +14066,12 @@ function renderAutomationsTable() {
 }
 
 async function refreshAutomationsList(silent = false) {
-  if (typeof api?.automationList !== 'function') return;
+  const listFn = typeof api?.automationList === 'function'
+    ? api.automationList
+    : (typeof api?.listAutomations === 'function' ? api.listAutomations : null);
+  if (!listFn) return;
   try {
-    const res = await api.automationList();
+    const res = await listFn();
     if (!res || !res.ok) {
       if (!silent) setAutomationsNotice(res?.error || 'Không thể tải danh sách tác vụ.', true);
       return;
@@ -11916,10 +14113,20 @@ async function handleAutomationRunNow(item) {
     if (!res || !res.ok) {
       setAutomationsNotice(res?.error || `Không thể chạy tác vụ "${item.name}".`, true);
     } else {
-      const statusLabel = AUTOMATION_STATUS_LABELS[res.run?.status] || res.run?.status || '';
-      const dur = formatAutomationDuration(res.run?.durationMs);
-      const isErr = res.run?.status === 'failed' || res.run?.status === 'timeout';
-      setAutomationsNotice(`Đã chạy xong "${item.name}": ${statusLabel} (${dur}).`, isErr);
+      const run = res.run || {};
+      const statusLabel = AUTOMATION_STATUS_LABELS[run.status] || run.status || '';
+      const dur = formatAutomationDuration(run.durationMs);
+      const isErr = run.status === 'failed' || run.status === 'timeout';
+      if (run.status === 'queued') {
+        const posText = Number.isInteger(run.queuePosition) && run.queuePosition > 0 ? ` (vị trí #${run.queuePosition})` : '';
+        setAutomationsNotice(`Đã đưa "${item.name}" vào hàng chờ${posText}.`, false);
+      } else {
+        const outcomeLabel = run.outcomeCode && run.outcomeCode !== 'ok' && run.outcomeCode !== run.status
+          ? ` • ${AUTOMATION_OUTCOME_LABELS[run.outcomeCode] || run.outcomeCode}`
+          : '';
+        const errDetail = isErr && run.error ? ` — ${run.error}` : '';
+        setAutomationsNotice(`Đã chạy xong "${item.name}": ${statusLabel}${outcomeLabel} (${dur})${errDetail}.`, isErr);
+      }
     }
   } catch (err) {
     setAutomationsNotice(`Lỗi khi chạy "${item.name}": ${err?.message || String(err)}`, true);
@@ -11992,7 +14199,15 @@ async function refreshAutomationHistory() {
       const triggerText = AUTOMATION_TRIGGER_LABELS[run.trigger] || run.trigger || '';
       const exitText = run.exitCode !== null && run.exitCode !== undefined ? `Mã thoát: ${run.exitCode}` : 'Mã thoát: —';
       const durText = `Thời lượng: ${formatAutomationDuration(run.durationMs)}`;
-      meta.textContent = `${triggerText} • ${durText} • ${exitText}`;
+      const metaParts = [triggerText, durText, exitText];
+      if (run.outcomeCode && run.outcomeCode !== 'ok') {
+        const outcomeText = AUTOMATION_OUTCOME_LABELS[run.outcomeCode] || run.outcomeCode;
+        metaParts.push(`Phân loại: ${outcomeText} (${run.outcomeCode})`);
+      }
+      if (run.scheduledFor) {
+        metaParts.push(`Lịch gốc: ${formatAutomationFullTime(run.scheduledFor)}`);
+      }
+      meta.textContent = metaParts.join(' • ');
 
       card.append(head, meta);
 
@@ -12052,7 +14267,7 @@ async function openAutomationHistoryDrawer(item) {
 
   automationHistoryTargetId = item.id;
   if (titleEl) titleEl.textContent = `Lịch sử chạy — ${item.name}`;
-  if (metaEl) metaEl.textContent = `${item.id} • ${item.schedule}`;
+  if (metaEl) metaEl.textContent = `${item.id} • ${item.schedule}${item.timezone ? ` (${item.timezone})` : ''}`;
   if (statusSelect) statusSelect.value = '';
   drawer.hidden = false;
   await refreshAutomationHistory();
@@ -12064,31 +14279,131 @@ function closeAutomationHistoryDrawer() {
   if (drawer) drawer.hidden = true;
 }
 
+function syncAutomationFormFields() {
+  const schedKind = document.getElementById('automationFieldScheduleKind')?.value || 'cron';
+  const actionKind = document.getElementById('automationFieldActionKind')?.value || 'shell';
+  const gOnceAt = document.getElementById('automationGroupOnceAt');
+  const gOnceRel = document.getElementById('automationGroupOnceRel');
+  const gCmd = document.getElementById('automationGroupCommand');
+  const gPrompt = document.getElementById('automationGroupPrompt');
+  const gTermTarget = document.getElementById('automationGroupTerminalTarget');
+  const gAgentTurn = document.getElementById('automationGroupAgentTurn');
+  if (gOnceAt) gOnceAt.hidden = schedKind !== 'once-at';
+  if (gOnceRel) gOnceRel.hidden = schedKind !== 'once-rel';
+  if (gCmd) gCmd.hidden = actionKind !== 'shell';
+  if (gPrompt) gPrompt.hidden = actionKind === 'shell';
+  if (gTermTarget) gTermTarget.hidden = actionKind !== 'terminal-prompt';
+  if (gAgentTurn) gAgentTurn.hidden = actionKind !== 'agent-turn';
+  const fAgentCli = document.getElementById('automationFieldAgentCli');
+  const fAgentModel = document.getElementById('automationFieldAgentModel');
+  if (fAgentModel) {
+    fAgentModel.placeholder = (fAgentCli?.value || '') === 'agy'
+      ? FIXED_AGY_AUTOMATION_MODEL
+      : 'Ví dụ: claude-sonnet-4-6';
+  }
+}
+
+function populateAutomationTargetSessions(selectedId = '') {
+  const select = document.getElementById('automationFieldTargetSession');
+  if (!select) return;
+  select.textContent = '';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = '— Chọn theo nhãn hoặc để trống —';
+  select.appendChild(blank);
+  const list = Array.isArray(sessions) ? sessions.filter((s) => s && !s.splitOf) : [];
+  for (const s of list) {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = `${s.displayLabel || s.name || s.id}${s.folderLabel ? ` (${s.folderLabel})` : ''}`;
+    select.appendChild(opt);
+  }
+  if (selectedId && !list.some((s) => s.id === selectedId)) {
+    const opt = document.createElement('option');
+    opt.value = selectedId;
+    opt.textContent = `${selectedId} (đã đóng)`;
+    select.appendChild(opt);
+  }
+  select.value = selectedId || '';
+}
+
 function openAutomationFormModal(existingItem = null) {
   const overlay = document.getElementById('automationFormOverlay');
   const titleEl = document.getElementById('automationFormTitle');
   const errorEl = document.getElementById('automationFormError');
   const fName = document.getElementById('automationFieldName');
+  const fSchedKind = document.getElementById('automationFieldScheduleKind');
+  const fOnceAt = document.getElementById('automationFieldOnceAt');
+  const fOnceRel = document.getElementById('automationFieldOnceRel');
+  const fActionKind = document.getElementById('automationFieldActionKind');
   const fSchedule = document.getElementById('automationFieldSchedule');
   const fCommand = document.getElementById('automationFieldCommand');
+  const fPrompt = document.getElementById('automationFieldPrompt');
+  const fTargetLabel = document.getElementById('automationFieldTargetLabel');
+  const fAgentCli = document.getElementById('automationFieldAgentCli');
+  const fAgentModel = document.getElementById('automationFieldAgentModel');
   const fCwd = document.getElementById('automationFieldCwd');
   const fPrecheck = document.getElementById('automationFieldPrecheck');
+  const fNotAfter = document.getElementById('automationFieldNotAfter');
   const fTimeout = document.getElementById('automationFieldTimeout');
+  const fRetryMax = document.getElementById('automationFieldRetryMax');
+  const fRetryDelay = document.getElementById('automationFieldRetryDelay');
   const fEnabled = document.getElementById('automationFieldEnabled');
   if (!overlay) return;
 
   automationFormEditId = existingItem ? existingItem.id : '';
+  automationFormEditSnapshot = existingItem
+    ? {
+      id: existingItem.id,
+      schedule: String(existingItem.schedule || ''),
+      notAfter: String(existingItem.notAfter || ''),
+      enabled: Boolean(existingItem.enabled),
+      agentTurn: existingItem.agentTurn
+        ? {
+          cli: existingItem.agentTurn.cli,
+          model: existingItem.agentTurn.model,
+          extraArgs: Array.isArray(existingItem.agentTurn.extraArgs) ? [...existingItem.agentTurn.extraArgs] : undefined,
+        }
+        : null,
+      retryPolicy: existingItem.retryPolicy
+        ? {
+          ...existingItem.retryPolicy,
+          backoffMinutes: Array.isArray(existingItem.retryPolicy.backoffMinutes) ? [...existingItem.retryPolicy.backoffMinutes] : undefined,
+          retryOnPatterns: Array.isArray(existingItem.retryPolicy.retryOnPatterns) ? [...existingItem.retryPolicy.retryOnPatterns] : undefined,
+        }
+        : null,
+    }
+    : null;
   if (titleEl) titleEl.textContent = existingItem ? `Chỉnh sửa tác vụ — ${existingItem.name}` : 'Thêm tác vụ tự động';
   if (errorEl) errorEl.textContent = '';
 
+  const schedVal = existingItem ? String(existingItem.schedule || '') : '';
+  const detectedSchedKind = schedVal.startsWith('once:+')
+    ? 'once-rel'
+    : ((schedVal.startsWith('once@') || schedVal.startsWith('once:')) ? 'once-at' : 'cron');
   if (fName) fName.value = existingItem ? existingItem.name : '';
-  if (fSchedule) fSchedule.value = existingItem ? existingItem.schedule : '';
-  if (fCommand) fCommand.value = existingItem ? existingItem.command : '';
+  if (fSchedKind) fSchedKind.value = detectedSchedKind;
+  if (fOnceAt) fOnceAt.value = detectedSchedKind === 'once-at' ? schedVal.slice(5) : '';
+  if (fOnceRel) fOnceRel.value = detectedSchedKind === 'once-rel' ? schedVal.slice(6) : '';
+  if (fSchedule) fSchedule.value = schedVal;
+
+  const detectedActionKind = existingItem?.actionKind || 'shell';
+  if (fActionKind) fActionKind.value = detectedActionKind;
+  if (fCommand) fCommand.value = existingItem ? (existingItem.command || '') : '';
+  if (fPrompt) fPrompt.value = existingItem?.prompt || '';
+  populateAutomationTargetSessions(existingItem?.terminalTarget?.sessionId || '');
+  if (fTargetLabel) fTargetLabel.value = existingItem?.terminalTarget?.labelMatch || '';
+  if (fAgentCli) fAgentCli.value = existingItem?.agentTurn?.cli || 'omp';
+  if (fAgentModel) fAgentModel.value = existingItem ? resolveAutomationDisplayModel(existingItem) : '';
   if (fCwd) fCwd.value = existingItem?.cwd || '';
   if (fPrecheck) fPrecheck.value = existingItem?.precheck || '';
+  if (fNotAfter) fNotAfter.value = existingItem?.notAfter || '';
   if (fTimeout) fTimeout.value = String(existingItem?.timeout || 300);
+  if (fRetryMax) fRetryMax.value = String(existingItem?.retryPolicy?.maxRetries || 0);
+  if (fRetryDelay) fRetryDelay.value = String(existingItem?.retryPolicy?.delayMinutes || 15);
   if (fEnabled) fEnabled.checked = existingItem ? Boolean(existingItem.enabled) : false;
 
+  syncAutomationFormFields();
   overlay.style.display = 'flex';
   fName?.focus();
 }
@@ -12096,6 +14411,7 @@ function openAutomationFormModal(existingItem = null) {
 function closeAutomationFormModal() {
   const overlay = document.getElementById('automationFormOverlay');
   automationFormEditId = '';
+  automationFormEditSnapshot = null;
   if (overlay) overlay.style.display = 'none';
 }
 
@@ -12104,15 +14420,32 @@ async function submitAutomationForm(event) {
   const errorEl = document.getElementById('automationFormError');
   const saveBtn = document.getElementById('btnAutomationFormSave');
   const name = (document.getElementById('automationFieldName')?.value || '').trim();
+  const actionKind = document.getElementById('automationFieldActionKind')?.value || 'shell';
   const schedule = (document.getElementById('automationFieldSchedule')?.value || '').trim();
   const command = (document.getElementById('automationFieldCommand')?.value || '').trim();
+  const prompt = (document.getElementById('automationFieldPrompt')?.value || '').trim();
+  const targetSessionId = (document.getElementById('automationFieldTargetSession')?.value || '').trim();
+  const targetLabelMatch = (document.getElementById('automationFieldTargetLabel')?.value || '').trim();
+  const agentCli = (document.getElementById('automationFieldAgentCli')?.value || 'omp').trim();
+  const agentModel = (document.getElementById('automationFieldAgentModel')?.value || '').trim();
   const cwd = (document.getElementById('automationFieldCwd')?.value || '').trim();
   const precheck = (document.getElementById('automationFieldPrecheck')?.value || '').trim();
+  const notAfter = (document.getElementById('automationFieldNotAfter')?.value || '').trim();
   const timeoutRaw = Number(document.getElementById('automationFieldTimeout')?.value || '300');
+  const retryMaxRaw = Number(document.getElementById('automationFieldRetryMax')?.value || '0');
+  const retryDelayRaw = Number(document.getElementById('automationFieldRetryDelay')?.value || '15');
   const enabled = Boolean(document.getElementById('automationFieldEnabled')?.checked);
 
-  if (!name || !schedule || !command) {
-    if (errorEl) errorEl.textContent = 'Vui lòng điền đầy đủ Tên tác vụ, Lịch chạy và Lệnh thực thi.';
+  if (!name || !schedule) {
+    if (errorEl) errorEl.textContent = 'Vui lòng điền đầy đủ Tên tác vụ và Lịch chạy.';
+    return;
+  }
+  if (actionKind === 'shell' && !command) {
+    if (errorEl) errorEl.textContent = 'Vui lòng nhập Lệnh thực thi cho tác vụ Shell.';
+    return;
+  }
+  if ((actionKind === 'terminal-prompt' || actionKind === 'agent-turn') && !prompt) {
+    if (errorEl) errorEl.textContent = 'Vui lòng nhập Nội dung Prompt.';
     return;
   }
   if (!Number.isFinite(timeoutRaw) || timeoutRaw < 1 || timeoutRaw > 86400) {
@@ -12120,30 +14453,100 @@ async function submitAutomationForm(event) {
     return;
   }
 
+  if (actionKind === 'agent-turn' && agentCli === 'agy' && agentModel && agentModel !== FIXED_AGY_AUTOMATION_MODEL) {
+    if (errorEl) {
+      errorEl.textContent = `Tác vụ AGY bắt buộc dùng model chính xác "${FIXED_AGY_AUTOMATION_MODEL}" (không dùng tên family hoặc model khác).`;
+    }
+    return;
+  }
+
+  const terminalTarget = actionKind === 'terminal-prompt' && (targetSessionId || targetLabelMatch)
+    ? {
+      ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+      ...(targetLabelMatch ? { labelMatch: targetLabelMatch } : {}),
+    }
+    : null;
+  const resolvedAgentCli = agentCli || 'omp';
+  const resolvedAgentModel = resolvedAgentCli === 'agy' ? FIXED_AGY_AUTOMATION_MODEL : agentModel;
+  const preservedExtraArgs =
+    automationFormEditId &&
+    automationFormEditSnapshot?.agentTurn?.cli === resolvedAgentCli &&
+    Array.isArray(automationFormEditSnapshot.agentTurn.extraArgs)
+      ? (resolvedAgentCli === 'agy'
+        ? stripAgyModelFlagsFromExtraArgs(automationFormEditSnapshot.agentTurn.extraArgs)
+        : [...automationFormEditSnapshot.agentTurn.extraArgs])
+      : [];
+  const agentTurn = actionKind === 'agent-turn'
+    ? {
+      cli: resolvedAgentCli,
+      ...(resolvedAgentModel ? { model: resolvedAgentModel } : {}),
+      ...(preservedExtraArgs.length > 0 ? { extraArgs: preservedExtraArgs } : {}),
+    }
+    : null;
+  const retryMax = Number.isFinite(retryMaxRaw) ? Math.max(0, Math.floor(retryMaxRaw)) : 0;
+  const retryDelay = Number.isFinite(retryDelayRaw) ? Math.max(1, Math.floor(retryDelayRaw)) : 15;
+  const prevRetry = automationFormEditId ? automationFormEditSnapshot?.retryPolicy : null;
+  const retryPolicy = retryMax > 0
+    ? {
+      maxRetries: retryMax,
+      delayMinutes: retryDelay,
+      ...(Array.isArray(prevRetry?.backoffMinutes) && prevRetry.backoffMinutes.length > 0
+        ? { backoffMinutes: [...prevRetry.backoffMinutes] }
+        : {}),
+      ...(Array.isArray(prevRetry?.retryOnPatterns) && prevRetry.retryOnPatterns.length > 0
+        ? { retryOnPatterns: [...prevRetry.retryOnPatterns] }
+        : {}),
+      ...(notAfter ? { deadlineIso: notAfter } : {}),
+    }
+    : null;
+
   if (errorEl) errorEl.textContent = '';
   if (saveBtn) saveBtn.disabled = true;
   try {
     let res;
     if (automationFormEditId) {
-      res = await api?.automationUpdate?.(automationFormEditId, {
+      const snap = automationFormEditSnapshot;
+      const patch = {
         name,
-        schedule,
-        command,
+        ...(schedule !== (snap?.schedule || '') ? { schedule } : {}),
+        actionKind,
+        command: actionKind === 'shell' ? command : '',
+        prompt: actionKind === 'shell' ? null : prompt,
+        terminalTarget,
+        agentTurn,
         cwd: cwd || null,
         precheck: precheck || null,
+        ...(notAfter !== (snap?.notAfter || '') ? { notAfter: notAfter || null } : {}),
+        retryPolicy,
         timeout: Math.floor(timeoutRaw),
-        enabled,
-      });
+        ...(enabled !== Boolean(snap?.enabled) ? { enabled } : {}),
+      };
+      if (typeof api?.automationUpdate === 'function') {
+        res = await api.automationUpdate(automationFormEditId, patch);
+      } else if (typeof api?.updateAutomation === 'function') {
+        res = await api.updateAutomation({ id: automationFormEditId, patch });
+      }
     } else {
-      res = await api?.automationCreate?.({
+      const payload = {
         name,
         schedule,
-        command,
+        actionKind,
+        command: actionKind === 'shell' ? command : '',
+        ...(actionKind !== 'shell' ? { prompt } : {}),
+        ...(terminalTarget ? { terminalTarget } : {}),
+        ...(agentTurn ? { agentTurn } : {}),
         ...(cwd ? { cwd } : {}),
         ...(precheck ? { precheck } : {}),
+        ...(notAfter ? { notAfter } : {}),
+        ...(retryPolicy ? { retryPolicy } : {}),
         timeout: Math.floor(timeoutRaw),
         enabled,
-      });
+      };
+      if (typeof api?.automationCreate === 'function') {
+        res = await api.automationCreate(payload);
+      } else if (typeof api?.createAutomation === 'function') {
+        res = await api.createAutomation(payload);
+      }
     }
 
     if (!res || !res.ok) {
@@ -12159,6 +14562,23 @@ async function submitAutomationForm(event) {
     if (errorEl) errorEl.textContent = `Lỗi lưu tác vụ: ${err?.message || String(err)}`;
   } finally {
     if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+function scheduleAutomationsRefresh() {
+  if (automationsRefreshTimer) {
+    clearTimeout(automationsRefreshTimer);
+    automationsRefreshTimer = null;
+  }
+  if (!automationsTabOpen) return;
+  const delayMs = terminalWindowFocused ? AUTOMATIONS_POLL_FOCUSED_MS : AUTOMATIONS_POLL_UNFOCUSED_MS;
+  automationsRefreshTimer = setTimeout(() => {
+    automationsRefreshTimer = null;
+    if (automationsTabOpen && !document.hidden) void refreshAutomationsList(true);
+    if (automationsTabOpen) scheduleAutomationsRefresh();
+  }, delayMs);
+  if (automationsRefreshTimer && typeof automationsRefreshTimer.unref === 'function') {
+    automationsRefreshTimer.unref();
   }
 }
 
@@ -12178,11 +14598,7 @@ function openAutomationsTab() {
     document.activeElement.blur();
   }
   void refreshAutomationsList();
-  if (!automationsRefreshTimer) {
-    automationsRefreshTimer = setInterval(() => {
-      if (automationsTabOpen && !document.hidden) void refreshAutomationsList(true);
-    }, 30_000);
-  }
+  scheduleAutomationsRefresh();
 }
 
 function closeAutomationsTab(skipFocus = false) {
@@ -12199,7 +14615,7 @@ function closeAutomationsTab(skipFocus = false) {
     btn.setAttribute('aria-selected', 'false');
   }
   if (automationsRefreshTimer) {
-    clearInterval(automationsRefreshTimer);
+    clearTimeout(automationsRefreshTimer);
     automationsRefreshTimer = null;
   }
   if (!skipFocus) {
@@ -12214,26 +14630,42 @@ document.getElementById('btnAutomationsTab')?.addEventListener('click', () => {
 });
 document.getElementById('btnAutomationBack')?.addEventListener('click', () => closeAutomationsTab());
 
-// --- Native chat pane (ACP) ---
-// The composer echoes locally, so this pane is the lane to type in while the PTY terminals are
-// saturated. Scope comes from the shell: a chat belongs to the workspace it was opened in.
-if (window.AntifanChatPane) {
-  window.AntifanChatPane.mount({
-    getScope: () => ({
-      chatId: shellScope.projectId || shellScope.workspacePath || 'default',
-      cwd: shellScope.workspacePath || '',
-    }),
-    beforeOpen: () => {
-      if (automationsTabOpen) closeAutomationsTab(true);
-    },
-    afterClose: () => {
-      fitCurrentTerminal();
-      focusMainPane();
-    },
-  });
-}
 document.getElementById('btnAutomationRefresh')?.addEventListener('click', () => void refreshAutomationsList());
 document.getElementById('btnAutomationAdd')?.addEventListener('click', () => openAutomationFormModal(null));
+document.getElementById('automationFieldScheduleKind')?.addEventListener('change', () => {
+  syncAutomationFormFields();
+  const kind = document.getElementById('automationFieldScheduleKind')?.value || 'cron';
+  const fSchedule = document.getElementById('automationFieldSchedule');
+  const fOnceAt = document.getElementById('automationFieldOnceAt');
+  const fOnceRel = document.getElementById('automationFieldOnceRel');
+  if (kind === 'once-at' && fSchedule && fOnceAt) {
+    const val = fOnceAt.value.trim();
+    if (val) fSchedule.value = `once@${val}`;
+  } else if (kind === 'once-rel' && fSchedule && fOnceRel) {
+    const val = fOnceRel.value.trim() || '30m';
+    fOnceRel.value = val;
+    fSchedule.value = `once:+${val}`;
+  }
+});
+document.getElementById('automationFieldActionKind')?.addEventListener('change', syncAutomationFormFields);
+document.getElementById('automationFieldAgentCli')?.addEventListener('change', () => {
+  syncAutomationFormFields();
+  const cli = document.getElementById('automationFieldAgentCli')?.value || 'omp';
+  const fAgentModel = document.getElementById('automationFieldAgentModel');
+  if (cli === 'agy' && fAgentModel && !fAgentModel.value.trim()) {
+    fAgentModel.value = FIXED_AGY_AUTOMATION_MODEL;
+  }
+});
+document.getElementById('automationFieldOnceAt')?.addEventListener('input', (e) => {
+  const fSchedule = document.getElementById('automationFieldSchedule');
+  const v = (e.target?.value || '').trim();
+  if (fSchedule && v) fSchedule.value = `once@${v}`;
+});
+document.getElementById('automationFieldOnceRel')?.addEventListener('input', (e) => {
+  const fSchedule = document.getElementById('automationFieldSchedule');
+  const v = (e.target?.value || '').trim().replace(/^\+/, '');
+  if (fSchedule && v) fSchedule.value = `once:+${v}`;
+});
 document.getElementById('btnAutomationHistoryClose')?.addEventListener('click', closeAutomationHistoryDrawer);
 document.getElementById('btnAutomationHistoryRefresh')?.addEventListener('click', () => void refreshAutomationHistory());
 document.getElementById('automationHistoryStatusFilter')?.addEventListener('change', () => void refreshAutomationHistory());

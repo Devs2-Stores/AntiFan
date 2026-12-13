@@ -9,6 +9,7 @@
  *   node scripts/check-context-hygiene.mjs [--root <dir>] [--learned-path <file>] [--json]
  */
 
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -40,7 +41,6 @@ export const BANNED_STALE_RULE_FILES = Object.freeze([
 export const REQUIRED_SAFETY_FILES = Object.freeze([
   'docs/security-model.md',
   'AGENTS.md',
-  'src/main/security/personal-owner-lock.ts',
   'src/omp-hooks/theme-push-policy.ts',
   'src/omp-hooks/app-restart-policy.ts',
   'scripts/antifan-restart.ps1',
@@ -578,6 +578,140 @@ function checkR8SkillContracts(repoRoot, violations, stats) {
   }
 }
 
+function normalizeStepScript(scriptToken) {
+  return scriptToken.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function isTscStepScript(scriptToken) {
+  const norm = normalizeStepScript(scriptToken);
+  return norm === 'scripts/tsc-gate.mjs' || norm === 'tsc' || /(?:^|\/)tsc(?:\.js)?$/.test(norm);
+}
+
+function parsePipelineDryRunWaves(stdout) {
+  const waves = [];
+  let currentWave = null;
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const waveMatch = /^\s{2}(wave\w+)\s+\((parallel|sequential)\):\s*$/.exec(rawLine);
+    if (waveMatch) {
+      currentWave = { name: waveMatch[1], mode: waveMatch[2], steps: [] };
+      waves.push(currentWave);
+      continue;
+    }
+    const stepMatch = /^\s{4}node\s+(\S+)(?:\s+(.*))?$/.exec(rawLine);
+    if (stepMatch && currentWave) {
+      currentWave.steps.push(normalizeStepScript(stepMatch[1]));
+    }
+  }
+  return waves;
+}
+
+function verifySiteCloneWiringInCommand(repoRoot, scriptName, cmd) {
+  if (typeof cmd !== 'string' || !cmd.trim()) {
+    return { ok: false, reason: `scripts.${scriptName} is missing or empty` };
+  }
+
+  // Case 1: direct shell chain in package.json (e.g. `node scripts/build-site-clone-if-stale.mjs && ...`)
+  if (cmd.includes('build-site-clone-if-stale.mjs')) {
+    const segments = cmd.split(/&&|;/).map((s) => s.trim()).filter(Boolean);
+    let siteCloneSeg = -1;
+    let firstTscSeg = -1;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (siteCloneSeg === -1 && /\bnode\s+(?:[^\s&|;]*\/)?build-site-clone-if-stale\.mjs\b/.test(seg)) {
+        siteCloneSeg = i;
+      }
+      if (
+        firstTscSeg === -1 &&
+        (/(?:^|\s)(?:npx\s+)?tsc(?:\s|$)/.test(seg) || /\bscripts\/tsc-gate\.mjs\b/.test(seg))
+      ) {
+        firstTscSeg = i;
+      }
+    }
+    if (siteCloneSeg === -1) {
+      return { ok: false, reason: `scripts.${scriptName} does not execute scripts/build-site-clone-if-stale.mjs` };
+    }
+    if (firstTscSeg !== -1 && siteCloneSeg >= firstTscSeg) {
+      return {
+        ok: false,
+        reason: `scripts.${scriptName} invokes scripts/build-site-clone-if-stale.mjs after tsc`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Case 2: delegated build pipeline script under scripts/ (e.g. `node scripts/compile-pipeline.mjs [--app]`)
+  const delegatedMatch = /^\s*node\s+((?:\.\/)?scripts\/[A-Za-z0-9_./-]+\.[cm]?js)(?:\s+([A-Za-z0-9_./=-]+(?:\s+[A-Za-z0-9_./=-]+)*))?\s*$/.exec(
+    cmd,
+  );
+  if (!delegatedMatch) {
+    return {
+      ok: false,
+      reason: `scripts.${scriptName} must invoke scripts/build-site-clone-if-stale.mjs directly or via a build pipeline script`,
+    };
+  }
+
+  const relScript = normalizeStepScript(delegatedMatch[1]);
+  const extraArgs = delegatedMatch[2] ? delegatedMatch[2].trim().split(/\s+/).filter(Boolean) : [];
+  const fullScript = path.resolve(repoRoot, relScript);
+  if (!isInsideRoot(repoRoot, fullScript) || !fs.existsSync(fullScript)) {
+    return {
+      ok: false,
+      reason: `scripts.${scriptName} delegates to missing pipeline script ${relScript}`,
+    };
+  }
+
+  const dryArgs = extraArgs.includes('--dry') ? extraArgs : [...extraArgs, '--dry'];
+  const dryRun = spawnSync(process.execPath, [fullScript, ...dryArgs], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  if (dryRun.error || dryRun.status !== 0) {
+    return {
+      ok: false,
+      reason: `scripts.${scriptName} pipeline ${relScript} --dry failed (exit ${dryRun.status ?? 'error'})`,
+    };
+  }
+
+  const waves = parsePipelineDryRunWaves(dryRun.stdout);
+  let siteClonePos = null;
+  let firstTscPos = null;
+  for (let w = 0; w < waves.length; w += 1) {
+    const wave = waves[w];
+    for (let s = 0; s < wave.steps.length; s += 1) {
+      const stepScript = wave.steps[s];
+      if (!siteClonePos && stepScript === 'scripts/build-site-clone-if-stale.mjs') {
+        siteClonePos = { waveIdx: w, stepIdx: s, mode: wave.mode };
+      }
+      if (!firstTscPos && isTscStepScript(stepScript)) {
+        firstTscPos = { waveIdx: w, stepIdx: s, mode: wave.mode };
+      }
+    }
+  }
+
+  if (!siteClonePos) {
+    return {
+      ok: false,
+      reason: `scripts.${scriptName} pipeline ${relScript} --dry does not schedule scripts/build-site-clone-if-stale.mjs`,
+    };
+  }
+  if (firstTscPos) {
+    const orderedBeforeTsc =
+      siteClonePos.waveIdx < firstTscPos.waveIdx ||
+      (siteClonePos.waveIdx === firstTscPos.waveIdx &&
+        siteClonePos.mode === 'sequential' &&
+        siteClonePos.stepIdx < firstTscPos.stepIdx);
+    if (!orderedBeforeTsc) {
+      return {
+        ok: false,
+        reason: `scripts.${scriptName} pipeline ${relScript} must schedule scripts/build-site-clone-if-stale.mjs before tsc-gate`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 function checkR9RuntimeGuards(repoRoot, violations) {
   const mcpRel = 'scripts/antifan-omp-mcp.cjs';
   const mcpText = readUtf8IfExists(path.join(repoRoot, mcpRel));
@@ -644,17 +778,21 @@ function checkR9RuntimeGuards(repoRoot, violations) {
     } catch {
       pkg = null;
     }
-    const typecheckCmd = typeof pkg?.scripts?.typecheck === 'string' ? pkg.scripts.typecheck : '';
-    const compileCmd = typeof pkg?.scripts?.compile === 'string' ? pkg.scripts.compile : '';
-    if (
-      !typecheckCmd.includes('build-site-clone-if-stale.mjs') ||
-      !compileCmd.includes('build-site-clone-if-stale.mjs')
-    ) {
+    const requiredScripts = ['typecheck', 'compile'];
+    if (typeof pkg?.scripts?.['compile:app'] === 'string') {
+      requiredScripts.push('compile:app');
+    }
+    const failures = [];
+    for (const scriptName of requiredScripts) {
+      const check = verifySiteCloneWiringInCommand(repoRoot, scriptName, pkg?.scripts?.[scriptName]);
+      if (!check.ok) failures.push(check.reason);
+    }
+    if (failures.length > 0) {
       violations.push({
         rule: 'R9',
         code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
         file: pkgRel,
-        message: `${pkgRel} scripts.typecheck and scripts.compile must invoke scripts/build-site-clone-if-stale.mjs`,
+        message: `${pkgRel} build-site-clone-if-stale wiring failed: ${failures.join('; ')}`,
       });
     }
   }

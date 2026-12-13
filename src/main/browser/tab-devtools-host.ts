@@ -9,9 +9,7 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { app, net, clipboard, Rectangle, BrowserWindow } from 'electron';
 import { AntiFanTab, SplitPaneId, AntiFanPickedElement } from '../../shared/contracts';
-import { CapabilityError, isPersonalOwnerProjectId } from '../../shared/control-plane-contracts';
-import { createForMeLockedError, isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
-import { isPersonalOwnerSession } from './browser-session-partition';
+import { CapabilityError } from '../../shared/control-plane-contracts';
 import { JsDialogTracker, describeJsDialog, dialogOpenError, type JsDialogAnswer, type JsDialogAnswered, type JsDialogDescription, type OpenJsDialog } from './js-dialog-tracker';
 import { hwndOf, listOwnedMessageBoxes, postClose } from './native-dialog-boxes';
 import { FONT_FINDER_SCRIPT, FONT_FINDER_CLEANUP_SCRIPT } from './font-finder';
@@ -352,6 +350,114 @@ function isUniformNativeRaster(image: Electron.NativeImage): boolean | undefined
   return true;
 }
 
+const CAPTURE_MAX_WIDTH_MIN = 320;
+const CAPTURE_MAX_WIDTH_MAX = 3840;
+const CAPTURE_AUTO_JPEG_THRESHOLD_BYTES = 400 * 1024;
+const CAPTURE_AUTO_JPEG_DEFAULT_QUALITY = 82;
+const CAPTURE_AUTO_JPEG_MIN_SAVINGS_RATIO = 0.2;
+
+function clampCaptureMaxWidth(maxWidth: unknown): number | undefined {
+  if (typeof maxWidth !== 'number' || !Number.isFinite(maxWidth) || maxWidth <= 0) return undefined;
+  return Math.max(CAPTURE_MAX_WIDTH_MIN, Math.min(CAPTURE_MAX_WIDTH_MAX, Math.round(maxWidth)));
+}
+
+function normalizeCaptureQuality(quality: unknown, fallback: number): number {
+  if (typeof quality !== 'number' || !Number.isFinite(quality) || quality <= 0) return fallback;
+  const scaled = quality <= 1 ? quality * 100 : quality;
+  return Math.max(1, Math.min(100, Math.round(scaled)));
+}
+
+export interface CaptureNativeImageLike {
+  isEmpty?: () => boolean;
+  getSize?: () => { width: number; height: number };
+  resize?: (options: { width?: number; height?: number; quality?: 'good' | 'better' | 'best' }) => CaptureNativeImageLike;
+  toPNG?: () => Buffer;
+  toJPEG?: (quality: number) => Buffer;
+}
+
+export function encodeNativeRasterImage(
+  image: CaptureNativeImageLike,
+  options: {
+    format: 'png' | 'jpeg';
+    quality?: number;
+    maxWidth?: number;
+    autoJpeg?: boolean;
+    autoJpegThresholdBytes?: number;
+  }
+): { bytes: Buffer | null; format: 'png' | 'jpeg'; resized: boolean; autoJpegApplied: boolean } {
+  let working: CaptureNativeImageLike = image;
+  let resized = false;
+  const targetWidth = clampCaptureMaxWidth(options.maxWidth);
+  if (targetWidth !== undefined && typeof working.getSize === 'function' && typeof working.resize === 'function') {
+    const size = working.getSize();
+    if (size && size.width > targetWidth) {
+      const scaled = working.resize({ width: targetWidth, quality: 'good' });
+      if (scaled && (typeof scaled.isEmpty !== 'function' || !scaled.isEmpty())) {
+        working = scaled;
+        resized = true;
+      }
+    }
+  }
+  const effectiveQuality = normalizeCaptureQuality(
+    options.quality,
+    options.autoJpeg ? CAPTURE_AUTO_JPEG_DEFAULT_QUALITY : 85
+  );
+  if (options.format === 'jpeg' && typeof working.toJPEG === 'function') {
+    const jpeg = working.toJPEG(effectiveQuality);
+    if (jpeg.length > 0) return { bytes: jpeg, format: 'jpeg', resized, autoJpegApplied: false };
+  }
+  const png = typeof working.toPNG === 'function' ? working.toPNG() : Buffer.alloc(0);
+  const threshold = options.autoJpegThresholdBytes ?? CAPTURE_AUTO_JPEG_THRESHOLD_BYTES;
+  if (
+    options.autoJpeg === true &&
+    png.length > threshold &&
+    typeof working.toJPEG === 'function'
+  ) {
+    const jpeg = working.toJPEG(effectiveQuality);
+    const maxAllowedBytes = png.length * (1 - CAPTURE_AUTO_JPEG_MIN_SAVINGS_RATIO) + 1e-9;
+    if (jpeg.length > 0 && jpeg.length <= maxAllowedBytes) {
+      return { bytes: jpeg, format: 'jpeg', resized, autoJpegApplied: true };
+    }
+  }
+  return { bytes: png.length > 0 ? png : null, format: 'png', resized, autoJpegApplied: false };
+}
+
+function optimizeCapturedBase64ForLegacyHost(
+  base64: string,
+  options: {
+    format: 'png' | 'jpeg';
+    quality?: number;
+    maxWidth?: number;
+    autoJpeg?: boolean;
+  }
+): string {
+  const targetWidth = clampCaptureMaxWidth(options.maxWidth);
+  const rawBuffer = Buffer.from(base64, 'base64');
+  if (rawBuffer.length === 0) return base64;
+  if (targetWidth === undefined && !(options.autoJpeg === true && options.format === 'png' && rawBuffer.length > CAPTURE_AUTO_JPEG_THRESHOLD_BYTES)) {
+    return base64;
+  }
+  try {
+    const electronMod = require('electron') as { nativeImage?: { createFromBuffer?: (buf: Buffer) => CaptureNativeImageLike } };
+    const createFromBuffer = electronMod?.nativeImage?.createFromBuffer;
+    if (typeof createFromBuffer !== 'function') return base64;
+    const img = createFromBuffer(rawBuffer);
+    if (!img || (typeof img.isEmpty === 'function' && img.isEmpty())) return base64;
+    const encoded = encodeNativeRasterImage(img, {
+      format: options.format,
+      quality: options.quality,
+      maxWidth: targetWidth,
+      autoJpeg: options.autoJpeg,
+    });
+    if (encoded.bytes && encoded.bytes.length > 0 && (encoded.resized || encoded.autoJpegApplied)) {
+      return encoded.bytes.toString('base64');
+    }
+  } catch {
+    // Non-Electron runtime or decode failure: preserve original base64.
+  }
+  return base64;
+}
+
 export interface TabDevToolsContext {
   getTabWebContents: (tabId?: string, paneId?: SplitPaneId) => Electron.WebContents | null;
   getTabRecord: (tabId: string) => NativeTabRecord | undefined;
@@ -443,8 +549,6 @@ export interface TabDevToolsContext {
   cdpDrainSelfCleanMs?: number;
   /** Test override for painting-host sticky TTL on occluded foreground windows (defaults to 30_000 ms). */
   paintingHostStickyTtlMs?: number;
-  /** True when `wc` belongs to the personal-owner ("For Me") workspace and must remain CDP-free. */
-  isPersonalOwnerWebContents?: (wc: Electron.WebContents) => boolean;
 }
 export interface TabDevToolsStats {
   attachedWebContentsCount: number;
@@ -752,30 +856,16 @@ export class TabDevToolsHost {
     this.ctx = ctx;
     liveJsDialogTrackers.add(this.jsDialogs);
   }
-  private isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
-    if (!wc) return false;
-    // Fail-closed when the WebContents is already destroyed or throws `Object has been destroyed`
-    // while reading `session`: a closing/closed tab must never raise an uncaught exception or
-    // pass through to attach CDP/DevTools.
-    if (isWebContentsDestroyed(wc)) return true;
+  private isUninspectableWebContents(wc: Electron.WebContents | null | undefined): boolean {
+    // Fail-closed when the WebContents is already destroyed (including mid-teardown races
+    // where `isDestroyed()` still returns false while `wc.session` throws): a closing/closed
+    // tab must never raise an uncaught exception or pass through to attach CDP/DevTools.
+    if (!wc || isWebContentsDestroyed(wc)) return true;
     try {
-      if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
+      void wc.session;
     } catch {
       return true;
     }
-    try {
-      const sess = (wc as unknown as { session?: Electron.Session }).session;
-      if (sess && isPersonalOwnerSession(sess)) return true;
-    } catch {
-      return true;
-    }
-    try {
-      for (const [, tab] of this.ctx.getAllTabs()) {
-        if (tab.view?.webContents === wc || tab.mobileView?.webContents === wc) {
-          return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state?.partition);
-        }
-      }
-    } catch {}
     return false;
   }
   public getIsFontFinderActive(): boolean { return this.isFontFinderActive; }
@@ -1384,8 +1474,8 @@ export class TabDevToolsHost {
     if (isWebContentsDestroyed(wc)) {
       throw new Error(`WebContents is destroyed or unavailable for CDP method ${method}`);
     }
-    if (this.isPersonalOwnerWebContents(wc)) {
-      throw createForMeLockedError(`CDP command ${method} is disabled for personal project "For Me".`);
+    if (this.isUninspectableWebContents(wc)) {
+      throw new Error(`WebContents is destroyed or unavailable for CDP method ${method}`);
     }
     const wcId = safeWebContentsId(wc);
     if (wcId === undefined) {
@@ -1557,6 +1647,177 @@ export class TabDevToolsHost {
   }
 
   /**
+   * Dispatches an ordered batch of CDP commands in one FIFO queue slot without awaiting
+   * each intermediate ack before enqueueing the next into Chromium's debugger pipe.
+   * Used by trusted click to pipeline `mouseMoved` + `mousePressed` so Blink's
+   * MainThreadEventQueue flushes rAF-aligned `mouseMoved` immediately on hidden tabs
+   * instead of stalling on a 1 Hz BeginMainFrame.
+   */
+  public async sendCdpCommandBatch(
+    wc: Electron.WebContents,
+    commands: ReadonlyArray<{ method: string; params?: Record<string, unknown> }>,
+    timeoutMs = 10_000
+  ): Promise<unknown[]> {
+    if (commands.length === 0) return [];
+    if (commands.length === 1) {
+      const only = commands[0]!;
+      return [await this.sendCdpCommand(wc, only.method, only.params ?? {}, timeoutMs)];
+    }
+    const batchLabel = commands.map((c) => c.method).join('+');
+    if (isWebContentsDestroyed(wc) || this.isUninspectableWebContents(wc)) {
+      throw new Error(`WebContents is destroyed or unavailable for CDP batch ${batchLabel}`);
+    }
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) {
+      throw new Error(`WebContents is destroyed or unavailable for CDP batch ${batchLabel}`);
+    }
+    const openDialog = this.jsDialogs.get(wcId);
+    if (openDialog) throw dialogOpenError(openDialog);
+    if (this.cdpDrainingTargets.has(wcId)) {
+      timeoutMs -= await this.waitForShortDrain(wc, wcId, timeoutMs);
+      if (timeoutMs <= 0) throw new CaptureError('CAPTURE_TIMEOUT', `Timed out waiting for CDP admission: ${batchLabel}`);
+    }
+    const draining = this.cdpDrainingTargets.get(wcId);
+    if (draining) {
+      const admittedAt = Date.now();
+      const drainTtl = this.ctx.cdpDrainSelfCleanMs ?? CDP_DRAIN_SELF_CLEAN_MS;
+      const expired = drainIsExpired(draining, admittedAt) || (draining.startedAt !== undefined && admittedAt - draining.startedAt >= drainTtl);
+      if (expired) {
+        this.cleanupCdpTarget(wcId);
+        try { if (!isWebContentsDestroyed(wc) && wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
+      } else {
+        const details = buildDrainRefusalDetails(draining, admittedAt, { wcId, refusedMethod: batchLabel });
+        throw new CaptureError(
+          'TARGET_BUSY_DRAINING',
+          `TARGET_BUSY_DRAINING: Cannot admit CDP command ${batchLabel}; target ${wcId} is draining timed-out command ${draining.method} (retry in ${details.retryAfterMs} ms)`,
+          { ...details }
+        );
+      }
+    }
+    if (!this.cdpAttachedWebContents.has(wcId)) {
+      if (!wc.debugger.isAttached()) {
+        try {
+          wc.debugger.attach('1.3');
+          this.cdpAttachedByHost.add(wcId);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('Already attached')) throw err;
+        }
+      }
+      this.cdpAttachedWebContents.add(wcId);
+      this.cdpWebContentsRefs.set(wcId, wc);
+      const onDetach = () => { this.cleanupCdpTarget(wcId); };
+      const onNavigate = () => {
+        if (isWebContentsDestroyed(wc)) return;
+        this.isolatedContextIds.delete(wcId);
+        this.stylesheetUrls.delete(wcId);
+        this.nativeRasterPoisoned.delete(wcId);
+        this.nativeRasterInFlight.delete(wcId);
+      };
+      const onMessage = (_event: Electron.Event, method: string, params: Record<string, unknown>) => {
+        if (isWebContentsDestroyed(wc) || method !== 'CSS.styleSheetAdded') return;
+        const header = params?.header;
+        if (!header || typeof header !== 'object') return;
+        const typedHeader = header as { styleSheetId?: unknown; sourceURL?: unknown };
+        if (typeof typedHeader.styleSheetId !== 'string' || typeof typedHeader.sourceURL !== 'string' || !typedHeader.sourceURL) return;
+        const urls = this.stylesheetUrls.get(wcId) || new Map<string, string>();
+        urls.set(typedHeader.styleSheetId, typedHeader.sourceURL);
+        this.stylesheetUrls.set(wcId, urls);
+      };
+      wc.debugger.once('detach', onDetach);
+      if (typeof wc.debugger.on === 'function') wc.debugger.on('message', onMessage);
+      if (typeof wc.on === 'function') wc.on('did-navigate', onNavigate);
+      this.cdpListeners.set(wcId, { onDetach, onNavigate, onMessage });
+    }
+    const boundedTimeoutMs = Math.min(30_000, Math.max(1, timeoutMs));
+    let isCallerTimedOut = false;
+    let isCallerInterrupted = false;
+    let isCommandDispatched = false;
+    let isCommandSettled = false;
+    const commandToken = Symbol(batchLabel);
+    const { promise: timeoutPromise, reject: rejectTimeout } = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      isCallerTimedOut = true;
+      if (isCommandDispatched && !isCommandSettled) {
+        this.markCdpDraining(wc, wcId, batchLabel, commandToken);
+      }
+      rejectTimeout(new Error(`CDP command ${batchLabel} timed out after ${boundedTimeoutMs}ms`));
+    }, boundedTimeoutMs);
+    const { promise: interruptPromise, reject: rejectInterrupt } = Promise.withResolvers<never>();
+    interruptPromise.catch(() => {});
+    const stopDialogWatch = this.jsDialogs.onOpened(wcId, (dialog) => {
+      isCallerInterrupted = true;
+      rejectInterrupt(dialogOpenError(dialog));
+      if (!isCommandDispatched) return;
+      void this.jsDialogs.waitClosed(wcId, FROZEN_COMMAND_DIALOG_WAIT_MS).then((closed) => {
+        if (!closed) return;
+        setTimeout(() => {
+          if (!isCommandSettled && !isWebContentsDestroyed(wc) && !this.cdpDrainingTargets.has(wcId)) {
+            this.markCdpDraining(wc, wcId, batchLabel, commandToken);
+          }
+        }, FROZEN_COMMAND_SETTLE_GRACE_MS).unref?.();
+      });
+    });
+    const currentQueue = this.cdpQueues.get(wcId) || Promise.resolve();
+    const { promise: queueDrainPromise, resolve: resolveQueueDrain } = Promise.withResolvers<void>();
+    queueDrainPromise.finally(() => {
+      if (this.cdpQueues.get(wcId) === queueDrainPromise) this.cdpQueues.delete(wcId);
+    });
+    this.cdpQueues.set(wcId, queueDrainPromise);
+
+    const nextPromise = currentQueue.catch(() => {}).then(async () => {
+      if (isCallerTimedOut || isCallerInterrupted || isWebContentsDestroyed(wc)) {
+        resolveQueueDrain();
+        if (isWebContentsDestroyed(wc)) {
+          throw new Error(`WebContents destroyed before executing CDP batch ${batchLabel}`);
+        }
+        return [];
+      }
+      const pending: Array<Promise<unknown>> = [];
+      try {
+        isCommandDispatched = true;
+        for (const cmd of commands) {
+          const p = wc.debugger.sendCommand(cmd.method, cmd.params ?? {});
+          p.catch(() => {});
+          pending.push(p);
+        }
+      } catch (err) {
+        if (pending.length === 0) {
+          resolveQueueDrain();
+        } else {
+          void Promise.allSettled(pending).finally(() => {
+            isCommandSettled = true;
+            if (this.cdpDrainingTargets.get(wcId)?.token === commandToken) {
+              this.clearCdpDrainTimer(wcId);
+              this.cdpDrainingTargets.delete(wcId);
+            }
+            resolveQueueDrain();
+          });
+        }
+        throw err;
+      }
+      void Promise.allSettled(pending).finally(() => {
+        isCommandSettled = true;
+        if (this.cdpDrainingTargets.get(wcId)?.token === commandToken) {
+          this.clearCdpDrainTimer(wcId);
+          this.cdpDrainingTargets.delete(wcId);
+        }
+        resolveQueueDrain();
+      });
+      return Promise.all(pending);
+    });
+
+    return Promise.race([
+      nextPromise,
+      timeoutPromise,
+      interruptPromise,
+    ]).finally(() => {
+      clearTimeout(timer);
+      stopDialogWatch();
+    }) as Promise<unknown[]>;
+  }
+
+  /**
    * Drops every per-WebContents transport registration: attachment bookkeeping,
    * CDP queue/draining state, cached stylesheet + isolated-world maps, and the
    * debugger/did-navigate listeners. Idempotent; the next sendCdpCommand
@@ -1687,7 +1948,7 @@ export class TabDevToolsHost {
    */
   public armJsDialogs(wc: Electron.WebContents): void {
     if (this.jsDialogsDisposed || isWebContentsDestroyed(wc)) return;
-    if (this.isPersonalOwnerWebContents(wc)) return;
+    if (this.isUninspectableWebContents(wc)) return;
     let dbg: Electron.Debugger | undefined;
     let wcId: number | undefined;
     try {
@@ -1729,7 +1990,7 @@ export class TabDevToolsHost {
             return;
           }
           try {
-            if (!this.isPersonalOwnerWebContents(wc)) this.armJsDialogs(wc);
+            if (!this.isUninspectableWebContents(wc)) this.armJsDialogs(wc);
           } catch {}
         });
       });
@@ -2800,7 +3061,7 @@ export class TabDevToolsHost {
    * verification capture, so a caller can never receive viewport pixels labeled
    * as full-page evidence.
    */
-  public async captureScreenshot(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[] }): Promise<string> {
+  public async captureScreenshot(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[]; maxWidth?: number; saveTo?: string }): Promise<string> {
     const release = this.ctx.holdCapturePresence ? await this.ctx.holdCapturePresence() : undefined;
     try {
       return await this.captureScreenshotHeld(rect, tabId, paneId, options);
@@ -2818,14 +3079,19 @@ export class TabDevToolsHost {
     }
   }
 
-  private async captureScreenshotHeld(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[] }): Promise<string> {
+  private async captureScreenshotHeld(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[]; maxWidth?: number; saveTo?: string }): Promise<string> {
     if (options?.fullPage) {
       const envelope = await this.captureVerificationScreenshot(rect, tabId, paneId, {
         format: options.format,
         quality: options.quality,
         fullPage: true,
       });
-      return envelope.data;
+      return optimizeCapturedBase64ForLegacyHost(envelope.data, {
+        format: envelope.format === 'jpeg' ? 'jpeg' : (options.format === 'jpeg' ? 'jpeg' : 'png'),
+        quality: options.quality,
+        maxWidth: options.maxWidth,
+        autoJpeg: options.format === undefined && !(typeof options.saveTo === 'string' && /\.png$/i.test(options.saveTo.trim())),
+      });
     }
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
@@ -2846,9 +3112,13 @@ export class TabDevToolsHost {
     } else {
       this.ensurePaneViewBounds(targetPaneView, targetId, effectivePane);
     }
-    const format = options?.format === 'jpeg' ? 'jpeg' : 'png';
-    const rawQuality = typeof options?.quality === 'number' ? options.quality : 80;
+    const explicitFormat: 'png' | 'jpeg' | undefined = options?.format === 'jpeg' ? 'jpeg' : options?.format === 'png' ? 'png' : undefined;
+    const saveToForcesPng = explicitFormat === undefined && typeof options?.saveTo === 'string' && /\.png$/i.test(options.saveTo.trim());
+    const autoJpeg = explicitFormat === undefined && !saveToForcesPng;
+    const format = explicitFormat === 'jpeg' ? 'jpeg' : 'png';
+    const rawQuality = typeof options?.quality === 'number' ? options.quality : (autoJpeg ? CAPTURE_AUTO_JPEG_DEFAULT_QUALITY : 80);
     const quality = Math.max(1, Math.min(100, Math.round(rawQuality <= 1 && rawQuality > 0 ? rawQuality * 100 : rawQuality)));
+    const maxWidth = clampCaptureMaxWidth(options?.maxWidth);
     // A capture never foregrounds the target: the visible tab belongs to the user.
     // Detached WebContentsViews have no composited surface on Windows, so a
     // background target is attached in place for the raster (below) and the user's
@@ -2900,7 +3170,7 @@ export class TabDevToolsHost {
           // restart BeginFrame once capturePage is wedged; F5 does. Share one in-flight
           // raster and otherwise use CDP.
           if (!rect && isForeground) {
-            const raster = await this.captureNativeViewportRaster(wc, format, quality, 600);
+            const raster = await this.captureNativeViewportRaster(wc, format, quality, 600, { maxWidth, autoJpeg });
             if (raster.bytes && raster.bytes.length > 0) {
               return raster.bytes.toString('base64');
             }
@@ -2942,11 +3212,16 @@ export class TabDevToolsHost {
                 : undefined,
             }, 4_000);
             if (cdpRes && typeof cdpRes.data === 'string' && cdpRes.data.length > 0) {
-              return cdpRes.data;
+              return optimizeCapturedBase64ForLegacyHost(cdpRes.data, {
+                format,
+                quality,
+                maxWidth,
+                autoJpeg,
+              });
             }
           } catch (err) {
             if (err instanceof CaptureError && err.code === 'CAPTURE_FRAME_STARVATION' && !rect) {
-              const raster = await this.captureNativeViewportRaster(wc, format, quality);
+              const raster = await this.captureNativeViewportRaster(wc, format, quality, undefined, { maxWidth, autoJpeg });
               if (raster.bytes && raster.bytes.length > 0 && raster.uniform !== true) {
                 return raster.bytes.toString('base64');
               }
@@ -3291,7 +3566,8 @@ export class TabDevToolsHost {
     wc: Electron.WebContents,
     format: 'png' | 'jpeg',
     quality?: number,
-    boundMs: number = NATIVE_VIEWPORT_RASTER_BOUND_MS
+    boundMs: number = NATIVE_VIEWPORT_RASTER_BOUND_MS,
+    encodeOptions?: { maxWidth?: number; autoJpeg?: boolean; autoJpegThresholdBytes?: number }
   ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean; format?: 'png' | 'jpeg' }> {
     if (isWebContentsDestroyed(wc)) return { bytes: null, timedOut: false };
     if (typeof wc.capturePage !== 'function') return { bytes: null, timedOut: false };
@@ -3343,12 +3619,14 @@ export class TabDevToolsHost {
       // blank canvas as a well-formed image, and pixels that are one solid
       // color are that failure, not content.
       const uniform = isUniformNativeRaster(image);
-      if (format === 'jpeg' && typeof image.toJPEG === 'function') {
-        const jpeg = image.toJPEG(Math.max(1, Math.min(100, Math.round(quality ?? 85))));
-        if (jpeg.length > 0) return { bytes: jpeg, timedOut: false, uniform, format: 'jpeg' };
-      }
-      const png = typeof image.toPNG === 'function' ? image.toPNG() : Buffer.alloc(0);
-      return { bytes: png.length > 0 ? png : null, timedOut: false, uniform, format: 'png' };
+      const encoded = encodeNativeRasterImage(image, {
+        format,
+        quality,
+        maxWidth: encodeOptions?.maxWidth,
+        autoJpeg: encodeOptions?.autoJpeg,
+        autoJpegThresholdBytes: encodeOptions?.autoJpegThresholdBytes,
+      });
+      return { bytes: encoded.bytes, timedOut: false, uniform, format: encoded.format };
     } catch {
       return { bytes: null, timedOut };
     } finally {

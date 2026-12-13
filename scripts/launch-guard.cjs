@@ -21,7 +21,16 @@ const EMIT_SIBLING_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '
 // edit to `src/renderer/standalone.js` pass as "fresh" — the exact "silently running old code"
 // defect this module exists to prevent. They are compared against their mirrored copy instead,
 // because the runtime loads that copy, not the source (#staleMirroredAssets).
-const MIRRORED_ASSET_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.css', '.html', '.jpg', '.png', '.svg']);
+const MIRRORED_ASSET_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.css', '.html', '.jpg', '.png', '.svg', '.woff2']);
+// Explicit copied font & third-party notice assets shipped by `scripts/copy-static.mjs` (relative to
+// `src/`). Tracked by exact path so missing/stale font or license notices are detected without
+// treating unrelated `.txt` files elsewhere in `src/` as required build assets.
+const REQUIRED_COPIED_ASSETS = [
+  path.join('renderer', 'fonts', 'SymbolsNerdFontMono-Regular.woff2'),
+  path.join('renderer', 'fonts', 'LICENSE-SymbolsNerdFontMono.txt'),
+  path.join('renderer', 'fonts', 'THIRD_PARTY_NOTICES.txt'),
+];
+const REQUIRED_COPIED_ASSET_SET = new Set(REQUIRED_COPIED_ASSETS.map((rel) => rel.replace(/\\/g, '/').toLowerCase()));
 // Derived files: `copy-static.mjs` regenerates them from `.compiled/src/shared/<name>.js`
 // and writes BOTH the source-tree and the .compiled copy in the same run, so they can never be
 // meaningfully "stale" — and counting them as inputs would report every completed compile as an
@@ -224,6 +233,24 @@ function staleOrphanEmit(compiledMirrorDir, sourceMirrorDir, limit = 5) {
  */
 function staleMirroredAssets(sourceMirrorDir, compiledMirrorDir, limit = 5) {
   const stale = [];
+  const seen = new Set();
+  const pushStale = (relPath) => {
+    const key = relPath.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key) || stale.length >= limit) return;
+    seen.add(key);
+    stale.push(relPath);
+  };
+
+  for (const relAsset of REQUIRED_COPIED_ASSETS) {
+    if (stale.length >= limit) break;
+    const sourceMtimeMs = readMtimeMs(path.join(sourceMirrorDir, relAsset));
+    if (sourceMtimeMs === null) continue;
+    const mirrorMtimeMs = readMtimeMs(path.join(compiledMirrorDir, relAsset));
+    if (mirrorMtimeMs === null || sourceMtimeMs > mirrorMtimeMs) {
+      pushStale(relAsset);
+    }
+  }
+
   const walk = (sourceDir, relDir) => {
     if (stale.length >= limit) return;
     let entries;
@@ -240,6 +267,9 @@ function staleMirroredAssets(sourceMirrorDir, compiledMirrorDir, limit = 5) {
         continue;
       }
       if (!entry.isFile()) continue;
+      const relPath = relDir ? path.join(relDir, entry.name) : entry.name;
+      const relKey = relPath.replace(/\\/g, '/').toLowerCase();
+      if (REQUIRED_COPIED_ASSET_SET.has(relKey)) continue;
       if (!MIRRORED_ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
       if (GENERATED_ASSET_BASENAMES.has(entry.name)) continue;
       const sourceMtimeMs = readMtimeMs(sourcePath);
@@ -251,7 +281,7 @@ function staleMirroredAssets(sourceMirrorDir, compiledMirrorDir, limit = 5) {
       // re-flag the fresh copy on every launch. Detecting an edit inside a single tick is not
       // possible either way.
       if (sourceMtimeMs > mirrorMtimeMs) {
-        stale.push(relDir ? path.join(relDir, entry.name) : entry.name);
+        pushStale(relPath);
       }
     }
   };

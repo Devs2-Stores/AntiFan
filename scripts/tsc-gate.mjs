@@ -16,8 +16,86 @@ import { fileURLToPath } from 'node:url';
 
 const HARD_CAP_MS = 30 * 60 * 1000;
 const POLL_MS = 1000;
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
 
-const args = process.argv.slice(2);
+function normalizeDirForCompare(dirPath) {
+  const resolved = path.resolve(dirPath).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Decide whether a `tsc-gate` invocation must skip stamping `.compiled/build-info.json`.
+ * Skips for `--no-build-info`, `ANTIFAN_SKIP_TSC_BUILD_INFO=1`, type-only flags (`--noEmit`,
+ * `--emitDeclarationOnly`, `--listFilesOnly`, `--showConfig`), or any `--outDir` (or cwd default
+ * `.compiled`) that does not target `<repoRoot>/.compiled`.
+ */
+export function shouldSkipBuildInfo(
+  rawArgs,
+  options = {},
+) {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+
+  if (env.ANTIFAN_SKIP_TSC_BUILD_INFO === '1') return true;
+  if (rawArgs.includes('--no-build-info')) return true;
+
+  let outDirArg = null;
+  let noEmit = false;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const token = String(rawArgs[i] ?? '');
+    const lower = token.toLowerCase();
+    if (lower === '--noemit' || lower === '--noemit=true') {
+      noEmit = true;
+      continue;
+    }
+    if (lower === '--noemit=false') {
+      noEmit = false;
+      continue;
+    }
+    if (
+      lower === '--emitdeclarationonly' ||
+      lower === '--emitdeclarationonly=true' ||
+      lower === '--listfilesonly' ||
+      lower === '--showconfig' ||
+      lower === '--version' ||
+      lower === '-v' ||
+      lower === '--help' ||
+      lower === '-h'
+    ) {
+      return true;
+    }
+    if (lower === '--outdir') {
+      const next = rawArgs[i + 1];
+      if (typeof next === 'string' && next.length > 0) {
+        outDirArg = next;
+        i += 1;
+      } else {
+        // Malformed bare --outDir: fail safe by not stamping production build info.
+        return true;
+      }
+      continue;
+    }
+    if (lower.startsWith('--outdir=')) {
+      const value = token.slice('--outDir='.length);
+      if (!value) return true;
+      outDirArg = value;
+      continue;
+    }
+  }
+
+  if (noEmit) return true;
+
+  const canonicalOutDir = path.resolve(repoRoot, '.compiled');
+  const effectiveOutDir = outDirArg !== null ? path.resolve(cwd, outDirArg) : path.resolve(cwd, '.compiled');
+  return normalizeDirForCompare(effectiveOutDir) !== normalizeDirForCompare(canonicalOutDir);
+}
+
+const rawArgs = process.argv.slice(2);
+const skipBuildInfo = shouldSkipBuildInfo(rawArgs);
+const args = rawArgs.filter((arg) => arg !== '--no-build-info');
 const dataRoot = process.env.ANTIFAN_DATA_ROOT ? path.resolve(process.env.ANTIFAN_DATA_ROOT) : 'E:/Work/.antifan-data';
 const slotDir = path.join(dataRoot, 'runtime', 'tsc-gate');
 const slots = Math.max(1, Number.parseInt(process.env.ANTIFAN_TSC_SLOTS ?? '', 10) || 2);
@@ -105,40 +183,52 @@ function run(tsc) {
   });
 }
 
-const tsc = resolveTsc();
-if (process.env.ANTIFAN_TSC_GATE === 'off') {
-  process.exit(await run(tsc));
-}
-
-const slotFile = await acquire();
-let released = false;
-const release = () => {
-  if (released) return;
-  released = true;
-  try { fs.unlinkSync(slotFile); } catch { /* already gone */ }
-};
-process.on('exit', release);
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { release(); process.exit(130); });
-
-let code = 1;
-try {
-  code = await run(tsc);
-} finally {
-  release();
-}
-// Every successful build stamps `.compiled/build-info.json`, not only `npm run compile`: the header reads that
-// stamp once per window, and a `tsc-gate` build that skipped it made the running app claim an older commit and
-// time (03/12/2026: code `b2d194dd34` labelled `11e11edb · 22:03`). A stamp failure must never fail the build.
-if (code === 0) {
-  try {
-    const stamp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'write-build-info.mjs');
-    await new Promise((resolve) => {
-      const child = spawn(process.execPath, [stamp], { stdio: 'inherit', windowsHide: true });
-      child.on('error', () => resolve());
-      child.on('close', () => resolve());
-    });
-  } catch {
-    /* the build is what matters; the label falls back to the previous stamp */
+async function main() {
+  const tsc = resolveTsc();
+  if (process.env.ANTIFAN_TSC_GATE === 'off') {
+    process.exit(await run(tsc));
   }
+
+  const slotFile = await acquire();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    try { fs.unlinkSync(slotFile); } catch { /* already gone */ }
+  };
+  process.on('exit', release);
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { release(); process.exit(130); });
+
+  let code = 1;
+  try {
+    code = await run(tsc);
+  } finally {
+    release();
+  }
+  // Every successful production build stamps `.compiled/build-info.json`, not only `npm run compile`:
+  // type-only (`--noEmit`) and alternate `--outDir` builds skip stamping so private checks never
+  // overwrite the live build marker. A stamp failure must never fail the build.
+  if (code === 0 && !skipBuildInfo) {
+    try {
+      const stamp = process.env.ANTIFAN_BUILD_INFO_SCRIPT
+        ? path.resolve(process.env.ANTIFAN_BUILD_INFO_SCRIPT)
+        : path.join(path.dirname(SCRIPT_PATH), 'write-build-info.mjs');
+      await new Promise((resolve) => {
+        const child = spawn(process.execPath, [stamp], { stdio: 'inherit', windowsHide: true });
+        child.on('error', () => resolve());
+        child.on('close', () => resolve());
+      });
+    } catch {
+      /* the build is what matters; the label falls back to the previous stamp */
+    }
+  }
+  process.exit(code);
 }
-process.exit(code);
+
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  normalizeDirForCompare(process.argv[1]) === normalizeDirForCompare(SCRIPT_PATH);
+
+if (isDirectExecution) {
+  await main();
+}

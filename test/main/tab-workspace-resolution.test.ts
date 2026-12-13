@@ -198,6 +198,76 @@ describe('resolveTabWorkspace precedence', () => {
     assert.strictEqual(host.resolveTabWorkspace('tab-x'), '');
   });
 
+  it('ignores a foreign stamped capsuleId when the owning registry-only window has a verified workspacePath (Store A vs Store B repro)', () => {
+    const host = createResolverHost(['tab-store-a']);
+    // Pre-existing/restored tab erroneously stamped with Store B while living in a registry-only window.
+    host.tabs.get('tab-store-a')!.state.capsuleId = 'capsule-pancake';
+    host.tabs.get('tab-store-a')!.state.url = 'https://unmapped-store-a.invalid/';
+    host.windowWorkspaceAffiliation = { workspacePath: windowDir };
+    host.capsuleManager = {
+      list: () => [{ id: 'capsule-pancake', workspacePath: pancakeDir }],
+      getActive: () => ({ id: 'capsule-pancake', workspacePath: pancakeDir }),
+    };
+
+    assert.strictEqual(
+      host.resolveTabWorkspace('tab-store-a'),
+      path.normalize(windowDir),
+      'foreign stamped capsule must not override the owning window verified workspace',
+    );
+  });
+
+  it('keeps matching stamped capsule precedence (including Windows case-insensitive path equality) over a bound terminal', () => {
+    const host = createResolverHost(['tab-s2']);
+    host.tabs.get('tab-s2')!.state.capsuleId = 'capsule-s2spa';
+    host.tabs.get('tab-s2')!.state.terminalSessionId = 'term-a';
+    // Toggle case on drive/path to verify canonical comparison accepts the same folder.
+    const altCaseS2Dir = process.platform === 'win32'
+      ? s2SpaDir.toUpperCase()
+      : s2SpaDir;
+    host.windowWorkspaceAffiliation = { workspacePath: s2SpaDir, capsuleId: 'capsule-s2spa' } as { workspacePath: string };
+    host.capsuleManager = {
+      list: () => [
+        { id: 'capsule-s2spa', workspacePath: altCaseS2Dir },
+        { id: 'capsule-pancake', workspacePath: pancakeDir },
+      ],
+      getActive: () => ({ id: 'capsule-pancake', workspacePath: pancakeDir }),
+    };
+
+    assert.strictEqual(
+      host.resolveTabWorkspace('tab-s2').toLowerCase(),
+      path.normalize(s2SpaDir).toLowerCase(),
+      'capsule matching the window workspace keeps tier-1 precedence',
+    );
+  });
+
+  it('CockpitPort resolves the registry-only window root even when a restored tab carries a foreign capsuleId', () => {
+    const host = createResolverHost(['tab-store-a']);
+    host.tabs.get('tab-store-a')!.state.capsuleId = 'capsule-pancake';
+    host.tabs.get('tab-store-a')!.state.url = 'https://store-a.example.test/';
+    host.windowWorkspaceAffiliation = { workspacePath: windowDir };
+    host.capsuleManager = {
+      list: () => [{ id: 'capsule-pancake', workspacePath: pancakeDir }],
+      getActive: () => ({ id: 'capsule-pancake', workspacePath: pancakeDir }),
+    };
+
+    const port = new CockpitPort({
+      hasTab: (id) => host.tabs.has(id),
+      getTabUrl: (id) => host.tabs.get(id)?.state.url ?? '',
+      resolveTabWorkspaceRoot: (id, tabUrl) => host.resolveTabWorkspace(id, tabUrl),
+      navigateAndWait: async () => true,
+      runThemeQa: async () => ({ ok: true }),
+      getThemeQaState: () => ({ status: 'idle', issueCount: null, updatedAt: 0 }),
+      checklistLoad: () => ({ scope: '', workspaceRoot: '', items: [], updatedAt: 0, existed: false, migrated: false, isProvisional: false }),
+      checklistMutate: () => ({ scope: '', workspaceRoot: '', items: [], updatedAt: 0, isProvisional: false }),
+      checklistSave: () => ({ ok: true, scope: '', workspaceRoot: '', items: [], updatedAt: 0, isProvisional: false }),
+    });
+
+    const identity = port.resolveScope('tab-store-a');
+    assert.strictEqual(identity.workspaceRoot, path.normalize(windowDir));
+    assert.strictEqual(identity.isProvisional, false);
+    assert.strictEqual(identity.scope.startsWith('https://store-a.example.test@'), true);
+  });
+
   it('resolveTargetWorkspace: a classifiable tab URL outranks the ambient active capsule and active terminal', () => {
     const host = createResolverHost(['tab-1']);
     host.capsuleManager = { list: () => [], getActive: () => ({ id: 'capsule-pancake', workspacePath: pancakeDir }) };

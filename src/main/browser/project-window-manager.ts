@@ -24,7 +24,7 @@ import { ownerKey, ProjectWindowShell, type WindowOwner } from './project-window
  * `user`: an explicit user action — the shell is presented and focused.
  * `user-dock`: the owner clicked a project in the Terminal Manager to dock its Web Hub inside
  * the manager window — treated as user intent (creates the project's own shell and initial
- * tab, including "For Me"), while never presenting an independent standalone window.
+ * tab), while never presenting an independent standalone window.
  * `agent`: background work — the shell is created but never presented.
  * `agent-visible`: background work the user has allowed to surface its window — the shell is
  * created like `agent`, and Main presents it unfocused (`showInactive`, no focus steal) on its

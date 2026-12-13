@@ -38,6 +38,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isLegacyPrivatePartitionDirName } from '../security/legacy-private-partition-guard';
 
 /**
  * Names of partitions that nothing resolves: a legacy capsule jar
@@ -181,7 +182,7 @@ export function pruneDeadStores(options: DeadStoreCleanupOptions): CleanupReport
     partitionEntries = [];
   }
   for (const entry of partitionEntries) {
-    if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
+    if (isLegacyPrivatePartitionDirName(entry)) {
       planned.skippedPartitions.push(entry);
       continue;
     }
@@ -351,7 +352,7 @@ export async function pruneDeadStoresAsync(options: DeadStoreCleanupOptions): Pr
 
   const partitionEntries = await readDirOrEmptyAsync(partitionsDir);
   for (const entry of partitionEntries) {
-    if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
+    if (isLegacyPrivatePartitionDirName(entry)) {
       planned.skippedPartitions.push(entry);
       continue;
     }

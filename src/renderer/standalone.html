@@ -35,17 +35,19 @@
           </svg>
           <span class="automations-tab-label">Automations</span>
         </button>
-        <button id="btnConnectors" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Connector" title="Connector · Kết nối theo dự án">
+        <button id="btnConnectors" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Connectors" title="Connectors · Dùng chung cho mọi dự án">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M6 2v4m4-4v4M4 6h8v2a4 4 0 0 1-8 0zM8 12v2"/>
           </svg>
         </button>
-        <!-- Chat tab: native ACP chat. Typing is local; only a submitted prompt leaves the renderer. -->
-        <button id="btnChatTab" class="automations-tab-btn chat-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="chatPanel" aria-label="Tab Chat: trò chuyện trực tiếp với agent" title="Chat với agent (ACP)">
+        <!-- Web mode: Web tabs open in their own window instead of the manager's slot, so this
+             window manages terminals only. Persisted per shell. -->
+        <button id="btnWebWindowMode" class="icon-button" type="button" aria-pressed="false" aria-label="Web mở ở cửa sổ riêng" title="Web: mở ở cửa sổ riêng">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2 3.5h12v7.5H7.5L4 13.5V11H2z"/>
+            <circle cx="8" cy="8" r="6"/>
+            <path d="M2 8h12M8 2c2 2.2 2 9.8 0 12M8 2c-2 2.2-2 9.8 0 12"/>
+            <path d="M11.5 12.5h3v3"/>
           </svg>
-          <span class="automations-tab-label">Chat</span>
         </button>
         <button id="btnNotificationsToggle" class="icon-button" type="button" aria-pressed="true" aria-label="Bật hoặc tắt thông báo Windows" title="Thông báo Windows: Đang bật (bấm để tắt)">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -61,13 +63,14 @@
           </svg>
         </button>
         <!-- Worker board: Manager-only (refreshManagerHubButtons shows it). Lists each Leader terminal's workers with their OMP run state. -->
-        <button id="btnLeaderBoard" class="icon-button" type="button" style="display:none;" aria-label="Bảng Worker: các terminal do Leader điều phối" title="Bảng Worker: các terminal do Leader điều phối">
+        <button id="btnLeaderBoard" class="icon-button leader-board-trigger" type="button" style="display:none;" aria-label="Bảng Worker: các terminal do Leader điều phối" title="Bảng Worker & Cần duyệt (Needs You)">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="8" cy="3.5" r="1.8"/>
             <circle cx="3.5" cy="12" r="1.8"/>
             <circle cx="12.5" cy="12" r="1.8"/>
             <path d="M8 5.3v2.2M8 7.5l-3.5 2.9M8 7.5l3.5 2.9"/>
           </svg>
+          <span id="leaderBoardNeedsBadge" class="leader-board-needs-badge" hidden>0</span>
         </button>
         <button id="btnOpenFolder" class="icon-button" type="button" aria-label="Chọn thư mục Workspace (E:/Work/)" title="Chọn thư mục Workspace (E:/Work/)">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
@@ -132,19 +135,6 @@
     <div id="terminalTabStrip" class="terminal-tab-strip" role="group" aria-label="Terminal của dự án"></div>
     <div id="terminal"><div id="terminal-main"></div></div>
     <!-- AUTOMATIONS TAB PANEL -->
-    <section id="chatPanel" class="chat-panel" role="tabpanel" aria-labelledby="btnChatTab" hidden>
-      <header class="chat-header">
-        <span class="chat-title">Chat</span>
-        <span id="chatStatus" class="chat-status" role="status" aria-live="polite">Chưa mở</span>
-        <button type="button" id="chatCancel" class="automations-btn is-sm" title="Dừng lượt đang chạy" disabled>Dừng</button>
-        <button type="button" id="chatClose" class="automations-close-btn" aria-label="Đóng chat" title="Đóng (Esc)">✕</button>
-      </header>
-      <div id="chatTranscript" class="chat-transcript" role="log" aria-live="polite"></div>
-      <form class="chat-composer-row" id="chatComposerForm">
-        <textarea id="chatComposer" class="chat-composer" rows="3" placeholder="Nhập tin nhắn… Enter để gửi, Shift+Enter xuống dòng" aria-label="Tin nhắn cho agent" spellcheck="false"></textarea>
-        <button type="submit" id="chatSend" class="automations-btn is-primary">Gửi</button>
-      </form>
-    </section>
     <section id="automationsPanel" class="automations-panel" role="tabpanel" aria-labelledby="btnAutomationsTab" hidden>
       <div class="automations-topbar">
         <div class="automations-heading">
@@ -212,27 +202,102 @@
             <span class="automations-label">Tên tác vụ <span class="automations-req">*</span></span>
             <input type="text" id="automationFieldName" class="automations-input" placeholder="Ví dụ: Gac gen run" maxlength="200" required autocomplete="off" />
           </label>
+          <div class="automations-form-row">
+            <label class="automations-field">
+              <span class="automations-label">Loại lịch</span>
+              <select id="automationFieldScheduleKind" class="automations-select is-full">
+                <option value="cron">Định kỳ (Cron / shorthand)</option>
+                <option value="once-at">Chuông 1 lần (đúng giờ once@)</option>
+                <option value="once-rel">Chuông 1 lần (sau N phút once:+)</option>
+              </select>
+            </label>
+            <label class="automations-field">
+              <span class="automations-label">Loại hành động</span>
+              <select id="automationFieldActionKind" class="automations-select is-full">
+                <option value="shell">Shell (chạy lệnh)</option>
+                <option value="terminal-prompt">Terminal Prompt (0 MB RAM)</option>
+                <option value="agent-turn">Agent Turn (headless CLI)</option>
+              </select>
+            </label>
+          </div>
+          <div id="automationGroupOnceAt" class="automations-form-row" hidden>
+            <label class="automations-field">
+              <span class="automations-label">Thời điểm chạy 1 lần (YYYY-MM-DD HH:MM)</span>
+              <input type="text" id="automationFieldOnceAt" class="automations-input is-mono" placeholder="2026-12-12 08:30" maxlength="64" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <div id="automationGroupOnceRel" class="automations-form-row" hidden>
+            <label class="automations-field">
+              <span class="automations-label">Chạy sau (ví dụ: 30m hoặc 2h)</span>
+              <input type="text" id="automationFieldOnceRel" class="automations-input is-mono" placeholder="30m" maxlength="32" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
           <label class="automations-field">
-            <span class="automations-label">Lịch chạy (cron hoặc shorthand) <span class="automations-req">*</span></span>
-            <input type="text" id="automationFieldSchedule" class="automations-input is-mono" placeholder="*/5 * * * * hoặc daily@05:30" maxlength="200" required autocomplete="off" spellcheck="false" />
-            <span class="automations-hint">Hỗ trợ cron 5 trường hoặc: hourly, daily@HH:MM, weekdays@HH:MM, weekly@mon:09:00</span>
+            <span class="automations-label">Lịch chạy (cron, shorthand hoặc once@ / once:+) <span class="automations-req">*</span></span>
+            <input type="text" id="automationFieldSchedule" class="automations-input is-mono" placeholder="*/5 * * * *, daily@05:30, once@2026-12-12 08:30, once:+30m" maxlength="200" required autocomplete="off" spellcheck="false" />
+            <span class="automations-hint">Cron 5 trường, shorthand (hourly, daily@HH:MM, weekdays@HH:MM, weekly@mon:09:00), hoặc chuông 1 lần (once@YYYY-MM-DD HH:MM, once:+30m)</span>
           </label>
-          <label class="automations-field">
+          <label id="automationGroupCommand" class="automations-field">
             <span class="automations-label">Lệnh thực thi <span class="automations-req">*</span></span>
-            <textarea id="automationFieldCommand" class="automations-textarea is-mono" rows="3" placeholder="python -X utf8 -m gacstudio gen run" maxlength="4096" required spellcheck="false"></textarea>
+            <textarea id="automationFieldCommand" class="automations-textarea is-mono" rows="3" placeholder="python -X utf8 -m gacstudio gen run" maxlength="4096" spellcheck="false"></textarea>
           </label>
+          <label id="automationGroupPrompt" class="automations-field" hidden>
+            <span class="automations-label">Nội dung Prompt <span class="automations-req">*</span></span>
+            <textarea id="automationFieldPrompt" class="automations-textarea" rows="3" placeholder="Nhập prompt gửi vào terminal hoặc cho agent headless…" maxlength="8192"></textarea>
+          </label>
+          <div id="automationGroupTerminalTarget" class="automations-form-row" hidden>
+            <label class="automations-field">
+              <span class="automations-label">Terminal đích (session đang mở)</span>
+              <select id="automationFieldTargetSession" class="automations-select is-full">
+                <option value="">— Chọn theo tên/project bên dưới —</option>
+              </select>
+            </label>
+            <label class="automations-field">
+              <span class="automations-label">Khớp nhãn Terminal (labelMatch)</span>
+              <input type="text" id="automationFieldTargetLabel" class="automations-input" placeholder="Ví dụ: Leader" maxlength="120" autocomplete="off" />
+            </label>
+          </div>
+          <div id="automationGroupAgentTurn" class="automations-form-row" hidden>
+            <label class="automations-field">
+              <span class="automations-label">Agent CLI</span>
+              <select id="automationFieldAgentCli" class="automations-select is-full">
+                <option value="omp">omp</option>
+                <option value="agy">agy</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+              </select>
+            </label>
+            <label class="automations-field">
+              <span class="automations-label">Model (tuỳ chọn)</span>
+              <input type="text" id="automationFieldAgentModel" class="automations-input is-mono" placeholder="Ví dụ: claude-sonnet-4-6" maxlength="120" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
           <label class="automations-field">
             <span class="automations-label">Thư mục làm việc (cwd)</span>
             <input type="text" id="automationFieldCwd" class="automations-input is-mono" placeholder="E:\Work\apps\Gác Studio\core" maxlength="1024" autocomplete="off" spellcheck="false" />
           </label>
           <label class="automations-field">
-            <span class="automations-label">Lệnh kiểm tra trước (precheck)</span>
-            <input type="text" id="automationFieldPrecheck" class="automations-input is-mono" placeholder="Tuỳ chọn — phải thoát mã 0 để chạy lệnh chính" maxlength="4096" autocomplete="off" spellcheck="false" />
+            <span class="automations-label">Lệnh kiểm tra trước (precheck — 0 credit)</span>
+            <input type="text" id="automationFieldPrecheck" class="automations-input is-mono" placeholder="Tuỳ chọn — thoát 0 và không in SKIP/NO_WORK để chạy" maxlength="4096" autocomplete="off" spellcheck="false" />
           </label>
           <div class="automations-form-row">
             <label class="automations-field">
+              <span class="automations-label">Hạn chót (notAfter — tuỳ chọn)</span>
+              <input type="text" id="automationFieldNotAfter" class="automations-input is-mono" placeholder="YYYY-MM-DD HH:MM hoặc ISO-8601" maxlength="64" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="automations-field">
               <span class="automations-label">Giới hạn thời gian (giây)</span>
               <input type="number" id="automationFieldTimeout" class="automations-input" min="1" max="86400" step="1" value="300" />
+            </label>
+          </div>
+          <div class="automations-form-row">
+            <label class="automations-field">
+              <span class="automations-label">Retry tối đa (0 = tắt)</span>
+              <input type="number" id="automationFieldRetryMax" class="automations-input" min="0" max="20" step="1" value="0" />
+            </label>
+            <label class="automations-field">
+              <span class="automations-label">Giãn cách Retry (phút)</span>
+              <input type="number" id="automationFieldRetryDelay" class="automations-input" min="1" max="1440" step="1" value="15" />
             </label>
             <label class="automations-checkbox-field">
               <input type="checkbox" id="automationFieldEnabled" />
@@ -389,7 +454,7 @@
         </div>
       </div>
     </div>
-    <!-- WORKER BOARD — one section per Leader terminal, its workers and their OMP run state -->
+    <!-- WORKER BOARD — Needs-You 1-click cards + Leader/Worker sections -->
     <div id="leaderBoardDialog" class="leader-board-overlay" style="display:none;">
       <div class="leader-board-modal" role="dialog" aria-modal="true" aria-labelledby="leaderBoardTitle">
         <div class="leader-board-header">
@@ -401,6 +466,60 @@
           <button type="button" id="leaderBoardClose" class="leader-board-close" aria-label="Đóng bảng Worker" title="Đóng (Esc)">✕</button>
         </div>
         <div id="leaderBoardBody" class="leader-board-body"></div>
+      </div>
+    </div>
+    <!-- NEEDS-YOU ATTACHMENT LIGHTBOX -->
+    <div id="needsYouLightbox" class="needs-you-lightbox" style="display:none;" role="dialog" aria-modal="true" aria-label="Xem ảnh đính kèm">
+      <div class="needs-you-lightbox-inner">
+        <button type="button" id="needsYouLightboxClose" class="needs-you-lightbox-close" aria-label="Đóng ảnh">✕</button>
+        <img id="needsYouLightboxImg" class="needs-you-lightbox-img" alt="Ảnh đính kèm" />
+        <div id="needsYouLightboxCaption" class="needs-you-lightbox-caption"></div>
+      </div>
+    </div>
+    <!-- ASSIGN PROJECT TO CUSTOM FOLDER GROUP POPOVER -->
+    <div id="folderGroupAssignPopover" class="af-popover folder-group-assign-popover" role="menu" aria-label="Gán dự án vào nhóm" style="display:none;"></div>
+    <!-- GIT WORKTREES MODAL -->
+    <div id="worktreeModalOverlay" class="af-modal-overlay" style="display:none;">
+      <div class="af-modal worktree-modal" role="dialog" aria-modal="true" aria-labelledby="worktreeModalTitle">
+        <div class="af-modal-header">
+          <div class="af-modal-heading">
+            <span id="worktreeModalTitle" class="af-modal-title">Git Worktrees</span>
+            <span id="worktreeModalPath" class="af-modal-subtitle"></span>
+          </div>
+          <button type="button" id="btnWorktreeModalClose" class="automations-close-btn" aria-label="Đóng">✕</button>
+        </div>
+        <div class="af-modal-body">
+          <div id="worktreeList" class="worktree-list"></div>
+          <form id="worktreeCreateForm" class="worktree-create-form" novalidate>
+            <div class="automations-form-row">
+              <label class="automations-field">
+                <span class="automations-label">Nhánh mới (branch)</span>
+                <input type="text" id="worktreeBranchInput" class="automations-input is-mono" placeholder="feat/ten-nhanh" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="automations-field">
+                <span class="automations-label">Thư mục đích (tuỳ chọn)</span>
+                <input type="text" id="worktreeDirInput" class="automations-input is-mono" placeholder="Tự đặt cạnh repo nếu trống" autocomplete="off" spellcheck="false" />
+              </label>
+            </div>
+            <div id="worktreeModalError" class="automations-form-error" role="alert"></div>
+            <div class="af-modal-inline-actions">
+              <button type="submit" id="btnWorktreeCreate" class="automations-btn is-primary">+ Tạo Worktree</button>
+              <button type="button" id="btnWorktreeRefresh" class="automations-btn">Làm mới</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+    <!-- CUSTOM FOLDER GROUP / BULK REGISTER / CAPSULE ACTION MODAL -->
+    <div id="afDialogOverlay" class="af-modal-overlay" style="display:none;">
+      <div class="af-modal af-dialog-modal" role="dialog" aria-modal="true" aria-labelledby="afDialogTitle">
+        <div class="af-modal-header">
+          <span id="afDialogTitle" class="af-modal-title">Hành động</span>
+          <button type="button" id="btnAfDialogClose" class="automations-close-btn" aria-label="Đóng">✕</button>
+        </div>
+        <div id="afDialogBody" class="af-modal-body"></div>
+        <div id="afDialogError" class="automations-form-error af-dialog-error" role="alert"></div>
+        <div id="afDialogActions" class="automations-form-actions"></div>
       </div>
     </div>
   </main>
@@ -423,7 +542,6 @@
         'terminal-options.js',
         'terminal-pane-parking.js',
         'typing-latency.js',
-        'chat-pane.js',
         'connectors.js',
         'standalone.js'
       ];

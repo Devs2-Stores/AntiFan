@@ -10,8 +10,8 @@
  * call is rebased onto the live generation instead and reports the rebase.
  *
  * Step kinds are the host's `SequenceActionItem['type']` values:
- * navigate | click | type | scroll | hover | pressKey | wait | screenshot | snapshot |
- * awaitNetwork | dismissModals.
+ * navigate | click | type | scroll | hover | pressKey | wait | waitCondition | setControl |
+ * screenshot | snapshot | awaitNetwork | dismissModals.
  */
 import { isSemanticRef } from '../browser/semantic-ref-types.js';
 
@@ -49,6 +49,8 @@ export function sequenceDependsOnPriorDocument(actions: ReadonlyArray<Record<str
       case 'type':
       case 'scroll':
       case 'pressKey':
+      case 'setControl':
+      case 'waitCondition':
       case 'snapshot':
       case 'dismissModals':
         if (carriesSemanticRef(step)) return true;
@@ -60,7 +62,7 @@ export function sequenceDependsOnPriorDocument(actions: ReadonlyArray<Record<str
   return false;
 }
 
-/** The eleven step kinds the sequence host executes. */
+/** The thirteen step kinds the sequence host executes. */
 export const SEQUENCE_STEP_TYPES: readonly string[] = Object.freeze([
-  'navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'screenshot', 'snapshot', 'awaitNetwork', 'dismissModals',
+  'navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'waitCondition', 'setControl', 'screenshot', 'snapshot', 'awaitNetwork', 'dismissModals',
 ]);

@@ -357,7 +357,7 @@ function plan(ctx) {
 
 // Never exercised: they act on state outside any benchmark scope in both modes.
 const SKIPPED = {
-  'connector.call': 'requires an owner-approved project grant and can mutate external data; covered by the isolated connector tests',
+  'connector.call': 'requires an owner-approved app grant and can mutate external data; covered by the isolated connector tests',
   'anti.telemetry.record_fallback': 'appends fallback telemetry rows to the shared telemetry store',
   'theme.unlock_storefront': 'submits a storefront /password form with per-host rate-limit cooldown; the synthetic storefront has no password wall',
   'theme.cockpit_mark': 'mutates a theme checklist scope on disk',

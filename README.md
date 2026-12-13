@@ -8,7 +8,7 @@ Local Control Plane for OMP / agent CLI workflows: MCP exposes browser, device, 
 
 ## Kiến trúc Cốt lõi
 
-1. **Chromium-First Authority (`WebContentsView`)**: Vượt qua hạn chế iframe/CORS/CSP/cookie; hỗ trợ đăng nhập Google, Facebook, Haravan Admin trong profile partition riêng biệt (với project cá nhân `For Me` cách ly tuyệt đối qua `personal-owner-lock.ts`).
+1. **Chromium-First Authority (`WebContentsView`)**: Vượt qua hạn chế iframe/CORS/CSP/cookie; hỗ trợ đăng nhập Google, Facebook, Haravan Admin trong profile partition riêng biệt.
 2. **High-Fidelity DOM Inspection & GPU Capture**: Element Picker trích xuất Selector/XPath/Computed Styles/snapshot, GPU Lens Zoom 1.5x–5.0x, WebSocket RPC Server bảo mật theo session token & lease.
 3. **Semantic Ref Engine & Zero-Mutation World 1004**: Quét DOM thuần không mutate main-world, đánh số `@e1`, `@e2` đơn điệu thuộc quyền Main (`SemanticRefRegistry`), hỗ trợ Split Review (desktop + mobile) với hàng đợi cách ly.
 4. **Model Context Protocol (MCP)**: Stdio proxy (`scripts/antifan-omp-mcp.cjs`) cung cấp tool duyệt web, QA, device và Super Core qua `scripts/antifan-agent.cjs` và bridge Main.

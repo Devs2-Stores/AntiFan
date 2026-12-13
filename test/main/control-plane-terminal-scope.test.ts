@@ -223,13 +223,15 @@ describe('ControlPlaneRuntime terminal-origin project scope', () => {
   it('fails closed when a project-claimed terminal has no single measurable workspace', async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cp-termscope-'));
     const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-projA-'));
+    const rootA2 = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-projA2-'));
     const projA = makeControlPlaneId('project');
     const wsA = makeControlPlaneId('workspace');
     const wsA2 = makeControlPlaneId('workspace');
     try {
-      // The row names a project, but that project holds two attached workspaces: the
-      // measured workspace is ambiguous, which is a question about a real claim. It must
-      // be refused rather than answered by whichever project the caller's cwd lands in.
+      // The row names a project, but that project holds two attached workspaces (with
+      // distinct roots under the single-owner path invariant): the measured workspace is
+      // ambiguous, which is a question about a real claim. It must be refused rather than
+      // answered by whichever project the caller's cwd lands in.
       const owners = new Map<string, string>([['term-ambiguous', `project:${projA}`]]);
       const runtime = new ControlPlaneRuntime({
         projectId: projA,
@@ -243,11 +245,16 @@ describe('ControlPlaneRuntime terminal-origin project scope', () => {
       runtime.workspaces.register({
         id: wsA2,
         projectId: projA,
-        rootPath: rootA,
+        rootPath: rootA2,
         state: 'attached',
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
+      assert.strictEqual(
+        runtime.projects.listWorkspaces(projA).filter((w) => w.state === 'attached').length,
+        2,
+        'fixture must attach two distinct workspaces to projA'
+      );
 
       await assert.rejects(
         () => runtime.createCliSession({ originTerminalSessionId: 'term-ambiguous' }),
@@ -256,6 +263,7 @@ describe('ControlPlaneRuntime terminal-origin project scope', () => {
     } finally {
       fs.rmSync(dataRoot, { recursive: true, force: true });
       fs.rmSync(rootA, { recursive: true, force: true });
+      fs.rmSync(rootA2, { recursive: true, force: true });
     }
   });
 

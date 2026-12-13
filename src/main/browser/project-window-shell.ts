@@ -296,6 +296,17 @@ export function resolvePreloadAsset(fileName: string): string {
   return path.join(__dirname, '..', '..', 'preload', fileName);
 }
 
+/**
+ * What a shell needs from a window to host docked Web Hubs. A shell is the usual host, but the
+ * Web Hub window is a plain window that hosts several projects' hubs at once, so the dock is
+ * written against this surface instead of a concrete shell.
+ */
+export interface DockHost {
+  readonly window: BrowserWindow;
+  readonly guests: Set<ProjectWindowShell>;
+  managerOverlayActive: boolean;
+}
+
 export class ProjectWindowShell {
   public readonly owner: WindowOwner;
   /**
@@ -315,7 +326,7 @@ export class ProjectWindowShell {
   /** Container of every chrome and tab view; lives in the own window or, docked, in the manager. */
   private readonly root: View | null;
   /** The shell whose window currently holds `root`, or null while it sits in this shell's own window. */
-  private dockHost: ProjectWindowShell | null = null;
+  private dockHost: DockHost | null = null;
   private dockRect: ShellDockRect | null = null;
   /** Last slot the manager gave this root; a capture lend reuses it so the page is measured at its docked size. */
   private lastDockRect: ShellDockRect | null = null;
@@ -326,9 +337,9 @@ export class ProjectWindowShell {
   /** The lend an agent working in this parked shell keeps alive between its commands; see `holdForAgent`. */
   private agentPresence: { release: () => void; lend: object; timer: NodeJS.Timeout | undefined } | null = null;
   /** Shells docked into this one's window; released before this window can go away. */
-  private readonly guests = new Set<ProjectWindowShell>();
+  public readonly guests = new Set<ProjectWindowShell>();
   /** True while the shared manager is presenting an HTML dropdown/modal above docked Web Hubs. */
-  private managerOverlayActive = false;
+  public managerOverlayActive = false;
   private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
   private readonly surfaceListeners: Record<SurfaceEvent, Set<() => void>> = {
     resize: new Set(), restore: new Set(), show: new Set(), hide: new Set(), minimize: new Set(), focus: new Set(), blur: new Set(),
@@ -929,7 +940,7 @@ export class ProjectWindowShell {
 
   public isHostSurfaceVisible(): boolean {
     if (this.chromeDisposed || this.isWindowGone()) return false;
-    const hostWindow = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
+    const hostWindow = this.dockHost && !this.dockHost.window.isDestroyed() ? this.dockHost.window : this.window;
     try {
       if (typeof hostWindow.isMinimized === 'function' && hostWindow.isMinimized()) return false;
       if (typeof hostWindow.isVisible === 'function') return hostWindow.isVisible();
@@ -976,7 +987,7 @@ export class ProjectWindowShell {
    */
   public get shownToUser(): boolean {
     if (this.isWindowGone()) return false;
-    const win = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
+    const win = this.dockHost && !this.dockHost.window.isDestroyed() ? this.dockHost.window : this.window;
     if (win.isMinimized()) return true; // checked first: a minimized window also reports not-visible
     if (!win.isVisible()) return false;
     const displays = this.native.allDisplayBounds?.() ?? [];
@@ -994,7 +1005,7 @@ export class ProjectWindowShell {
    */
   public get presentingWindow(): BrowserWindow {
     const host = this.dockHost ?? this.lend?.host ?? null;
-    return host && !host.isWindowGone() ? host.window : this.window;
+    return host && !host.window.isDestroyed() ? host.window : this.window;
   }
 
   /** Declares which shell is the dock host for this one when the person prefers it docked; null for a shell with its own window. */
@@ -1005,7 +1016,7 @@ export class ProjectWindowShell {
   /** The live manager shell this dock-preferred shell is shown in, or null. Never this shell's own window. */
   private lenderHost(): ProjectWindowShell | null {
     const host = this.dockLender?.();
-    return host && host !== this && !host.isWindowGone() ? host : null;
+    return host && host !== this && !host.window.isDestroyed() ? host : null;
   }
 
   /**
@@ -1151,8 +1162,8 @@ export class ProjectWindowShell {
    * Moves the root view between windows: no tab view is recreated, so no page reloads.
    * Calling it again while docked only moves and resizes the slot.
    */
-  public dockInto(host: ProjectWindowShell, rect: ShellDockRect): boolean {
-    if (!this.root || host === this || this.chromeDisposed || this.isWindowGone() || host.isWindowGone()) return false;
+  public dockInto(host: DockHost, rect: ShellDockRect): boolean {
+    if (!this.root || host.window === this.window || this.chromeDisposed || this.isWindowGone() || host.window.isDestroyed()) return false;
     const hostSize = host.window.getContentBounds();
     const bounds = normalizeDockRect(rect, { width: hostSize.width, height: hostSize.height });
     if (!bounds) return false;
@@ -1237,12 +1248,12 @@ export class ProjectWindowShell {
   }
 
   /** Forget the dock host and take the root out of its window; the root is left parentless. */
-  private leaveDockHost(host: ProjectWindowShell): void {
+  private leaveDockHost(host: DockHost): void {
     for (const [name, forward] of this.dockForwarders.splice(0)) {
       try { (host.window as NodeJS.EventEmitter).removeListener(name, forward); } catch {}
     }
     host.guests.delete(this);
-    if (!host.isWindowGone() && this.root) {
+    if (!host.window.isDestroyed() && this.root) {
       try { host.window.contentView.removeChildView(this.root); } catch {}
     }
     this.dockHost = null;

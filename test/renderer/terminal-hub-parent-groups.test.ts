@@ -390,5 +390,31 @@ describe('hub parent-folder blocks', () => {
         'a pane without its tab is no terminal to open, so it never lifts the project');
       assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-awake-promoted'), false);
     });
+
+    it('renders only a Sleep zone divider with count (no Active label) and marks sleeping sections', async () => {
+      const harness = await loadManager();
+      seed(harness, [
+        row('a', 'p1', 'sleeping'), row('b', 'p2', 'sleeping'),
+        row('c', 'p3', 'sleeping'), row('d', 'p4', 'running'),
+      ], 'd');
+      assert.strictEqual(harness.tabsRoot.querySelector('.terminal-tab-zone-header[data-zone="active"]'), null, 'Active projects need no top label');
+      const sleepZone = harness.tabsRoot.querySelector('.terminal-tab-zone-header[data-zone="sleep"]');
+      assert.ok(sleepZone, 'Sleep zone divider is drawn when sleeping projects exist');
+      assert.strictEqual(sleepZone?.querySelector('.terminal-tab-zone-count')?.textContent, '3');
+      assert.strictEqual(sleepZone?.classList.contains('has-active-above'), true);
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-awake-promoted'), true);
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-sleep-section'), false);
+      assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-sleep-section'), true);
+
+      // When all projects sleep, has-active-above clears and count updates cleanly.
+      seed(harness, [
+        row('a', 'p1', 'sleeping'), row('b', 'p2', 'sleeping'),
+        row('c', 'p3', 'sleeping'), row('d', 'p4', 'sleeping'),
+      ], 'a');
+      const sleepOnly = harness.tabsRoot.querySelector('.terminal-tab-zone-header[data-zone="sleep"]');
+      assert.strictEqual(sleepOnly?.querySelector('.terminal-tab-zone-count')?.textContent, '4');
+      assert.strictEqual(sleepOnly?.classList.contains('has-active-above'), false);
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-sleep-section'), true);
+    });
   });
 });

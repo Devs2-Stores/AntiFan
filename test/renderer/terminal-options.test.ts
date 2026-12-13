@@ -108,6 +108,10 @@ describe('Renderer xterm options & focus-gated cursorBlink', () => {
       { id: 'sp2', name: 'Split 2', state: 'running', splitOf: 's1', buffer: 'p2\n', snapshotThroughSeq: 1 },
     ];
     harness.setSessions(sessions);
+    // Activate s2 once so it is a real hidden pooled pane (background panes stay lazy until first visit).
+    harness.setActiveId('s2');
+    harness.emitSession({ sessions, activeSessionId: 's2' });
+    await flush();
     harness.setActiveId('s1');
     harness.emitSession({ sessions, activeSessionId: 's1' });
     await flush();

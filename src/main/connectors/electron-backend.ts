@@ -1,5 +1,5 @@
 import { dialog } from 'electron';
-import type { ConnectorBackend } from './project-connectors';
+import type { ConnectorBackend } from './app-connectors';
 import { callGoogle, discoverGoogle } from './google';
 import { callGithub, discoverGithub } from './github';
 import { callMcp, discoverMcp } from './local-mcp';
@@ -9,7 +9,7 @@ function display(value: unknown) {
   return JSON.stringify(value, null, 2).replace(/[\u202a-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16)}`);
 }
 
-export function electronConnectors(session: () => Electron.Session): ConnectorBackend {
+export function electronConnectors(session: () => Electron.Session, projectName: (id: string) => string): ConnectorBackend {
   return {
     discover(provider, endpoint) {
       switch (provider) {
@@ -25,8 +25,8 @@ export function electronConnectors(session: () => Electron.Session): ConnectorBa
         case 'mcp': return callMcp(binding.endpoint!, binding.account, name, args, checkGrant, signal);
       }
     },
-    async approve(project, binding, name, args) {
-      const detail = display({project:project.name, projectId:project.projectId, server:binding.endpoint, tool:name, args});
+    async approve(projectId, binding, name, args) {
+      const detail = display({project:projectName(projectId), projectId, server:binding.endpoint, tool:name, args});
       if (detail.length > 2000) throw new Error('CONNECTOR_APPROVAL_TOO_LARGE');
       const decision = await dialog.showMessageBox({
         type: 'warning', title: 'AntiFan · Connector',

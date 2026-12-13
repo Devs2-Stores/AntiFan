@@ -54,26 +54,16 @@ import {
   resolveP0IdentityMode,
   hashSecret,
   verifySecret,
-  PERSONAL_OWNER_LOCK_CODE,
-  PERSONAL_OWNER_PARTITION,
-  PERSONAL_OWNER_PROJECT_ID,
-  PERSONAL_OWNER_PROJECT_NAME,
-  isPersonalOwnerCapsuleId,
-  isPersonalOwnerProjectId,
-  isPersonalOwnerWorkspaceId,
 } from '../../shared/control-plane-contracts';
 import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-registry';
 import { SessionCapabilityFilter, isCapabilityNamePermitted } from '../tools/capability-catalogue';
 import { enforceProtectedDirectoryDacl, resolveCurrentUserSid, applyProtectedPathsDacl } from '../security/windows-acl';
+import { resolveCanonicalHostTabId, resolveTabDisplayHintFromHost, resolveTabOwnershipFromHost } from '../security/tab-authority';
 import {
-  PersonalOwnerLockService,
-  enforceAgentCapabilityAccess,
-  isPersonalOwnerPartitionName,
-  isPersonalOwnerPath,
-  resolveCanonicalHostTabId,
-  resolveTabDisplayHintFromHost,
-  resolveTabOwnershipFromHost,
-} from '../security/personal-owner-lock';
+  LEGACY_PRIVATE_LOCK_CODE,
+  createLegacyPrivateLockedError,
+  isLegacyPrivatePartitionName,
+} from '../security/legacy-private-partition-guard';
 import { ControlPlaneRuntime } from '../control-plane/control-plane-runtime';
 import {
   ATOMIC_TEMP_STALE_MAX_AGE_MS,
@@ -83,7 +73,7 @@ import {
 export { ATOMIC_TEMP_STALE_MAX_AGE_MS, cleanupStaleAtomicTempFiles };
 import { PROJECT_SHOP_BINDINGS_FILE, ProjectShopBindingStore } from '../project/project-registry';
 import { enqueueMcpAuditEvent } from '../session/audit-sink';
-import { deriveCapsulePartition, isCookieJarSession, isPersonalOwnerPartition, isPersonalOwnerSession } from '../browser/browser-session-partition';
+import { deriveCapsulePartition, isCookieJarSession, isLegacyPrivatePartition, isLegacyPrivateSession } from '../browser/browser-session-partition';
 import { extensionCookieImportSetDetails, type ExtensionCookieInput } from '../browser/chrome-profile-sync';
 import { isGoogleFamilyHost, isIdentityCookie } from '../../shared/identity-cookie-patterns';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
@@ -394,7 +384,6 @@ export class BridgeServer {
   private readonly runtimeBindingProvider?: () => RuntimeBinding;
   private readonly attachmentRegistry?: AttachmentRegistry;
   private controlPlaneRuntime?: ControlPlaneRuntime;
-  private personalOwnerLock?: PersonalOwnerLockService;
   private readonly clientCongestion: WeakMap<WebSocket, BridgeCongestionState> = new WeakMap();
   private drainTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -432,11 +421,10 @@ export class BridgeServer {
   private persistQueued: Promise<void> | null = null;
 
   public issueExtensionGrant(targetPartitionId: string, allowedDomains: string[] = DEFAULT_EXTENSION_ALLOWED_DOMAINS, ttlMs = 3600_000): ExtensionSessionGrant {
-    if (isPersonalOwnerPartitionName(targetPartitionId) || isPersonalOwnerPartition(targetPartitionId)) {
-      throw new CapabilityError(
-        'POLICY_DENIED',
-        `Extension grant cannot target personal project "${PERSONAL_OWNER_PROJECT_NAME}" partition.`,
-        { code: PERSONAL_OWNER_LOCK_CODE, targetPartitionId },
+    if (isLegacyPrivatePartitionName(targetPartitionId) || isLegacyPrivatePartition(targetPartitionId)) {
+      throw createLegacyPrivateLockedError(
+        'Extension grant cannot target legacy private partition "persist:for-me-owner".',
+        { targetPartitionId },
       );
     }
     this.pruneExpiredGrants();
@@ -533,10 +521,6 @@ export class BridgeServer {
     this.wireAttachmentTabUrlResolver();
   }
 
-  public setPersonalOwnerLock(lock?: PersonalOwnerLockService): void {
-    this.personalOwnerLock = lock;
-  }
-
   private ensureProjectShopBindingStore(): void {
     if (!this.publishesDiscovery && !process.env.ANTIFAN_CONFIG_DIR) return;
     const registry = this.controlPlaneRuntime?.projects;
@@ -553,7 +537,7 @@ export class BridgeServer {
     if (process.env.ANTIFAN_CONFIG_DIR && process.env.ANTIFAN_CONFIG_DIR.trim()) {
       return path.dirname(path.resolve(process.env.ANTIFAN_CONFIG_DIR.trim()));
     }
-    if (this.controlPlaneRuntime) {
+    if (this.controlPlaneRuntime && typeof this.controlPlaneRuntime.getDataRoot === 'function') {
       return normalizeAuditDataRoot(this.controlPlaneRuntime.getDataRoot());
     }
     if (this.publishesDiscovery) {
@@ -809,120 +793,8 @@ export class BridgeServer {
     return this.tabHost;
   }
 
-  private isPersonalOwnerHost(host?: NativeTabHost | null): boolean {
-    if (!host) return false;
-    const h = host as unknown as {
-      isPersonalOwnerHost?: () => boolean;
-      getProjectId?: () => string | undefined;
-      getCapsuleId?: () => string | undefined;
-      getPartition?: () => string | undefined;
-    };
-    if (typeof h.isPersonalOwnerHost === 'function' && h.isPersonalOwnerHost()) return true;
-    const pid = typeof h.getProjectId === 'function' ? h.getProjectId() : undefined;
-    if (pid && (isPersonalOwnerProjectId(pid) || this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid))) {
-      return true;
-    }
-    const cid = typeof h.getCapsuleId === 'function' ? h.getCapsuleId() : undefined;
-    if (cid && isPersonalOwnerCapsuleId(cid)) return true;
-    const part = typeof h.getPartition === 'function' ? h.getPartition() : undefined;
-    return isPersonalOwnerPartition(part);
-  }
-
-  private isPersonalOwnerTabRpc(tabId?: string | null, hostHint?: NativeTabHost): boolean {
-    if (!tabId) return false;
-    const host = hostHint ?? this.hostForRpcTab(tabId);
-    if (this.isPersonalOwnerHost(host)) return true;
-    const canonicalTabId = resolveCanonicalHostTabId(host, tabId);
-    const h = host as unknown as {
-      isPersonalOwnerTab?: (id: string) => boolean;
-      getTabCapsuleId?: (id: string) => string | undefined;
-    };
-    if (typeof h.isPersonalOwnerTab === 'function' && (h.isPersonalOwnerTab(canonicalTabId) || h.isPersonalOwnerTab(tabId))) {
-      return true;
-    }
-    const cid = typeof h.getTabCapsuleId === 'function'
-      ? (h.getTabCapsuleId(canonicalTabId) ?? h.getTabCapsuleId(tabId))
-      : undefined;
-    if (cid && isPersonalOwnerCapsuleId(cid)) return true;
-    const row = typeof host.getTabList === 'function'
-      ? (host.getTabList().find((t) => t?.id === canonicalTabId || t?.id === tabId) as (AntiFanTab & { partition?: string }) | undefined)
-      : undefined;
-    if (row) {
-      if (
-        (row.projectId && (isPersonalOwnerProjectId(row.projectId) || this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(row.projectId))) ||
-        isPersonalOwnerCapsuleId(row.capsuleId) ||
-        isPersonalOwnerPartition(row.partition)
-      ) {
-        return true;
-      }
-    }
-    try {
-      const sess = typeof host.getTabSession === 'function' ? host.getTabSession(canonicalTabId) : undefined;
-      if (isPersonalOwnerSession(sess)) return true;
-    } catch {}
-    return false;
-  }
-
   private resolveVisibleRpcTabList(host: NativeTabHost = this.tabHost): AntiFanTab[] {
-    if (this.isPersonalOwnerHost(host)) return [];
-    const list = typeof host.getTabList === 'function' ? host.getTabList() : [];
-    return list.filter((tab) => !this.isPersonalOwnerTabRpc(tab?.id, host));
-  }
-
-  private enforceDirectRpcForMeLock(
-    method: string,
-    params: Record<string, unknown>,
-    opts?: {
-      tabId?: string;
-      host?: NativeTabHost;
-      projectId?: string;
-      capsuleId?: string;
-      attachmentId?: string;
-      skipApprovalPrompt?: boolean;
-    },
-  ): void {
-    const rawHost = opts?.host ?? (opts?.tabId ? this.hostForRpcTab(opts.tabId) : undefined);
-    const canonicalOptTabId = opts?.tabId ? resolveCanonicalHostTabId(rawHost, opts.tabId) : undefined;
-    const resolvedHost = opts?.host ?? (canonicalOptTabId ? this.hostForRpcTab(canonicalOptTabId) : rawHost);
-    const extraProjectId = opts?.projectId ?? (this.isPersonalOwnerHost(resolvedHost) ? PERSONAL_OWNER_PROJECT_ID : undefined);
-    const scopedParams: Record<string, unknown> = {
-      ...params,
-      ...(canonicalOptTabId ? { tabId: canonicalOptTabId } : {}),
-      ...(extraProjectId ? { projectId: extraProjectId } : {}),
-      ...(opts?.capsuleId ? { capsuleId: opts.capsuleId } : {}),
-    };
-    enforceAgentCapabilityAccess({
-      capabilityName: method,
-      params: scopedParams,
-      context: opts?.attachmentId ? { attachmentId: opts.attachmentId } : undefined,
-      lockService: this.personalOwnerLock,
-      skipApprovalPrompt: opts?.skipApprovalPrompt,
-      resolveTabOwnership: (tid) => {
-        const h = opts?.host ?? this.hostForRpcTab(tid);
-        const canonicalId = resolveCanonicalHostTabId(h, tid);
-        const resolved = resolveTabOwnershipFromHost(canonicalId, h, {
-          isPersonalOwnerSession,
-          isPersonalOwnerProjectIdOrRecord: (pid) =>
-            Boolean(pid && (isPersonalOwnerProjectId(pid) || this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid))),
-        });
-        if (!resolved) return undefined;
-        const row = typeof h.getTabList === 'function'
-          ? (h.getTabList().find((t) => t?.id === canonicalId) as (AntiFanTab & { partition?: string }) | undefined)
-          : undefined;
-        const isPersonal = resolved.personalOwnerOnly === true || this.isPersonalOwnerTabRpc(canonicalId, h);
-        const partition = resolved.partition
-          ?? (isPersonal ? PERSONAL_OWNER_PARTITION : row?.partition);
-        if (!isPersonal && !row) return undefined;
-        return {
-          ...resolved,
-          ...(partition ? { partition } : {}),
-          personalOwnerOnly: isPersonal,
-        };
-      },
-      getTabDisplayHint: (tid) => resolveTabDisplayHintFromHost(tid, opts?.host ?? this.hostForRpcTab(tid)),
-      isPersonalOwnerProject: (pid) =>
-        isPersonalOwnerProjectId(pid) || Boolean(this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid)),
-    });
+    return typeof host.getTabList === 'function' ? host.getTabList() : [];
   }
 
   /**
@@ -2245,15 +2117,6 @@ export class BridgeServer {
 
       if (pathname === '/api/screenshot') {
         const activeTabId = typeof this.tabHost.getActiveTabId === 'function' ? this.tabHost.getActiveTabId() : undefined;
-        if (this.isPersonalOwnerHost(this.tabHost) || this.isPersonalOwnerTabRpc(activeTabId, this.tabHost)) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            error: PERSONAL_OWNER_LOCK_CODE,
-            code: PERSONAL_OWNER_LOCK_CODE,
-            message: `${PERSONAL_OWNER_LOCK_CODE}: Screenshot endpoint refuses tabs belonging to personal project "${PERSONAL_OWNER_PROJECT_NAME}".`,
-          }));
-          return;
-        }
         try {
           const imgBase64 = await this.tabHost.captureScreenshot();
           const imgBuf = Buffer.from(imgBase64, 'base64');
@@ -2512,13 +2375,13 @@ export class BridgeServer {
                 return;
               }
               const pinnedPartition = verifiedExtensionGrant.targetPartitionId;
-              if (isPersonalOwnerPartitionName(pinnedPartition) || isPersonalOwnerPartition(pinnedPartition)) {
+              if (isLegacyPrivatePartitionName(pinnedPartition) || isLegacyPrivatePartition(pinnedPartition)) {
                 res.writeHead(403, responseHeaders);
                 res.end(JSON.stringify({
                   success: false,
-                  error: PERSONAL_OWNER_LOCK_CODE,
-                  code: PERSONAL_OWNER_LOCK_CODE,
-                  message: `${PERSONAL_OWNER_LOCK_CODE}: Cookie import cannot target personal project "${PERSONAL_OWNER_PROJECT_NAME}".`,
+                  error: LEGACY_PRIVATE_LOCK_CODE,
+                  code: LEGACY_PRIVATE_LOCK_CODE,
+                  message: `${LEGACY_PRIVATE_LOCK_CODE}: cookie import cannot target legacy private partition "${pinnedPartition}".`,
                 }));
                 return;
               }
@@ -2563,16 +2426,6 @@ export class BridgeServer {
               }
               resolvedTargetTabId = targetTabId;
               const targetHost = this.hostForRpcTab(targetTabId);
-              if (this.isPersonalOwnerTabRpc(targetTabId, targetHost)) {
-                res.writeHead(403, responseHeaders);
-                res.end(JSON.stringify({
-                  success: false,
-                  error: PERSONAL_OWNER_LOCK_CODE,
-                  code: PERSONAL_OWNER_LOCK_CODE,
-                  message: `${PERSONAL_OWNER_LOCK_CODE}: Cookie import cannot target tabs belonging to personal project "${PERSONAL_OWNER_PROJECT_NAME}".`,
-                }));
-                return;
-              }
               if (!this.hostTabExists(targetTabId, targetHost)) {
                 res.writeHead(400, responseHeaders);
                 res.end(JSON.stringify({ success: false, error: 'TARGET_CLOSED', message: `TARGET_CLOSED: Target tab "${targetTabId}" not found or destroyed` }));
@@ -2589,16 +2442,6 @@ export class BridgeServer {
               if (typeof data.tabId === 'string' && data.tabId.trim()) {
                 const explicitTabId = data.tabId.trim();
                 const explicitHost = this.hostForRpcTab(explicitTabId);
-                if (this.isPersonalOwnerTabRpc(explicitTabId, explicitHost)) {
-                  res.writeHead(403, responseHeaders);
-                  res.end(JSON.stringify({
-                    success: false,
-                    error: PERSONAL_OWNER_LOCK_CODE,
-                    code: PERSONAL_OWNER_LOCK_CODE,
-                    message: `${PERSONAL_OWNER_LOCK_CODE}: Cookie import cannot target tabs belonging to personal project "${PERSONAL_OWNER_PROJECT_NAME}".`,
-                  }));
-                  return;
-                }
                 const tabSession = explicitHost.getTabSession(explicitTabId);
                 if (!tabSession) {
                   res.writeHead(400, responseHeaders);
@@ -2607,13 +2450,13 @@ export class BridgeServer {
                 }
                 targetSession = tabSession;
               } else if (requestedPartition) {
-                if (isPersonalOwnerPartitionName(requestedPartition) || isPersonalOwnerPartition(requestedPartition)) {
+                if (isLegacyPrivatePartitionName(requestedPartition) || isLegacyPrivatePartition(requestedPartition)) {
                   res.writeHead(403, responseHeaders);
                   res.end(JSON.stringify({
                     success: false,
-                    error: PERSONAL_OWNER_LOCK_CODE,
-                    code: PERSONAL_OWNER_LOCK_CODE,
-                    message: `${PERSONAL_OWNER_LOCK_CODE}: Cookie import cannot target personal project "${PERSONAL_OWNER_PROJECT_NAME}" partition.`,
+                    error: LEGACY_PRIVATE_LOCK_CODE,
+                    code: LEGACY_PRIVATE_LOCK_CODE,
+                    message: `${LEGACY_PRIVATE_LOCK_CODE}: cookie import cannot target legacy private partition "${requestedPartition}".`,
                   }));
                   return;
                 }
@@ -2633,13 +2476,13 @@ export class BridgeServer {
                 return;
               }
             }
-            if (isPersonalOwnerSession(targetSession)) {
+            if (isLegacyPrivateSession(targetSession)) {
               res.writeHead(403, responseHeaders);
               res.end(JSON.stringify({
                 success: false,
-                error: PERSONAL_OWNER_LOCK_CODE,
-                code: PERSONAL_OWNER_LOCK_CODE,
-                message: `${PERSONAL_OWNER_LOCK_CODE}: Cookie import cannot target personal project "${PERSONAL_OWNER_PROJECT_NAME}" (${PERSONAL_OWNER_PARTITION}).`,
+                error: LEGACY_PRIVATE_LOCK_CODE,
+                code: LEGACY_PRIVATE_LOCK_CODE,
+                message: `${LEGACY_PRIVATE_LOCK_CODE}: cookie import cannot target legacy private partition "persist:for-me-owner".`,
               }));
               return;
             }
@@ -3362,13 +3205,7 @@ export class BridgeServer {
     this.broadcastEvent('antifan:elementPicked', element);
   };
   private readonly relayTabsChanged = (tabs: AntiFanTab[], activeTabId: string): void => {
-    const visibleTabs = Array.isArray(tabs)
-      ? tabs.filter((t) => {
-          if (!t) return false;
-          if (isPersonalOwnerProjectId(t.projectId) || isPersonalOwnerCapsuleId(t.capsuleId)) return false;
-          return !this.isPersonalOwnerTabRpc(t.id);
-        })
-      : [];
+    const visibleTabs = Array.isArray(tabs) ? tabs.filter((t) => Boolean(t)) : [];
     const safeActive = visibleTabs.some((t) => t.id === activeTabId) ? activeTabId : (visibleTabs[0]?.id || '');
     this.broadcastEvent('antifan:tabChanged', { tabs: visibleTabs, activeTabId: safeActive });
   };
@@ -3389,7 +3226,6 @@ export class BridgeServer {
    * events — must then come from a live window's host, never from the disposed one.
    */
   public setTabHost(host: NativeTabHost): void {
-    if (this.isPersonalOwnerHost(host)) return;
     if (host === this.tabHost) return;
     const previous = this.tabHost;
     previous.off('element-picked', this.relayElementPicked);
@@ -3624,23 +3460,6 @@ export class BridgeServer {
             let effectiveProjectId = declaredProjectId ?? requestProjectId;
             let effectiveWorkspaceId = declaredWorkspaceId ?? requestWorkspaceId;
 
-            const isForMeProj = (pid?: string): boolean => Boolean(
-              pid && (isPersonalOwnerProjectId(pid) || this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid)),
-            );
-            if (
-              isForMeProj(declaredProjectId) ||
-              isForMeProj(requestProjectId) ||
-              isPersonalOwnerWorkspaceId(declaredWorkspaceId) ||
-              isPersonalOwnerWorkspaceId(requestWorkspaceId) ||
-              (requestCwd && isPersonalOwnerPath(requestCwd)) ||
-              (tabId && this.isPersonalOwnerTabRpc(tabId))
-            ) {
-              throw new CapabilityError(
-                'POLICY_DENIED',
-                `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot host agent sessions.`,
-                { code: PERSONAL_OWNER_LOCK_CODE },
-              );
-            }
             const wantsVisibleTab = Boolean(p.userFacing ?? p.interactive ?? false);
             let startWouldDeny = p0Mode === 'warn' && p.defaultImplicitGrantWarn === true && !terminalSessionId;
             let startWouldDenyCode: string | null = startWouldDeny ? 'POLICY_DENIED' : null;
@@ -3668,11 +3487,14 @@ export class BridgeServer {
             }
 
             let resolvedShopCheck: { shopId?: string; environment?: ShopEnvironment; wouldDenyCode?: string } = {};
-            const preCheckProjectId = terminalSessionId
-              ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId).kind === 'measured'
-                  ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId) as { kind: 'measured'; projectId: string }).projectId
-                  : declaredProjectId)
-              : declaredProjectId;
+            const preCheckTerminalScope =
+              terminalSessionId && typeof this.controlPlaneRuntime.resolveTerminalScope === 'function'
+                ? this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId)
+                : undefined;
+            const preCheckProjectId =
+              preCheckTerminalScope?.kind === 'measured'
+                ? preCheckTerminalScope.projectId
+                : declaredProjectId;
             if (preCheckProjectId) {
               resolvedShopCheck = this.validateDeclaredShopAndEnv(
                 preCheckProjectId,
@@ -3985,21 +3807,6 @@ export class BridgeServer {
               }
             }
             const resolvedStartHost = mintTarget?.host ?? this.tabHost;
-            if (
-              isPersonalOwnerProjectId(effectiveProjectId) ||
-              this.controlPlaneRuntime.projects?.isPersonalOwnerProject?.(effectiveProjectId) ||
-              isPersonalOwnerWorkspaceId(effectiveWorkspaceId) ||
-              isPersonalOwnerProjectId(mintTarget?.projectId) ||
-              isPersonalOwnerCapsuleId(mintTarget?.capsuleId) ||
-              this.isPersonalOwnerHost(resolvedStartHost) ||
-              (tabId && this.isPersonalOwnerTabRpc(tabId, resolvedStartHost))
-            ) {
-              throw new CapabilityError(
-                'POLICY_DENIED',
-                `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot host agent sessions.`,
-                { code: PERSONAL_OWNER_LOCK_CODE },
-              );
-            }
             // Fail loud before a session exists: a session bound to a tab that was
             // never provisioned (or already died) turns every later call into a
             // confusing target error, and hides the real cause.
@@ -4433,11 +4240,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentMove', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentMove({ selector: p.selector, ref: p.ref, x: p.x, y: p.y, label: p.label, tabId: targetTabId, paneId: p.paneId });
           respond(ok, { moved: ok });
           break;
@@ -4448,11 +4250,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentTrajectory', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const result = await targetHost.agentTrajectory({
             steps: p.steps,
             speed: p.speed,
@@ -4504,10 +4301,6 @@ export class BridgeServer {
             }
           }
           const targetTabId = boundTabId || this.tabHost.getActiveTabId?.() || undefined;
-          this.enforceDirectRpcForMeLock('antifan.openTab', p, {
-            tabId: targetTabId,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.openTab', targetTabId);
           try {
             // The new tab belongs to the window its attributed tab belongs to and carries
@@ -4520,13 +4313,6 @@ export class BridgeServer {
             const originTerminalSessionId = openAttachmentRecord?.originTerminalSessionId;
             const mintTarget = await this.resolveMintTarget({ boundTabId: targetTabId });
             const mintHost = mintTarget?.host ?? this.tabHost;
-            this.enforceDirectRpcForMeLock('antifan.openTab', p, {
-              tabId: targetTabId,
-              host: mintHost,
-              projectId: mintTarget?.projectId,
-              capsuleId: mintTarget?.capsuleId,
-              attachmentId: boundAttachmentId,
-            });
             const tabId = mintHost.createTab(p.url, activate, {
               ephemeral: isEphemeral,
               ...(p.userFacing === true ? { plane: 'user' as const } : isAgentCaller ? { plane: 'agent' as const } : {}),
@@ -4582,11 +4368,6 @@ export class BridgeServer {
         case 'antifan.switchTab': {
           const targetTabId = typeof p.tabId === 'string' ? p.tabId : undefined;
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.switchTab', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = targetHost.switchTab(p.tabId, { plane: 'agent' });
           respond(ok, { switched: ok });
           break;
@@ -4596,11 +4377,6 @@ export class BridgeServer {
         case 'antifan.closeTab': {
           const targetTabId = typeof p.tabId === 'string' ? p.tabId : undefined;
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.closeTab', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = targetHost.closeTab(p.tabId, 'bridge-rpc');
           respond(ok, { closed: ok });
           break;
@@ -4615,11 +4391,6 @@ export class BridgeServer {
             break;
           }
           const targetHost = this.hostForRpcTab(target.tabId);
-          this.enforceDirectRpcForMeLock('antifan.navigate', p, {
-            tabId: target.tabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.navigate', target.tabId);
           try {
             const ok = targetHost.navigate(target.tabId, p.url);
@@ -4667,11 +4438,6 @@ export class BridgeServer {
             break;
           }
           const targetHost = this.hostForRpcTab(target.tabId);
-          this.enforceDirectRpcForMeLock('antifan.reload', p, {
-            tabId: target.tabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.reload', target.tabId);
           try {
             const ok = targetHost.reload(target.tabId);
@@ -4691,11 +4457,6 @@ export class BridgeServer {
             break;
           }
           const targetHost = this.hostForRpcTab(target.tabId);
-          this.enforceDirectRpcForMeLock('antifan.goBack', p, {
-            tabId: target.tabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.goBack', target.tabId);
           try {
             const ok = targetHost.goBack(target.tabId);
@@ -4715,11 +4476,6 @@ export class BridgeServer {
             break;
           }
           const targetHost = this.hostForRpcTab(target.tabId);
-          this.enforceDirectRpcForMeLock('antifan.goForward', p, {
-            tabId: target.tabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.goForward', target.tabId);
           try {
             const ok = targetHost.goForward(target.tabId);
@@ -4732,11 +4488,6 @@ export class BridgeServer {
 
         case 'toggleInspect':
         case 'antifan.toggleInspect': {
-          this.enforceDirectRpcForMeLock('antifan.toggleInspect', p, {
-            tabId: this.tabHost.getActiveTabId?.() || undefined,
-            host: this.tabHost,
-            attachmentId: boundAttachmentId,
-          });
           const inspecting = this.tabHost.toggleInspect();
           respond(true, { inspecting });
           break;
@@ -4744,11 +4495,6 @@ export class BridgeServer {
 
         case 'toggleRuler':
         case 'antifan.toggleRuler': {
-          this.enforceDirectRpcForMeLock('antifan.toggleRuler', p, {
-            tabId: this.tabHost.getActiveTabId?.() || undefined,
-            host: this.tabHost,
-            attachmentId: boundAttachmentId,
-          });
           const active = this.tabHost.toggleRuler();
           respond(true, { active });
           break;
@@ -4756,11 +4502,6 @@ export class BridgeServer {
 
         case 'toggleFontFinder':
         case 'antifan.toggleFontFinder': {
-          this.enforceDirectRpcForMeLock('antifan.toggleFontFinder', p, {
-            tabId: this.tabHost.getActiveTabId?.() || undefined,
-            host: this.tabHost,
-            attachmentId: boundAttachmentId,
-          });
           const active = this.tabHost.toggleFontFinder();
           respond(true, { active });
           break;
@@ -4768,11 +4509,6 @@ export class BridgeServer {
 
         case 'toggleSidebar':
         case 'antifan.toggleSidebar': {
-          this.enforceDirectRpcForMeLock('antifan.toggleSidebar', p, {
-            tabId: this.tabHost.getActiveTabId?.() || undefined,
-            host: this.tabHost,
-            attachmentId: boundAttachmentId,
-          });
           const isOpen = this.tabHost.toggleSidebar();
           respond(true, { isOpen });
           break;
@@ -4958,17 +4694,6 @@ export class BridgeServer {
             // A bound tab that carries no capsule means no project claims its terminal, which
             // is the sentinel — not the daemon's ambient capsule, which another window set.
             ?? (boundTabId ? this.tabHost.getTabCapsuleId?.(boundTabId) || DEFAULT_TERMINAL_CAPSULE_ID : undefined);
-          if (
-            (capsuleId && isPersonalOwnerCapsuleId(capsuleId)) ||
-            (boundTabId && this.isPersonalOwnerTabRpc(boundTabId)) ||
-            (typeof p.cwd === 'string' && isPersonalOwnerPath(p.cwd))
-          ) {
-            throw new CapabilityError(
-              'POLICY_DENIED',
-              `Agent terminal sessions cannot be created inside personal project "${PERSONAL_OWNER_PROJECT_NAME}".`,
-              { code: PERSONAL_OWNER_LOCK_CODE },
-            );
-          }
           // A PTY minted after the quit committed would outlive the windows that asked for it,
           // and admitting before this await would not prove the mint is still allowed when it
           // happens: the assert and the registration share one synchronous step.
@@ -5114,11 +4839,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.getDOM', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.getDOM', targetTabId);
           try {
             const dom = await targetHost.getDom(p.selector, targetTabId, p.paneId);
@@ -5135,11 +4855,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.captureScreenshot', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.captureScreenshot', targetTabId);
           try {
             const imageBase64 = await targetHost.captureScreenshot(undefined, targetTabId, p.paneId);
@@ -5163,11 +4878,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.evalJS', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const release = this.admitDirectRpcOperation('antifan.evalJS', targetTabId);
           try {
             const result = await targetHost.evalJs(p.expression, targetTabId, p.paneId);
@@ -5263,11 +4973,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentClick', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentClick({
             selector: p.selector,
             ref: p.ref,
@@ -5288,11 +4993,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentType', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentType({
             selector: p.selector,
             ref: p.ref,
@@ -5312,11 +5012,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentScroll', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentScroll({
             deltaY: p.deltaY,
             selector: p.selector,
@@ -5334,11 +5029,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentHover', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentHover({
             selector: p.selector,
             ref: p.ref,
@@ -5358,11 +5048,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentHighlight', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentHighlight({
             selector: p.selector,
             ref: p.ref,
@@ -5381,11 +5066,6 @@ export class BridgeServer {
             ? p.tabId.trim()
             : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
           const targetHost = this.hostForRpcTab(targetTabId);
-          this.enforceDirectRpcForMeLock('antifan.agentClear', p, {
-            tabId: targetTabId,
-            host: targetHost,
-            attachmentId: boundAttachmentId,
-          });
           const ok = await targetHost.agentClear(targetTabId, p.paneId);
           respond(ok, { cleared: ok });
           break;
@@ -5628,7 +5308,9 @@ export class BridgeServer {
     // A terminal no project claims is given its project (from the folder it runs in) before
     // anything below reads its owner key or capsule; a terminal that already names a project
     // is untouched, and one no project can be chosen for refuses here, typed.
-    if (terminalSessionId && this.controlPlaneRuntime) await this.controlPlaneRuntime.ensureTerminalProject(terminalSessionId);
+    if (terminalSessionId && typeof this.controlPlaneRuntime?.ensureTerminalProject === 'function') {
+      await this.controlPlaneRuntime.ensureTerminalProject(terminalSessionId);
+    }
     // 'default' is the daemon's unattributed sentinel, not a workspace stamp — a session
     // carrying it must never pin a tab under that literal id.
     const stampedCapsuleId = terminalSessionId ? tm.sessionCapsuleId(terminalSessionId) : undefined;
