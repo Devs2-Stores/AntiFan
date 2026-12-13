@@ -8400,7 +8400,7 @@ const TAB_ACTIVITY_UI_SPECS = {
   },
   thinking: {
     iconHtml: `<span style="font-size:11px;" title="Agent đang suy nghĩ…">🤔</span>`,
-    beaconClass: 'thinking',
+    beaconClass: 'streaming',
     beaconTitle: '⏳ Agent đang suy nghĩ…',
   },
   completed: {
@@ -8417,11 +8417,15 @@ const TAB_ACTIVITY_UI_SPECS = {
 
 const tabActivityWrapCache = new Map();
 
-function resolveTabActivityState(sessionId, act) {
-  // Sleep is the terminal presentation state: a sleeping tab shows 💤 and must
-  // not be repainted as streaming by a stale activity timer.
-  if (isSessionSleeping(sessionId)) return 'sleeping';
-  if (act?.isWaiting) return 'waiting';
+/** The project beacon and the tab must agree, including while a tool produces no PTY output. */
+function resolveTabActivityState(sessionId) {
+  const state = findSession(sessionId)?.state;
+  if (state === 'sleeping') return 'sleeping';
+  if (state === 'exited' || state === 'closed') return 'idle';
+  const act = sessionActivity.get(sessionId);
+  const card = runCards.get(sessionId);
+  if (act?.isWaiting || (card?.state === 'waiting_user' && !card.stale)) return 'waiting';
+  if (card?.state === 'running' && !card.stale) return act?.isStreaming ? 'streaming-ai' : 'thinking';
   if (act?.isStreaming) return act.isAi ? 'streaming-ai' : 'streaming';
   if (act?.isThinking) return 'thinking';
   if (act?.isCompleted) return 'completed';
@@ -8452,7 +8456,7 @@ function refreshHeaderActivity(header) {
   const ids = folderHeaderSessionIds.get(header.getAttribute('data-category') || '') || [];
   let best = 'idle';
   for (const id of ids) {
-    const state = headerActivityBySession.get(id) || headerSessionState(id);
+    const state = headerActivityBySession.get(id) || resolveTabActivityState(id);
     if ((HEADER_ACTIVITY_RANK[state] || 0) > (HEADER_ACTIVITY_RANK[best] || 0)) best = state;
   }
   if (beacon._activityState === best) return;
@@ -8463,20 +8467,7 @@ function refreshHeaderActivity(header) {
   beacon.title = spec ? spec.title : '';
 }
 
-/**
- * A session's state as its project header counts it. An agent that asks the user (OMP `ask`,
- * a permission prompt) is reported by its run card, not by its output, so that card's
- * `waiting_user` wins over whatever the output scan last saw.
- */
-function headerSessionState(sessionId) {
-  const state = resolveTabActivityState(sessionId, sessionActivity.get(sessionId));
-  if (state === 'sleeping') return state;
-  const card = runCards.get(sessionId);
-  return card && card.state === 'waiting_user' ? 'waiting' : state;
-}
-
-function noteHeaderActivity(sessionId) {
-  const state = headerSessionState(sessionId);
+function noteHeaderActivity(sessionId, state) {
   if (headerActivityBySession.get(sessionId) === state) return;
   headerActivityBySession.set(sessionId, state);
   const key = headerKeyBySession.get(sessionId);
@@ -8485,7 +8476,8 @@ function noteHeaderActivity(sessionId) {
 }
 
 function updateTabActivityUi(sessionId) {
-  noteHeaderActivity(sessionId);
+  const nextState = resolveTabActivityState(sessionId);
+  noteHeaderActivity(sessionId, nextState);
   let wrap = tabActivityWrapCache.get(sessionId);
   if (!wrap || !wrap.isConnected) {
     wrap = queryTabWrap(sessionId);
@@ -8494,7 +8486,6 @@ function updateTabActivityUi(sessionId) {
   }
   if (!wrap) return;
 
-  const nextState = resolveTabActivityState(sessionId, sessionActivity.get(sessionId));
   if (wrap._activityState === nextState) return;
 
   const iconEl = wrap._activityIconEl || (wrap._activityIconEl = wrap.querySelector('.terminal-tab-icon'));
@@ -8515,15 +8506,15 @@ function updateTabActivityUi(sessionId) {
 
   wrap._activityState = nextState;
   wrap.classList.toggle('is-waiting', nextState === 'waiting');
-  wrap.classList.toggle('is-streaming', nextState === 'streaming-ai' || nextState === 'streaming');
+  const spec = TAB_ACTIVITY_UI_SPECS[nextState];
+  wrap.classList.toggle('is-streaming', spec.beaconClass === 'streaming');
   wrap.classList.toggle('is-completed', nextState === 'completed');
 
-  const spec = TAB_ACTIVITY_UI_SPECS[nextState];
   if (iconEl && iconEl.innerHTML !== spec.iconHtml) {
     iconEl.innerHTML = spec.iconHtml;
   }
   if (beaconEl) {
-    beaconEl.classList.remove('sleeping', 'waiting', 'streaming', 'thinking', 'completed');
+    beaconEl.classList.remove('sleeping', 'waiting', 'streaming', 'completed');
     if (spec.beaconClass) beaconEl.classList.add(spec.beaconClass);
     if (beaconEl.title !== spec.beaconTitle) beaconEl.title = spec.beaconTitle;
     if (beaconEl.textContent) beaconEl.textContent = '';
@@ -8588,21 +8579,31 @@ function runCardListFromPayload(payload) {
 }
 
 /**
- * Rebuild the map from a pushed projection and repaint every wrap that has one.
- * Wraps for sessions not yet rendered paint their card on the next renderTabs.
+ * Repaint activity only on lifecycle changes. A heartbeat or tool update still
+ * refreshes the card, but must not restart the tab's activity timers.
  */
 function applyRunCardStates(payload) {
   const list = runCardListFromPayload(payload);
   if (!list) return;
-  const previous = [...runCards.keys()];
-  runCards.clear();
+  const removed = new Set(runCards.keys());
   for (const card of list) {
-    if (card && typeof card === 'object' && typeof card.terminalSessionId === 'string' && card.terminalSessionId) {
-      runCards.set(card.terminalSessionId, card);
+    const sid = card?.terminalSessionId;
+    if (typeof sid !== 'string' || !sid) continue;
+    removed.delete(sid);
+    const before = runCards.get(sid);
+    runCards.set(sid, card);
+    if (before && before.state === card.state && before.stale === card.stale) continue;
+    // Retire the prior turn's output timer, not the PTY: the shell can run another command.
+    if ((before?.state === 'running' || before?.state === 'waiting_user') &&
+        (card.state === 'idle' || card.state === 'ended')) {
+      sessionActivityTracker.noteExited?.(sid);
     }
+    updateTabActivityUi(sid);
   }
-  // The project header's beacon counts a waiting run card: repaint every session it changed.
-  for (const sid of new Set([...previous, ...runCards.keys()])) noteHeaderActivity(sid);
+  for (const sid of removed) {
+    runCards.delete(sid);
+    updateTabActivityUi(sid);
+  }
   if (!tabsEl) return;
   forEachTabWrap((wrap) => {
     const sid = wrap.getAttribute('data-session-id');

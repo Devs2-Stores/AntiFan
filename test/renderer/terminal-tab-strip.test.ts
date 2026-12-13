@@ -292,6 +292,75 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(beacon('project:pa')?.classList.contains('streaming'), false, 'and only its own header lights');
   });
 
+  it('keeps a quiet OMP turn lit across restore, thinking and the output timeout until the run settles', async () => {
+    const card = { terminalSessionId: 'a2', state: 'running', stale: false };
+    const harness = loadStandalone({ initialState: { ...MANAGER_SIDEBAR_STATE, runCards: [card] } });
+    await flush();
+    seed(harness, [
+      { id: 'a1', name: 'Shell', state: 'running', ...project('pa', 'alpha') },
+      { id: 'a2', name: 'OMP', state: 'running', ...project('pa', 'alpha') },
+    ], 'a1');
+    const tab = harness.queryWrap('a2')!;
+    const dot = tab.querySelector('.terminal-tab-status-beacon')!;
+    const projectDot = header(harness, 'project:pa').querySelector('[data-role="project-beacon"]')!;
+    const expectBusy = (busy: boolean, when: string) => {
+      assert.equal(tab.classList.contains('is-streaming'), busy, `tab: ${when}`);
+      assert.equal(dot.classList.contains('streaming'), busy, `dot: ${when}`);
+      assert.equal(projectDot.classList.contains('streaming'), busy, `project: ${when}`);
+      assert.equal(tab.classList.contains('is-completed'), false, `no false completion: ${when}`);
+    };
+    expectBusy(true, 'restored before any output');
+    assert.equal(harness.queryWrap('a1')?.classList.contains('is-streaming'), false, 'a running PTY is not a turn');
+    harness.assign('Date.now = () => 100000');
+    harness.emitData({ sessionId: 'a2', data: 'Codex: Thinking...\n', seq: 1, generation: 1 });
+    harness.assign('Date.now = () => 105001; sessionActivityTracker.tick()');
+    expectBusy(true, 'quiet long enough to think');
+    harness.assign('Date.now = () => 150002; sessionActivityTracker.tick()');
+    expectBusy(true, 'output classifier alone would say completed');
+    harness.assign('Date.now = () => 152003; sessionActivityTracker.tick()');
+    expectBusy(true, 'silent tool still running');
+    harness.emitRunCardState({ runs: [{ ...card, state: 'idle' }] });
+    assert.equal(tab.classList.contains('is-streaming'), false);
+    assert.equal(projectDot.classList.contains('streaming'), false);
+    harness.emitRunCardState({ runs: [card] });
+    expectBusy(true, 'a new turn without PTY output');
+    harness.emitRunCardState({ runs: [{ ...card, state: 'ended', stale: true }] });
+    assert.equal(dot.classList.contains('streaming'), false, 'a stale heartbeat cannot keep the tab lit');
+    assert.equal(projectDot.classList.contains('streaming'), false);
+  });
+
+  it('uses the same live, waiting and stopped signals on the strip and project without waking a sleeping PTY', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'OMP', state: 'running', ...project('pa', 'alpha') },
+      { id: 'a2', name: 'Parked', state: 'sleeping', ...project('pa', 'alpha') },
+      { id: 'a3', name: 'Exited', state: 'exited', ...project('pa', 'alpha') },
+    ], 'a1');
+    const tab = harness.queryWrap('a1')!;
+    const push = (state: string) => harness.emitRunCardState({ runs: [
+      { terminalSessionId: 'a1', state },
+      { terminalSessionId: 'a2', state: 'running' },
+      { terminalSessionId: 'a3', state: 'running' },
+    ] });
+    push('running');
+    assert.ok(tab.classList.contains('is-streaming'));
+    assert.ok(harness.queryWrap('a2')?.querySelector('.terminal-tab-status-beacon.sleeping'));
+    assert.equal(harness.queryWrap('a3')?.classList.contains('is-streaming'), false);
+    harness.assign('Date.now = () => 100000');
+    harness.emitData({ sessionId: 'a1', data: 'Codex: working\n', seq: 1, generation: 1 });
+    push('waiting_user');
+    assert.ok(tab.classList.contains('is-waiting'));
+    assert.equal(tab.classList.contains('is-streaming'), false);
+    push('running');
+    assert.ok(tab.classList.contains('is-streaming'));
+    push('ended');
+    assert.equal(tab.classList.contains('is-streaming'), false, 'the last chunk must not outlive the turn');
+    assert.equal(header(harness, 'project:pa').querySelector('[data-role="project-beacon"]')?.classList.contains('streaming'), false);
+    harness.assign('Date.now = () => 101000');
+    harness.emitData({ sessionId: 'a1', data: 'shell command output\n', seq: 2, generation: 1 });
+    assert.ok(tab.classList.contains('is-streaming'), 'a later shell command can still report activity');
+  });
+
   it('marks a project as waiting when its agent asks the user, though its output shows no prompt', async () => {
     const harness = await loadManager();
     seed(harness, [
