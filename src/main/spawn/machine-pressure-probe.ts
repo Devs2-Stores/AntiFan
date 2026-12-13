@@ -110,6 +110,11 @@ export interface MachinePressureProbeOptions {
   alwaysSampleCpu?: boolean;
   allowBelowFloorForTest?: boolean;
   inFlightReservedMb?: number;
+  ignoreCommitAlarm?: boolean;
+  /** Short-TTL reading cache window in ms (default 500 ms). Set 0 or `noCache: true` to bypass. */
+  cacheTtlMs?: number;
+  /** Force a fresh host measurement, bypassing short-TTL cache and in-flight coalescing. */
+  noCache?: boolean;
   dataRoot?: string;
   configDir?: string;
   runsDir?: string;
@@ -161,7 +166,7 @@ const raw = require(resolveScriptsLib('machine-pressure-probe.cjs')) as {
   evaluateMachinePressure: (
     reading: Partial<MachinePressureReading>,
     config: SpawnGateConfig,
-    opts?: { inFlightReservedMb?: number },
+    opts?: { inFlightReservedMb?: number; ignoreCommitAlarm?: boolean },
   ) => MachinePressureVerdict;
   probeMachinePressure: (options?: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
 };
@@ -177,9 +182,131 @@ export const DEFAULT_SAMPLE_MS = raw.DEFAULT_SAMPLE_MS;
 export const DEFAULT_WORKER_ESTIMATES_MB = raw.DEFAULT_WORKER_ESTIMATES_MB;
 export const KNOWN_WORKER_KINDS = raw.KNOWN_WORKER_KINDS;
 
-export const setMachinePressureProbeOverride = raw.setMachinePressureProbeOverride;
+/** Short TTL so burst callers (fan-out spawn gates, automation ticks, MCP checks) share one ~100 ms sample. */
+export const DEFAULT_PRESSURE_CACHE_TTL_MS = 500;
+const MAX_CACHE_KEYS = 16;
+
+interface CachedReadingEntry {
+  reading: MachinePressureReading;
+  expiresAt: number;
+}
+
+const readingCache = new Map<string, CachedReadingEntry>();
+const inFlightMeasurements = new Map<string, Promise<MachinePressureReading>>();
+
+/** Clear cached pressure readings (called automatically when test overrides change). */
+export function clearMachinePressureProbeCache(): void {
+  readingCache.clear();
+  inFlightMeasurements.clear();
+}
+
+function canUsePressureCache(options?: MachinePressureProbeOptions): boolean {
+  if (!options) {
+    if (raw.getMachinePressureProbeOverride() !== null) return false;
+    const envOverride = process.env.ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE;
+    return !(typeof envOverride === 'string' && envOverride.trim().length > 0);
+  }
+  if (options.noCache === true) return false;
+  if (options.cacheTtlMs !== undefined && (!Number.isFinite(options.cacheTtlMs) || options.cacheTtlMs <= 0)) {
+    return false;
+  }
+  if (
+    options.measure !== undefined ||
+    options.testOverride !== undefined ||
+    options.freemem !== undefined ||
+    options.totalmem !== undefined ||
+    options.cpus !== undefined ||
+    options.sleep !== undefined ||
+    options.measureLag !== undefined ||
+    options.readCommit !== undefined ||
+    options.countLiveWorkers !== undefined ||
+    options.now !== undefined
+  ) {
+    return false;
+  }
+  if (raw.getMachinePressureProbeOverride() !== null) return false;
+  const env = options.env ?? process.env;
+  const envOverride = env?.ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE;
+  if (typeof envOverride === 'string' && envOverride.trim().length > 0) return false;
+  return true;
+}
+
+function buildMeasurementCacheKey(options?: MachinePressureProbeOptions): string {
+  const sampleMs = options?.sampleMs ?? DEFAULT_SAMPLE_MS;
+  const skipCpu = options?.skipCpu === true ? 1 : 0;
+  const skipLag = options?.skipLag === true ? 1 : 0;
+  const env = options?.env ?? process.env;
+  const dataRoot = options?.dataRoot ?? env?.ANTIFAN_DATA_ROOT ?? '';
+  const runsDir = options?.runsDir ?? env?.LEADER_RUNS_DIR ?? '';
+  const commitFile = options?.commitFile ?? '';
+  return `${sampleMs}|${skipCpu}|${skipLag}|${dataRoot}|${runsDir}|${commitFile}`;
+}
+
+export function setMachinePressureProbeOverride(
+  override:
+    | Partial<MachinePressureReading>
+    | ((opts: MachinePressureProbeOptions) => Promise<Partial<MachinePressureReading>> | Partial<MachinePressureReading>)
+    | null,
+): void {
+  clearMachinePressureProbeCache();
+  raw.setMachinePressureProbeOverride(override);
+}
+
 export const getMachinePressureProbeOverride = raw.getMachinePressureProbeOverride;
 export const readSpawnGateConfig = raw.readSpawnGateConfig;
-export const measureMachinePressure = raw.measureMachinePressure;
 export const evaluateMachinePressure = raw.evaluateMachinePressure;
-export const probeMachinePressure = raw.probeMachinePressure;
+
+export async function measureMachinePressure(options?: MachinePressureProbeOptions): Promise<MachinePressureReading> {
+  if (!canUsePressureCache(options)) {
+    return raw.measureMachinePressure(options);
+  }
+
+  const ttlMs = options?.cacheTtlMs ?? DEFAULT_PRESSURE_CACHE_TTL_MS;
+  const key = buildMeasurementCacheKey(options);
+  const now = Date.now();
+  const cached = readingCache.get(key);
+  if (cached && now < cached.expiresAt) {
+    return { ...cached.reading, durationMs: 0 };
+  }
+
+  const pending = inFlightMeasurements.get(key);
+  if (pending) {
+    const shared = await pending;
+    return { ...shared, durationMs: 0 };
+  }
+
+  const promise = raw.measureMachinePressure(options).then((reading) => {
+    if (readingCache.size >= MAX_CACHE_KEYS) {
+      readingCache.clear();
+    }
+    readingCache.set(key, { reading, expiresAt: Date.now() + ttlMs });
+    return reading;
+  });
+  inFlightMeasurements.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightMeasurements.get(key) === promise) {
+      inFlightMeasurements.delete(key);
+    }
+  }
+}
+
+export async function probeMachinePressure(options?: MachinePressureProbeOptions): Promise<MachinePressureVerdict> {
+  const config = options?.config ?? raw.readSpawnGateConfig(options);
+  const skipCpu =
+    options?.skipCpu === true
+      ? true
+      : options?.alwaysSampleCpu
+        ? false
+        : options?.measure === undefined && options?.cpus === undefined && config.maxCpuPct >= 100;
+  const reading = await measureMachinePressure({
+    ...options,
+    sampleMs: options?.sampleMs ?? config.sampleMs,
+    skipCpu,
+  });
+  return raw.evaluateMachinePressure(reading, config, {
+    inFlightReservedMb: options?.inFlightReservedMb ?? 0,
+    ignoreCommitAlarm: options?.ignoreCommitAlarm === true,
+  });
+}

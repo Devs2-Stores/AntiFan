@@ -11,6 +11,15 @@ import * as path from 'node:path';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_STALL_THRESHOLD_MS = 3_000;
+export const DEFAULT_RESUME_GRACE_MS = 5_000;
+export const DEFAULT_SLEEP_GAP_MULTIPLIER = 3;
+
+export interface SystemSleepGap {
+  startedAt: number;
+  detectedAt: number;
+  gapMs: number;
+  reason: 'suspended' | 'resume-grace' | 'post-sleep-gap';
+}
 
 export interface HangSample {
   rssMb: number;
@@ -33,25 +42,99 @@ export interface HangIncident {
 }
 
 /**
- * Turns tick timestamps into stall incidents. `note()` is called once per scheduled tick;
- * a gap above the threshold is reported once, and the next tick measures from the incident.
+ * Turns tick timestamps into stall incidents while separating system sleep/suspend gaps
+ * from genuine main-thread hangs. `note()` is called once per scheduled tick; a real stall
+ * above the threshold is reported once, and the next tick measures from the incident.
  */
 export class StallDetector {
   private readonly thresholdMs: number;
+  private readonly resumeGraceMs: number;
+  private readonly sleepGapMultiplier: number;
   private readonly now: () => number;
   private lastTickAt: number;
+  private suspended = false;
+  private resumeGraceUntil = -Infinity;
+  private awaitFirstPostSleepTick = false;
+  private lastSleepGap: SystemSleepGap | null = null;
 
-  constructor(options: { thresholdMs?: number; now?: () => number; startAt?: number } = {}) {
+  constructor(options: {
+    thresholdMs?: number;
+    resumeGraceMs?: number;
+    sleepGapMultiplier?: number;
+    now?: () => number;
+    startAt?: number;
+  } = {}) {
     this.thresholdMs = options.thresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
+    this.resumeGraceMs = Math.max(0, options.resumeGraceMs ?? DEFAULT_RESUME_GRACE_MS);
+    this.sleepGapMultiplier = Math.max(1, options.sleepGapMultiplier ?? DEFAULT_SLEEP_GAP_MULTIPLIER);
     this.now = options.now ?? Date.now;
     this.lastTickAt = options.startAt ?? this.now();
   }
 
+  notifySystemSuspend(atMs: number = this.now()): void {
+    this.suspended = true;
+    this.awaitFirstPostSleepTick = true;
+    this.lastTickAt = atMs;
+  }
+
+  notifySystemResume(atMs: number = this.now()): void {
+    this.suspended = false;
+    this.lastTickAt = atMs;
+    this.resumeGraceUntil = atMs + this.resumeGraceMs;
+    this.awaitFirstPostSleepTick = true;
+  }
+
+  isSystemSuspended(): boolean {
+    return this.suspended;
+  }
+
+  isInResumeGrace(atMs: number = this.now()): boolean {
+    return atMs <= this.resumeGraceUntil;
+  }
+
+  getLastSleepGap(): SystemSleepGap | null {
+    return this.lastSleepGap;
+  }
+
   /** `intervalMs` is the scheduled delay of the timer that just fired. */
   note(intervalMs: number, atMs: number = this.now()): HangIncident | null {
-    const gapMs = atMs - this.lastTickAt;
     const startedAt = this.lastTickAt;
+    const gapMs = atMs - startedAt;
     this.lastTickAt = atMs;
+    if (gapMs < 0) return null;
+
+    const sleepGapFloor = intervalMs * this.sleepGapMultiplier;
+
+    if (this.suspended) {
+      if (gapMs > sleepGapFloor) {
+        this.lastSleepGap = { startedAt, detectedAt: atMs, gapMs, reason: 'suspended' };
+        // The event loop resumed after a large suspend gap before `powerMonitor`'s
+        // `resume` event arrived (or if `resume` was dropped): exit suspended state
+        // and open the post-resume grace window so real hangs later are still caught.
+        this.suspended = false;
+        this.awaitFirstPostSleepTick = false;
+        this.resumeGraceUntil = Math.max(this.resumeGraceUntil, atMs + this.resumeGraceMs);
+      }
+      return null;
+    }
+
+    if (atMs <= this.resumeGraceUntil) {
+      if (gapMs > sleepGapFloor) {
+        this.lastSleepGap = { startedAt, detectedAt: atMs, gapMs, reason: 'resume-grace' };
+      } else {
+        this.awaitFirstPostSleepTick = false;
+      }
+      return null;
+    }
+
+    if (this.awaitFirstPostSleepTick) {
+      this.awaitFirstPostSleepTick = false;
+      if (gapMs > sleepGapFloor) {
+        this.lastSleepGap = { startedAt, detectedAt: atMs, gapMs, reason: 'post-sleep-gap' };
+        return null;
+      }
+    }
+
     const stalledMs = gapMs - intervalMs;
     if (stalledMs < this.thresholdMs) return null;
     return {
@@ -67,13 +150,20 @@ export class StallDetector {
   /** Test seam: the next `note()` measures from this moment. */
   reset(atMs: number = this.now()): void {
     this.lastTickAt = atMs;
+    this.suspended = false;
+    this.resumeGraceUntil = -Infinity;
+    this.awaitFirstPostSleepTick = false;
   }
 }
 
 export interface HangWatchdogOptions {
   intervalMs?: number;
   thresholdMs?: number;
+  resumeGraceMs?: number;
+  sleepGapMultiplier?: number;
   onIncident: (incident: HangIncident) => void;
+  /** Optional observer notified whenever a sleep/suspend gap is suppressed instead of logged as a hang. */
+  onSleepGap?: (gap: SystemSleepGap) => void;
   /** Reads the process counters at detection time; failures must not break the timer. */
   sample?: () => HangSample | null;
   now?: () => number;
@@ -89,12 +179,15 @@ export class HangWatchdog {
   private readonly detector: StallDetector;
   private handle: NodeJS.Timeout | null = null;
   private incidentCount = 0;
+  private sleepGapCount = 0;
 
   constructor(options: HangWatchdogOptions) {
     this.options = options;
     this.intervalMs = options.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
     this.detector = new StallDetector({
       thresholdMs: options.thresholdMs ?? DEFAULT_STALL_THRESHOLD_MS,
+      ...(options.resumeGraceMs === undefined ? {} : { resumeGraceMs: options.resumeGraceMs }),
+      ...(options.sleepGapMultiplier === undefined ? {} : { sleepGapMultiplier: options.sleepGapMultiplier }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
   }
@@ -112,13 +205,33 @@ export class HangWatchdog {
     this.handle = null;
   }
 
+  notifySystemSuspend(atMs?: number): void {
+    this.detector.notifySystemSuspend(atMs);
+  }
+
+  notifySystemResume(atMs?: number): void {
+    this.detector.notifySystemResume(atMs);
+  }
+
   get incidents(): number {
     return this.incidentCount;
   }
 
+  get sleepGaps(): number {
+    return this.sleepGapCount;
+  }
+
   private tick(): void {
     const at = this.options.now?.() ?? Date.now();
+    const prevGap = this.detector.getLastSleepGap();
     const incident = this.detector.note(this.intervalMs, at);
+    const nextGap = this.detector.getLastSleepGap();
+    if (nextGap && nextGap !== prevGap) {
+      this.sleepGapCount += 1;
+      try {
+        this.options.onSleepGap?.(nextGap);
+      } catch {}
+    }
     if (!incident) return;
     this.incidentCount += 1;
     let sample: HangSample | null = null;

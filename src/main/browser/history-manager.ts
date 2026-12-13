@@ -1,7 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import * as cp from 'child_process';
 import { EventEmitter } from 'events';
 import { performance } from 'node:perf_hooks';
 import { StorageLocations } from '../config/storage-locations';
@@ -344,77 +343,74 @@ export class HistoryManager extends EventEmitter {
 
   public async importChromeHistory(profileId = 'Default'): Promise<number> {
     const historySrc = path.join(this.chromeUserDataPath, profileId, 'History');
-    if (!fs.existsSync(historySrc)) return 0;
+    try {
+      await fs.promises.access(historySrc);
+    } catch {
+      return 0;
+    }
 
     const tempDir = path.join(os.tmpdir(), CHROME_HISTORY_TEMP_PREFIX + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
-    fs.mkdirSync(tempDir, { recursive: true });
+    await fs.promises.mkdir(tempDir, { recursive: true });
     const tempDb = path.join(tempDir, 'History.db');
 
     let count = 0;
     try {
       // Safe copy to avoid locking issues with running Chrome
       try {
-        fs.copyFileSync(historySrc, tempDb);
+        await fs.promises.copyFile(historySrc, tempDb);
       } catch {
         return 0;
       }
 
-      if (!fs.existsSync(tempDb) || fs.statSync(tempDb).size < 1024) return 0;
+      const stat = await fs.promises.stat(tempDb).catch(() => null);
+      if (!stat || stat.size < 1024) return 0;
 
-      const pyScript = `import sqlite3, json, sys
-try:
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8')
-    conn = sqlite3.connect(sys.argv[1])
-    cursor = conn.cursor()
-    cursor.execute("SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 5000")
-    rows = cursor.fetchall()
-    res = []
-    for r in rows:
-        url, title, visits, last_time = r[0], r[1], r[2], r[3]
-        if url and (url.startswith('http://') or url.startswith('https://')):
-            unix_ms = (last_time // 1000) - 11644473600000 if last_time else 0
-            res.append({'url': url, 'title': title or '', 'visitCount': visits or 1, 'lastVisitTime': max(0, unix_ms)})
-    print(json.dumps(res, ensure_ascii=False))
-    conn.close()
-except Exception as e:
-    print("[]")
-`;
-      const pyPath = path.join(tempDir, 'extract_hist.py');
-      fs.writeFileSync(pyPath, pyScript, 'utf8');
+      const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+      let db: InstanceType<typeof DatabaseSync> | null = null;
+      let rows: Array<{ url?: unknown; title?: unknown; visit_count?: unknown; last_visit_ms?: unknown }> = [];
+      try {
+        db = new DatabaseSync(tempDb, { readOnly: true });
+        rows = db
+          .prepare(
+            `SELECT url, title, visit_count,
+                    CASE WHEN last_visit_time > 0 THEN (last_visit_time / 1000) - 11644473600000 ELSE 0 END AS last_visit_ms
+             FROM urls
+             WHERE url LIKE 'http://%' OR url LIKE 'https://%'
+             ORDER BY last_visit_time DESC
+             LIMIT 5000`
+          )
+          .all() as Array<{ url?: unknown; title?: unknown; visit_count?: unknown; last_visit_ms?: unknown }>;
+      } finally {
+        if (db) {
+          try { db.close(); } catch {}
+        }
+      }
 
-      const rawJson = await new Promise<string>((resolve, reject) => {
-        cp.execFile(
-          'python',
-          [pyPath, tempDb],
-          { encoding: 'utf8', maxBuffer: 50 * 1024 * 1024, timeout: 8000 },
-          (err, stdout) => {
-            if (err) {
-              reject(err);
-            } else {
-              resolve(typeof stdout === 'string' ? stdout : (stdout as unknown as Buffer).toString());
-            }
-          }
-        );
-      });
-      const records: Array<{ url: string; title: string; visitCount: number; lastVisitTime: number }> = JSON.parse(rawJson);
-      for (const r of records) {
-        if (!r.url) continue;
+      for (const row of rows) {
+        const url = typeof row.url === 'string' ? row.url : '';
+        if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) continue;
+        const title = typeof row.title === 'string' ? row.title : '';
+        const visitCount = typeof row.visit_count === 'number' && Number.isFinite(row.visit_count) && row.visit_count > 0
+          ? row.visit_count
+          : 1;
+        const lastVisitMs = typeof row.last_visit_ms === 'number' && Number.isFinite(row.last_visit_ms)
+          ? Math.max(0, row.last_visit_ms)
+          : 0;
         try {
-          const domain = new URL(r.url).hostname;
-          const existing = this.historyMap.get(r.url);
+          const domain = new URL(url).hostname;
+          const existing = this.historyMap.get(url);
           if (existing) {
-            existing.visitCount = Math.max(existing.visitCount, r.visitCount);
-            existing.lastVisitTime = Math.max(existing.lastVisitTime, r.lastVisitTime);
-            if (r.title && (!existing.title || existing.title === domain)) {
-              existing.title = r.title;
+            existing.visitCount = Math.max(existing.visitCount, visitCount);
+            existing.lastVisitTime = Math.max(existing.lastVisitTime, lastVisitMs);
+            if (title && (!existing.title || existing.title === domain)) {
+              existing.title = title;
             }
           } else {
-            this.historyMap.set(r.url, {
-              url: r.url,
-              title: r.title || domain,
-              visitCount: r.visitCount || 1,
-              lastVisitTime: r.lastVisitTime || Date.now(),
+            this.historyMap.set(url, {
+              url,
+              title: title || domain,
+              visitCount,
+              lastVisitTime: lastVisitMs || Date.now(),
               domain,
             });
             count++;

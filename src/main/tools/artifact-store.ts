@@ -68,6 +68,8 @@ export interface ArtifactStoreOptions {
   retentionOptions?: RetentionSweepOptions;
   retentionSweepIntervalMs?: number;
   retentionSweepCooldownMs?: number;
+  /** Skip synchronous disk scan in constructor; rehydrate on ensureRehydrated() or first access. */
+  deferRehydrate?: boolean;
 }
 export interface ArtifactStoreStats {
   artifactCount: number;
@@ -94,23 +96,41 @@ export class ArtifactStore {
   private lastAutoSweepAt = 0;
   private autoSweepScheduled = false;
   private retentionTimer: NodeJS.Timeout | null = null;
+  private rehydrated = false;
+  private retentionCleanerArmed = false;
   private disposed = false;
 
   constructor(private readonly options: ArtifactStoreOptions) {
     this.maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
     this.maxRunBytes = options.maxRunBytes ?? 256 * 1024 * 1024;
+    if (!options.deferRehydrate) {
+      this.ensureRehydrated();
+    }
+  }
+
+  public isRehydrated(): boolean {
+    return this.rehydrated;
+  }
+
+  public ensureRehydrated(): void {
+    if (this.rehydrated) return;
+    this.rehydrated = true;
     this.rehydrateIndex();
-    if (options.enableRetentionCleaner) {
-      Promise.resolve().then(() => {
+    this.armRetentionCleaner();
+  }
+
+  private armRetentionCleaner(): void {
+    if (this.retentionCleanerArmed || this.disposed || !this.options.enableRetentionCleaner) return;
+    this.retentionCleanerArmed = true;
+    Promise.resolve().then(() => {
+      if (!this.disposed) this.sweepRetention();
+    }).catch(() => {});
+    const intervalMs = this.options.retentionSweepIntervalMs ?? this.DEFAULT_RETENTION_SWEEP_INTERVAL_MS;
+    if (intervalMs > 0) {
+      this.retentionTimer = setInterval(() => {
         if (!this.disposed) this.sweepRetention();
-      }).catch(() => {});
-      const intervalMs = options.retentionSweepIntervalMs ?? this.DEFAULT_RETENTION_SWEEP_INTERVAL_MS;
-      if (intervalMs > 0) {
-        this.retentionTimer = setInterval(() => {
-          if (!this.disposed) this.sweepRetention();
-        }, intervalMs);
-        this.retentionTimer.unref?.();
-      }
+      }, intervalMs);
+      this.retentionTimer.unref?.();
     }
   }
 
@@ -383,6 +403,7 @@ export class ArtifactStore {
    * malformed input throws INVALID_ARGUMENT.
    */
   preflight(input: ArtifactPreflightInput): ArtifactPreflightResult {
+    this.ensureRehydrated();
     const runId = this.assertValidRunId(input?.runId);
     const artifactBytes = this.requireByteCount(input?.artifactBytes, 'artifactBytes');
     const aggregateBytes = input?.aggregateBytes === undefined ? 0 : this.requireByteCount(input.aggregateBytes, 'aggregateBytes');
@@ -503,6 +524,7 @@ export class ArtifactStore {
   }
 
   stage(input: ArtifactStageInput): ArtifactRef {
+    this.ensureRehydrated();
     const { runId, overflowMode, lease } = this.validateStageInput(input);
     const stageStartMs = performance.now();
     const raw = Buffer.isBuffer(input.data) ? input.data : Buffer.from(input.data, 'utf8');
@@ -597,6 +619,7 @@ export class ArtifactStore {
   }
 
   private async stageAsyncTurn(input: ArtifactStageInput): Promise<ArtifactRef> {
+    this.ensureRehydrated();
     const { runId, overflowMode, lease } = this.validateStageInput(input);
     const stageStartMs = performance.now();
     const raw = Buffer.isBuffer(input.data) ? input.data : Buffer.from(input.data, 'utf8');
@@ -666,6 +689,7 @@ export class ArtifactStore {
   }
 
   get(id: string): ArtifactRef | undefined {
+    this.ensureRehydrated();
     return this.artifacts.get(id);
   }
 
@@ -673,6 +697,7 @@ export class ArtifactStore {
     id: string,
     context?: CapabilityRequestContext | AuthenticatedCapabilityContext
   ): { ref: ArtifactRef; data: Buffer } {
+    this.ensureRehydrated();
     const ref = this.artifacts.get(id);
     if (!ref) throw new CapabilityError('INVALID_ARGUMENT', `Artifact ${id} not found in store`);
 
@@ -779,6 +804,7 @@ export class ArtifactStore {
     id: string,
     context?: CapabilityRequestContext | AuthenticatedCapabilityContext
   ): ArtifactRef {
+    this.ensureRehydrated();
     const ref = this.artifacts.get(id);
     if (!ref) throw new CapabilityError('INVALID_ARGUMENT', `Artifact ${id} not found in store`);
     if (context) {
@@ -798,6 +824,7 @@ export class ArtifactStore {
     return ref;
   }
   public getStats(): ArtifactStoreStats {
+    this.ensureRehydrated();
     let storedBytes = 0;
     for (const bytes of this.runBytes.values()) storedBytes += bytes;
     let hotCacheBytes = 0;
@@ -813,6 +840,7 @@ export class ArtifactStore {
 
 
   sweepRetention(options?: RetentionSweepOptions): RetentionSweepResult {
+    this.ensureRehydrated();
     // `permanent` artifacts are exempt from the age/budget sweep: report.generate is the only
     // capability declared permanent, and it stages through this store. Index entries written before
     // the policy was recorded carry no `retentionPolicy`, so a `kind: 'report'` artifact with an

@@ -17,6 +17,8 @@ export interface EventStoreOptions {
   maxFileBytes?: number;
   maxArchives?: number;
   fsSeam?: EventStoreFs;
+  /** When true, append() writes synchronously via appendFileSync instead of the async buffered queue. */
+  sync?: boolean;
 }
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -36,6 +38,7 @@ interface EventStoreFs {
 export class EventStore {
   private readonly fs: EventStoreFs;
   private readonly usingRealFs: boolean;
+  private readonly syncMode: boolean;
   private readonly maxEventBytes: number;
   private readonly maxFileBytes: number;
   private readonly maxArchives: number;
@@ -44,10 +47,16 @@ export class EventStore {
   private approxFileBytes = 0;
   private nextRotateAtBytes = 0;
   private nextSequence = 1;
+  private pendingLines: string[] = [];
+  private readonly inFlightBatches = new Set<string[]>();
+  private drainScheduled = false;
+  private writeChain: Promise<void> = Promise.resolve();
+  private asyncWriteActive = false;
 
   constructor(private readonly options: EventStoreOptions) {
     this.fs = options.fsSeam || fs;
     this.usingRealFs = !options.fsSeam;
+    this.syncMode = options.sync === true || !this.usingRealFs;
     this.maxEventBytes = options.maxEventBytes ?? 1024 * 1024;
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     this.maxArchives = options.maxArchives ?? DEFAULT_MAX_ARCHIVES;
@@ -194,25 +203,104 @@ export class EventStore {
     return this.fs.readFileSync(this.options.filePath, 'utf8').split(/\r?\n/).filter(Boolean);
   }
 
-  append<T>(event: Omit<ControlPlaneEvent<T>, 'formatVersion' | 'id' | 'sequence'>): ControlPlaneEvent<T> {
+  append<T>(event: Omit<ControlPlaneEvent<T>, 'formatVersion' | 'id' | 'sequence'>, callOptions?: { sync?: boolean }): ControlPlaneEvent<T> {
     const record: ControlPlaneEvent<T> = { ...event, formatVersion: SESSION_FORMAT_VERSION, id: makeControlPlaneId('event'), sequence: this.nextSequence++ };
     const line = JSON.stringify(record);
     const lineBytes = Buffer.byteLength(line, 'utf8');
     if (lineBytes > this.maxEventBytes) throw new Error(`Event exceeds ${this.maxEventBytes} byte limit`);
-    this.fs.appendFileSync(this.options.filePath, `${line}\n`, 'utf8');
-    this.approxFileBytes += lineBytes + 1;
-    if (this.usingRealFs && this.maxFileBytes > 0 && this.approxFileBytes > this.nextRotateAtBytes) {
-      this.rotateKeepingInFlight();
+    const entry = `${line}\n`;
+
+    if (this.syncMode || (callOptions?.sync === true && !this.asyncWriteActive)) {
+      const prefix = this.pendingLines.length > 0 ? this.pendingLines.join('') : '';
+      this.pendingLines = [];
+      this.drainScheduled = false;
+      const chunk = prefix + entry;
+      this.fs.appendFileSync(this.options.filePath, chunk, 'utf8');
+      this.approxFileBytes += Buffer.byteLength(chunk, 'utf8');
+      if (this.usingRealFs && this.maxFileBytes > 0 && this.approxFileBytes > this.nextRotateAtBytes) {
+        this.enqueueRotation();
+      }
+      return record;
     }
+
+    this.pendingLines.push(entry);
+    this.scheduleDrain();
     return record;
   }
 
-  private rotateKeepingInFlight(): void {
+  private scheduleDrain(): void {
+    if (this.drainScheduled) return;
+    this.drainScheduled = true;
+    queueMicrotask(() => {
+      if (!this.drainScheduled) return;
+      this.drainScheduled = false;
+      this.enqueueDrain();
+    });
+  }
+
+  private enqueueDrain(): Promise<void> {
+    if (this.pendingLines.length === 0) return this.writeChain;
+    const batchLines = this.pendingLines;
+    this.pendingLines = [];
+    const payload = batchLines.join('');
+    const payloadBytes = Buffer.byteLength(payload, 'utf8');
+    this.inFlightBatches.add(batchLines);
+    const next = this.writeChain.then(async () => {
+      this.asyncWriteActive = true;
+      try {
+        await fs.promises.appendFile(this.options.filePath, payload, 'utf8');
+        this.approxFileBytes += payloadBytes;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'ENOENT') {
+          console.warn('[EventStore] Non-fatal async append error:', err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        this.inFlightBatches.delete(batchLines);
+        this.asyncWriteActive = false;
+      }
+      if (this.usingRealFs && this.maxFileBytes > 0 && this.approxFileBytes > this.nextRotateAtBytes) {
+        await this.rotateKeepingInFlightAsync();
+      }
+    });
+    this.writeChain = next.catch(() => {});
+    return this.writeChain;
+  }
+
+  private enqueueRotation(): Promise<void> {
+    const next = this.writeChain.then(async () => {
+      if (this.usingRealFs && this.maxFileBytes > 0 && this.approxFileBytes > this.nextRotateAtBytes) {
+        await this.rotateKeepingInFlightAsync();
+      }
+    });
+    this.writeChain = next.catch(() => {});
+    return this.writeChain;
+  }
+
+  /**
+   * Wait until every buffered append and any triggered log rotation have settled durably on disk.
+   */
+  async flush(): Promise<void> {
+    while (this.pendingLines.length > 0 || this.drainScheduled) {
+      this.drainScheduled = false;
+      await this.enqueueDrain();
+    }
+    await this.writeChain;
+  }
+
+  async close(): Promise<void> {
+    await this.flush();
+  }
+
+  private async rotateKeepingInFlightAsync(): Promise<void> {
     let tempPath: string | null = null;
     const bak1 = `${this.options.filePath}.bak.1`;
     let movedMainToBak1 = false;
+    this.asyncWriteActive = true;
     try {
-      const allEvents = this.replay();
+      const raw = await fs.promises.readFile(this.options.filePath, 'utf8');
+      const lines = raw.split(/\r?\n/).filter(Boolean);
+      const allEvents = this.parseEventsFromLines(lines, false);
       const activeRuns = new Set<string>();
       for (const evt of allEvents) {
         const runId = evt.runId ?? (evt.payload as { runId?: unknown } | undefined)?.runId;
@@ -243,41 +331,75 @@ export class EventStore {
       const keptEvents = [...keptBySeq.values()].sort((a, b) => a.sequence - b.sequence);
       const serialized = [JSON.stringify(this.persistedHeader), ...keptEvents.map((e) => JSON.stringify(e))].join('\n') + '\n';
       tempPath = `${this.options.filePath}.rot-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-      fs.writeFileSync(tempPath, serialized, 'utf8');
+      await fs.promises.writeFile(tempPath, serialized, 'utf8');
 
       if (this.maxArchives > 0) {
         const oldest = `${this.options.filePath}.bak.${this.maxArchives}`;
-        if (fs.existsSync(oldest)) fs.unlinkSync(oldest);
+        await fs.promises.unlink(oldest).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
         for (let idx = this.maxArchives - 1; idx >= 1; idx--) {
           const src = `${this.options.filePath}.bak.${idx}`;
           const dst = `${this.options.filePath}.bak.${idx + 1}`;
-          if (fs.existsSync(src)) fs.renameSync(src, dst);
+          await fs.promises.rename(src, dst).catch((err: NodeJS.ErrnoException) => {
+            if (err?.code !== 'ENOENT') throw err;
+          });
         }
-        fs.renameSync(this.options.filePath, bak1);
+        await fs.promises.rename(this.options.filePath, bak1);
         movedMainToBak1 = true;
       }
-      fs.renameSync(tempPath, this.options.filePath);
+      await fs.promises.rename(tempPath, this.options.filePath);
       movedMainToBak1 = false;
       tempPath = null;
       this.approxFileBytes = Buffer.byteLength(serialized, 'utf8');
       this.nextRotateAtBytes = Math.max(this.maxFileBytes, Math.round(this.approxFileBytes * 1.5));
     } catch (err) {
-      if (movedMainToBak1 && !fs.existsSync(this.options.filePath) && fs.existsSync(bak1)) {
-        try { fs.renameSync(bak1, this.options.filePath); } catch {}
+      if (movedMainToBak1) {
+        const mainExists = await fs.promises.access(this.options.filePath).then(() => true, () => false);
+        const bak1Exists = await fs.promises.access(bak1).then(() => true, () => false);
+        if (!mainExists && bak1Exists) {
+          try { await fs.promises.rename(bak1, this.options.filePath); } catch {}
+        }
       }
       if (tempPath) {
-        try { fs.unlinkSync(tempPath); } catch {}
+        try { await fs.promises.unlink(tempPath); } catch {}
       }
       this.nextRotateAtBytes = Math.max(this.maxFileBytes, Math.round(this.approxFileBytes * 1.5));
       console.warn('[EventStore] Non-fatal rotation skip:', err instanceof Error ? err.message : String(err));
+    } finally {
+      this.asyncWriteActive = false;
     }
   }
 
   replay(): ControlPlaneEvent[] {
-    return this.replayFromLines(this.readLines());
+    const persisted = this.replayFromLines(this.readLines());
+    if (!this.usingRealFs || (this.inFlightBatches.size === 0 && this.pendingLines.length === 0)) {
+      return persisted;
+    }
+    const bySeq = new Map<number, ControlPlaneEvent>();
+    for (const evt of persisted) bySeq.set(evt.sequence, evt);
+    const mergeBatch = (lines: string[]) => {
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        try {
+          const evt = JSON.parse(trimmed) as ControlPlaneEvent;
+          if (evt.formatVersion === SESSION_FORMAT_VERSION && typeof evt.sequence === 'number' && typeof evt.type === 'string') {
+            bySeq.set(evt.sequence, evt);
+          }
+        } catch {}
+      }
+    };
+    for (const batch of this.inFlightBatches) mergeBatch(batch);
+    mergeBatch(this.pendingLines);
+    return [...bySeq.values()].sort((a, b) => a.sequence - b.sequence);
   }
 
   private replayFromLines(linesInput: string[]): ControlPlaneEvent[] {
+    return this.parseEventsFromLines(linesInput, true);
+  }
+
+  private parseEventsFromLines(linesInput: string[], repairTornTailOnDisk: boolean): ControlPlaneEvent[] {
     const lines = [...linesInput];
     const header = lines.shift();
     if (!header) throw new Error('Event store header is missing');
@@ -293,8 +415,10 @@ export class EventStore {
         validLineCount = index + 1;
       } catch (error) {
         if (index === lines.length - 1) {
-          const repaired = [header, ...lines.slice(0, validLineCount)].join('\n') + '\n';
-          this.fs.writeFileSync(this.options.filePath, repaired, 'utf8');
+          if (repairTornTailOnDisk) {
+            const repaired = [header, ...lines.slice(0, validLineCount)].join('\n') + '\n';
+            this.fs.writeFileSync(this.options.filePath, repaired, 'utf8');
+          }
           break;
         }
         throw new Error(`Event store contains corrupt data: ${error instanceof Error ? error.message : String(error)}`);

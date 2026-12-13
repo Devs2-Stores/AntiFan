@@ -17,6 +17,29 @@ export const RUN_CONTROL_EXPIRED_MARGIN_MS = 60 * 60 * 1000; // 1 hour
 export const RUN_CHANGES_MAX_FILES = 24;
 // A failed removal of an orphaned control dir is retried at most this often.
 export const RUN_CONTROL_PRUNE_RETRY_MS = 60_000;
+export const WORKSPACE_ROOT_CACHE_MAX_ENTRIES = 256;
+export const CHANGES_CACHE_MAX_ENTRIES = 128;
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const value = map.get(key);
+  if (value !== undefined) {
+    map.delete(key);
+    map.set(key, value);
+  }
+  return value;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 type RunChanges = { files: string[]; fileCount: number };
 
@@ -79,6 +102,8 @@ export interface RunStateServiceOptions {
   watch?: boolean;
   isManagerSender?: (senderId?: string | number) => boolean;
   isSessionVisibleToWindow?: (sessionId: string, senderId?: string | number) => boolean;
+  workspaceRootCacheMax?: number;
+  changesCacheMax?: number;
 }
 
 export function safeFileSegment(value: string): string {
@@ -190,6 +215,8 @@ export class RunStateService extends EventEmitter {
   private readonly clock: () => number;
   private readonly sweepMs: number;
   private readonly staleMs: number;
+  private readonly workspaceRootCacheMax: number;
+  private readonly changesCacheMax: number;
   private started = false;
   private watcher?: fs.FSWatcher;
   private sweepTimer?: NodeJS.Timeout;
@@ -225,6 +252,8 @@ export class RunStateService extends EventEmitter {
     this.clock = options.clock ?? (() => Date.now());
     this.sweepMs = options.sweepMs ?? RUN_SWEEP_MS;
     this.staleMs = options.staleMs ?? RUN_STALE_MS;
+    this.workspaceRootCacheMax = Math.max(1, Math.floor(options.workspaceRootCacheMax ?? WORKSPACE_ROOT_CACHE_MAX_ENTRIES));
+    this.changesCacheMax = Math.max(1, Math.floor(options.changesCacheMax ?? CHANGES_CACHE_MAX_ENTRIES));
 
     try {
       if (!fs.existsSync(this.runsDir)) {
@@ -616,7 +645,7 @@ export class RunStateService extends EventEmitter {
       const key = `${cwd}\0${ompSessionId}`;
       liveKeys?.add(key);
       const stamp = `${logPath}:${stat.mtimeMs}:${stat.size}`;
-      const cached = this.changesCache.get(key);
+      const cached = lruGet(this.changesCache, key);
       if (cached && cached.stamp === stamp && cached.runSeq === runSeq) return cached.result;
 
       const content = fs.readFileSync(logPath, 'utf8');
@@ -643,7 +672,7 @@ export class RunStateService extends EventEmitter {
         files: uniqueFiles.slice(0, RUN_CHANGES_MAX_FILES),
         fileCount: uniqueFiles.length,
       };
-      this.changesCache.set(key, { stamp, runSeq, result });
+      lruSet(this.changesCache, key, { stamp, runSeq, result }, this.changesCacheMax);
       return result;
     } catch {
       return undefined;
@@ -652,7 +681,7 @@ export class RunStateService extends EventEmitter {
 
   private findWorkspaceRoot(cwd: string): string | null {
     const resolved = path.resolve(cwd);
-    const cachedRoot = this.workspaceRootCache.get(resolved);
+    const cachedRoot = lruGet(this.workspaceRootCache, resolved);
     if (cachedRoot !== undefined) return cachedRoot;
     try {
       let current = resolved;
@@ -660,7 +689,7 @@ export class RunStateService extends EventEmitter {
         const candidate = path.join(current, '.antifan');
         try {
           if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-            this.workspaceRootCache.set(resolved, current);
+            lruSet(this.workspaceRootCache, resolved, current, this.workspaceRootCacheMax);
             return current;
           }
         } catch {}
