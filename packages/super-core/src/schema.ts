@@ -168,6 +168,7 @@ WHERE namespace IS NULL;
 `;
 
 export const DDL = `
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
@@ -307,6 +308,7 @@ CREATE TABLE IF NOT EXISTS candidates (
   createdAt TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(status);
+CREATE INDEX IF NOT EXISTS idx_candidates_status_created ON candidates(status, createdAt);
 
 CREATE TABLE IF NOT EXISTS adjudications (
   id TEXT PRIMARY KEY,
@@ -628,6 +630,7 @@ CREATE INDEX IF NOT EXISTS idx_decisions_namespace ON decisions(namespace);
 CREATE INDEX IF NOT EXISTS idx_packs_task ON packs(task);
 CREATE INDEX IF NOT EXISTS idx_conflicts_state_platform ON conflicts(state, platform);
 CREATE INDEX IF NOT EXISTS idx_claims_authority ON claims(authority);
+CREATE INDEX IF NOT EXISTS idx_candidates_status_created ON candidates(status, createdAt);
 `;
 
 export const MIGRATIONS: Array<{ from: number; to: number; sql: string }> = [

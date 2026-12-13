@@ -57,9 +57,19 @@ export const RETRIEVAL_STOPWORDS: ReadonlySet<string> = new Set([
   'will', 'with', 'would', 'yeah', 'yes', 'yet', 'you', 'your', 'yours',
 ]);
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const ASCII_WORD_RE = /[a-z0-9_]+/g;
+
 /** Lowercase, diacritic-free form. Matches what FTS5 unicode61 indexes. */
 export const foldTerm = (s: string): string =>
-  s.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+  NON_ASCII_RE.test(s)
+    ? s.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase()
+    : s.toLowerCase();
+
+function extractWords(text: string): string[] | null {
+  if (!NON_ASCII_RE.test(text)) return text.toLowerCase().match(ASCII_WORD_RE);
+  return text.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase().match(WORD_RE);
+}
 
 /** Bracketed attachment/annotation markers carry no words a claim can match. */
 const MARKER_RE = /\[[^\]]*\]/g;
@@ -122,16 +132,41 @@ export function ftsExpression(terms: string[], join: 'AND' | 'OR'): string {
  * and `thoi` inside `thời`, so a claim that shared no word with the request
  * still counted as covered and cleared the relevance floor.
  */
-export function contentCoverage(statement: unknown, terms: string[]): number {
-  if (typeof statement !== 'string' || terms.length === 0) return 0;
-  const hay = foldTerm(statement).match(WORD_RE) ?? [];
+export type CompiledCoverageTerms = string[][];
+
+/** Pre-splits and folds retrieval terms once so multi-row scoring avoids redundant NFD/regex work. */
+export function compileCoverageTerms(terms: string[]): CompiledCoverageTerms {
+  const compiled: string[][] = [];
+  for (let i = 0; i < terms.length; i++) {
+    const parts = extractWords(terms[i]);
+    if (parts && parts.length) compiled.push(parts);
+  }
+  return compiled;
+}
+
+export function contentCoverageCompiled(statement: unknown, compiled: CompiledCoverageTerms): number {
+  if (typeof statement !== 'string' || compiled.length === 0) return 0;
+  const hay = extractWords(statement);
+  if (!hay || hay.length === 0) return 0;
   let hit = 0;
-  for (const term of terms) {
-    // A term can hold several words (`AntiFan/Core/Hook/Leader` is one
-    // whitespace token but four), and the claim covers it only when every word
-    // is present.
-    const parts = foldTerm(term).match(WORD_RE) ?? [];
-    if (parts.length && parts.every((part) => hay.some((token) => token === part || token.startsWith(part)))) hit += 1;
+  for (let i = 0; i < compiled.length; i++) {
+    const parts = compiled[i];
+    let allMatch = true;
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      let matched = false;
+      for (let k = 0; k < hay.length; k++) {
+        const token = hay[k];
+        if (token === part || token.startsWith(part)) { matched = true; break; }
+      }
+      if (!matched) { allMatch = false; break; }
+    }
+    if (allMatch) hit += 1;
   }
   return hit;
+}
+
+export function contentCoverage(statement: unknown, terms: string[]): number {
+  if (typeof statement !== 'string' || terms.length === 0) return 0;
+  return contentCoverageCompiled(statement, compileCoverageTerms(terms));
 }

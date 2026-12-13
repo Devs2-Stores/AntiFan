@@ -2405,3 +2405,221 @@ test('session summaries upsert per (session, segment), redact secrets, and lastS
   assert.throws(() => core.upsertSessionSummary({ sessionId: '' }), /sessionId/);
   core.close();
 });
+
+test('SQLite PRAGMAs are active on default, lightweight, and readOnly opens', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-pragmas-'));
+  const dbPath = path.join(dir, 'core.db');
+  const core = openCore(dbPath);
+  try {
+    const db = rawDb(core);
+    assert.equal(pragmaInt(db, 'synchronous'), 1, 'synchronous = NORMAL (1)');
+    assert.equal(pragmaInt(db, 'cache_size'), -16384, 'cache_size = -16384 (16 MiB cap)');
+    assert.equal(pragmaInt(db, 'temp_store'), 1, 'temp_store = FILE (1)');
+    const tempCache = db.prepare('PRAGMA temp.cache_size').get() as { cache_size?: number } | undefined;
+    assert.equal(Number(tempCache?.cache_size), -2048, 'temp.cache_size = -2048 (2 MiB cap)');
+    assert.equal(pragmaInt(db, 'auto_vacuum'), 2, 'auto_vacuum = INCREMENTAL (2) on fresh store');
+    assert.equal(pragmaInt(db, 'foreign_keys'), 1, 'foreign_keys = ON');
+    const busyTimeout = db.prepare('PRAGMA busy_timeout').get() as { timeout?: number } | undefined;
+    assert.equal(Number(busyTimeout?.timeout), 5000, 'busy_timeout = 5000');
+  } finally {
+    core.close();
+  }
+
+  const light = openCore(dbPath, { lightweight: true });
+  try {
+    assert.equal(pragmaInt(rawDb(light), 'cache_size'), -4096, 'lightweight mode caps cache at 4 MiB');
+    assert.equal(pragmaInt(rawDb(light), 'synchronous'), 1);
+  } finally {
+    light.close();
+  }
+
+  const ro = openCore(dbPath, { readOnly: true });
+  try {
+    assert.equal(pragmaInt(rawDb(ro), 'cache_size'), -4096, 'readOnly mode caps cache at 4 MiB');
+    assert.equal(pragmaInt(rawDb(ro), 'foreign_keys'), 1);
+    assert.equal(ro.stats().claims, 0);
+  } finally {
+    ro.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stmtCache caches static statements, bypasses dynamic excludeSourceDirs, and clears on close()', () => {
+  const dir = fixtureReports();
+  const dbPath = path.join(dir, 'core.db');
+  const core = openCore(dbPath);
+  const cache = (core as unknown as { stmtCache: Map<string, unknown> }).stmtCache;
+  try {
+    core.importScout(dir);
+    core.query({ text: 'settings', platform: 'haravan', limit: 10 });
+    core.contextPack({ task: 'settings schema', platform: 'haravan', limit: 10, diagnostics: true });
+    core.searchIndex({ text: 'settings', limit: 10 });
+    core.stats();
+    const sizeAfterWarm = cache.size;
+    assert.ok(sizeAfterWarm > 0, 'stmtCache holds prepared statements after warm queries');
+
+    const warmPrepares = countPrepares(core, () => {
+      core.query({ text: 'settings', platform: 'haravan', limit: 10 });
+      core.contextPack({ task: 'settings schema', platform: 'haravan', limit: 10, diagnostics: true });
+      core.searchIndex({ text: 'settings', limit: 10 });
+      core.stats();
+    });
+    assert.equal(warmPrepares, 0, 'warm static queries reuse cached statements with 0 db.prepare calls');
+
+    core.query({ text: 'settings', platform: 'haravan', excludeSourceDirs: ['scratch', 'tmp1'] });
+    core.query({ text: 'settings', platform: 'haravan', excludeSourceDirs: ['scratch', 'tmp1', 'tmp2'] });
+    assert.equal(cache.size, sizeAfterWarm, 'dynamic excludeSourceDirs SQL is not leaked into stmtCache');
+  } finally {
+    core.close();
+  }
+  assert.equal(cache.size, 0, 'close() clears stmtCache');
+  assert.equal((core as unknown as { maintenanceTimer: unknown }).maintenanceTimer, null, 'close() clears maintenanceTimer');
+  // Calling close() twice must be a safe no-op.
+  core.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('batched attachEvidence preserves exact rowid order, INLINE_EVIDENCE_ANCHORS cap, and true evidenceCount', () => {
+  const core = freshCore();
+  const db = rawDb(core);
+  try {
+    const counts = [0, 1, 3, 5, 12];
+    const expectedAnchors: Record<string, string[]> = {};
+    for (let i = 0; i < counts.length; i++) {
+      const cid = `ev-claim-${i}`;
+      addClaim(core, cid, `batched evidence anchor ordering rule item ${i}`);
+      expectedAnchors[cid] = [];
+    }
+    // Insert anchors interleaved across claims so table rowids are non-contiguous.
+    const insEv = db.prepare('INSERT INTO evidence(id, claimId, entryId, revision, path, anchor) VALUES (?,?,?,?,?,?)');
+    for (let step = 0; step < 12; step++) {
+      for (let i = 0; i < counts.length; i++) {
+        if (step < counts[i]) {
+          const cid = `ev-claim-${i}`;
+          const anchor = `L${step + 1}`;
+          insEv.run(`ev-${i}-${step}`, cid, null, 'r1', `file-${i}.ts`, anchor);
+          expectedAnchors[cid].push(anchor);
+        }
+      }
+    }
+
+    const hits = core.query({ text: 'batched evidence anchor ordering rule', limit: 20 });
+    assert.equal(hits.length, counts.length);
+    for (let i = 0; i < counts.length; i++) {
+      const cid = `ev-claim-${i}`;
+      const row = hits.find((h) => h.claimId === cid);
+      assert.ok(row, `claim ${cid} returned`);
+      assert.equal(row.evidenceCount, counts[i], `${cid} carries true total evidenceCount`);
+      const anchors = (row.evidence as Array<{ anchor: string }>).map((e) => e.anchor);
+      assert.deepEqual(anchors, expectedAnchors[cid].slice(0, 5), `${cid} preserves ascending rowid order capped at 5`);
+    }
+
+    // Verify contextPack matches the exact same anchor order and counts.
+    const pack = core.contextPack({ task: 'batched evidence anchor ordering rule', limit: 20 });
+    for (let i = 0; i < counts.length; i++) {
+      const cid = `ev-claim-${i}`;
+      const row = pack.claims.find((h) => h.claimId === cid);
+      assert.ok(row, `pack claim ${cid} returned`);
+      assert.equal(row.evidenceCount, counts[i]);
+      const anchors = (row.evidence as Array<{ anchor: string }>).map((e) => e.anchor);
+      assert.deepEqual(anchors, expectedAnchors[cid].slice(0, 5));
+    }
+  } finally {
+    core.close();
+  }
+});
+
+test('contextPack reuses resolveScope once and candidates(status, createdAt) index serves pending diagnostics', () => {
+  const dir = fixturePlatforms();
+  const dbPath = path.join(dir, 'core.db');
+  const core = openCore(dbPath);
+  try {
+    core.importScout(dir);
+    for (let i = 0; i < 6; i++) {
+      core.ingestOutcome({ task: `haravan pending task ${i}`, outcome: `outcome detail ${i}`, platform: 'haravan', unitId: 'u-har' });
+    }
+    const db = rawDb(core);
+    const plan = (sql: string) =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+    assert.match(
+      plan("SELECT COUNT(*) AS n, MIN(createdAt) AS oldest FROM candidates WHERE status = 'PENDING'"),
+      /USING COVERING INDEX idx_candidates_status_created/,
+    );
+
+    let scopeCalls = 0;
+    const origResolveScope = core.resolveScope.bind(core);
+    core.resolveScope = ((scope: string) => {
+      scopeCalls++;
+      return origResolveScope(scope);
+    }) as typeof core.resolveScope;
+
+    const pack = core.contextPack({
+      task: 'haravan settings schema rule',
+      platform: 'haravan',
+      scope: 'E:\\Work\\themes\\har',
+      diagnostics: true,
+      limit: 10,
+    });
+    assert.equal(scopeCalls, 1, 'contextPack calls resolveScope only once, not twice');
+    assert.equal(pack.diagnostics?.pendingCount, 6);
+    assert.equal(pack.diagnostics?.pendingTop.length, 3);
+    assert.equal(pack.diagnostics?.storePendingCount, 6);
+  } finally {
+    core.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('maintainStorage skips :memory:, runs PASSIVE normally and TRUNCATE when WAL exceeds threshold while restoring busy_timeout', () => {
+  const mem = openCore(':memory:');
+  try {
+    const res = mem.maintainStorage();
+    assert.equal(res.skipped, true);
+    assert.equal(res.reason, 'memory');
+    assert.equal(res.checkpointMode, 'none');
+    assert.equal((mem as unknown as { maintenanceTimer: unknown }).maintenanceTimer, null, 'no idle timer on :memory:');
+  } finally {
+    mem.close();
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-maint-'));
+  const dbPath = path.join(dir, 'core.db');
+  const core = openCore(dbPath, { maintenanceIntervalMs: 0 });
+  try {
+    for (let i = 0; i < 20; i++) {
+      core.recordObservation({ source: 'maint-test', kind: 'k', payload: { idx: i, pad: 'x'.repeat(256) } });
+    }
+    const passive = core.maintainStorage();
+    assert.equal(passive.skipped, false);
+    assert.equal(passive.checkpointMode, 'PASSIVE');
+    const readBusyTimeout = () => Number((rawDb(core).prepare('PRAGMA busy_timeout').get() as { timeout?: number } | undefined)?.timeout);
+    assert.equal(readBusyTimeout(), 5000);
+
+    // Write more data so -wal is non-empty, then trigger TRUNCATE via low threshold.
+    for (let i = 0; i < 20; i++) {
+      core.recordObservation({ source: 'maint-test', kind: 'k2', payload: { idx: i, pad: 'y'.repeat(256) } });
+    }
+    const walPath = `${dbPath}-wal`;
+    const walBefore = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
+    assert.ok(walBefore > 0, 'positive control: WAL file is non-empty before TRUNCATE');
+
+    const truncated = core.maintainStorage({ walTruncateThresholdBytes: 1 });
+    assert.equal(truncated.skipped, false);
+    assert.equal(truncated.checkpointMode, 'TRUNCATE');
+    assert.equal(readBusyTimeout(), 5000, 'busy_timeout restored to 5000 after TRUNCATE');
+    const walAfter = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
+    assert.equal(walAfter, 0, 'WAL truncated to 0 bytes when no other reader holds it');
+  } finally {
+    core.close();
+  }
+
+  const ro = openCore(dbPath, { readOnly: true });
+  try {
+    const roRes = ro.maintainStorage();
+    assert.equal(roRes.skipped, true);
+    assert.equal(roRes.reason, 'readonly');
+  } finally {
+    ro.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

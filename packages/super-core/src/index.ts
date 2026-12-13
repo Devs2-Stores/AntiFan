@@ -2,12 +2,12 @@
 // Invariants: no auto-promotion; claims always carry evidence anchors;
 // restricted sources never leak into packs; conflicts stay unresolved.
 
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DDL, MIGRATIONS, SCHEMA_VERSION, PLATFORM_BACKFILL_SQL, POST_SCHEMA_SQL, NAMESPACE_BACKFILL_SQL, CORE_NAMESPACES, CoreNamespace, KNOWN_PLATFORMS } from './schema.js';
-import { buildFtsTerms, contentCoverage, foldTerm, ftsExpression } from './terms.js';
+import { buildFtsTerms, compileCoverageTerms, contentCoverage, contentCoverageCompiled, foldTerm, ftsExpression } from './terms.js';
 import { defaultRedactionConfig, sanitizeJson, sanitizeText } from './privacy.js';
 export { CORE_NAMESPACES, CoreNamespace };
 
@@ -310,6 +310,36 @@ function pageArgs(page: ListPage | undefined, defaultLimit = LIST_DEFAULT_LIMIT)
  */
 const HEALTH_CACHE_MS = 10_000;
 const SIMILAR_CANDIDATE_POOL = 5000;
+const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+const DEFAULT_CACHE_SIZE_KIB = 16384;
+const LIGHTWEIGHT_CACHE_SIZE_KIB = 4096;
+const TEMP_CACHE_SIZE_KIB = 2048;
+const WAL_TRUNCATE_THRESHOLD_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 5 * 60_000;
+const INCREMENTAL_VACUUM_PAGES = 64;
+const STMT_CACHE_MAX = 256;
+const EVIDENCE_BATCH_CHUNK = 200;
+
+export interface CoreOpenOpts {
+  /** Open SQLite in read-only mode (also uses the lightweight 4 MiB page cache). */
+  readOnly?: boolean;
+  /** Use the lightweight 4 MiB page cache cap instead of 16 MiB. */
+  lightweight?: boolean;
+  /** Periodic idle storage maintenance interval on file-backed DBs (ms). 0 disables timer. Default 5 min. */
+  maintenanceIntervalMs?: number;
+  /** WAL size threshold (bytes) above which maintainStorage runs TRUNCATE checkpoint. Default 32 MiB. */
+  walTruncateThresholdBytes?: number;
+}
+
+export interface StorageMaintenanceResult {
+  skipped: boolean;
+  reason?: 'closed' | 'memory' | 'readonly';
+  walBytes: number;
+  checkpointMode: 'none' | 'PASSIVE' | 'TRUNCATE';
+  checkpointBusy?: number;
+  checkpointLog?: number;
+  checkpointCheckpointed?: number;
+}
 /**
  * Reuses the last result while the caller's key is unchanged and younger than
  * `ttlMs`; any key change recomputes. One slot: callers key on store state.
@@ -328,18 +358,67 @@ function generationMemo<A, R>(compute: (arg: A) => R, ttlMs: number): (key: stri
 export class Core {
   private db: DatabaseSync;
   readonly dbPath: string;
+  private readonly isMemory: boolean;
+  private readonly readOnly: boolean;
+  private readonly walTruncateThresholdBytes: number;
   private readonly redaction = defaultRedactionConfig();
+  private stmtCache = new Map<string, StatementSync>();
+  private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private closed = false;
+  private restrictedArtifactsMemo: { gen: string; has: boolean } | null = null;
 
   /** The single privacy choke point: every write path routes free text through here before SQLite. */
   private clean<T>(value: T): T { return sanitizeJson(value, this.redaction); }
 
-  constructor(dbPath: string) {
+  /**
+   * Cached prepared-statement lookup for static / low-cardinality SQL.
+   * Dynamic SQL with variable-length IN lists must NOT pass through here.
+   */
+  private stmt(sql: string): StatementSync {
+    const cached = this.stmtCache.get(sql);
+    if (cached) return cached;
+    const prepared = this.db.prepare(sql);
+    if (this.stmtCache.size >= STMT_CACHE_MAX) {
+      const oldest = this.stmtCache.keys().next().value;
+      if (oldest !== undefined) this.stmtCache.delete(oldest);
+    }
+    this.stmtCache.set(sql, prepared);
+    return prepared;
+  }
+
+  private prepareSql(sql: string, cacheable: boolean): StatementSync {
+    return cacheable ? this.stmt(sql) : this.db.prepare(sql);
+  }
+
+  constructor(dbPath: string, opts: CoreOpenOpts = {}) {
     this.dbPath = dbPath;
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA busy_timeout = 5000');
-    // Connection-level, so it must be set on every open, including the stamped one below.
-    this.db.exec('PRAGMA foreign_keys = ON');
+    this.isMemory = dbPath === ':memory:' || dbPath === '';
+    this.readOnly = Boolean(opts.readOnly);
+    this.walTruncateThresholdBytes = typeof opts.walTruncateThresholdBytes === 'number' && Number.isFinite(opts.walTruncateThresholdBytes) && opts.walTruncateThresholdBytes >= 0
+      ? opts.walTruncateThresholdBytes
+      : WAL_TRUNCATE_THRESHOLD_BYTES;
+    if (!this.isMemory && !this.readOnly) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = this.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    const cacheKiB = (this.readOnly || opts.lightweight) ? LIGHTWEIGHT_CACHE_SIZE_KIB : DEFAULT_CACHE_SIZE_KIB;
+    // Connection-level pragmas: applied on every open, including the stamped fast path,
+    // without touching schema state or bumping data_version.
+    this.db.exec(
+      `PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -${cacheKiB};
+PRAGMA temp_store = FILE;
+PRAGMA temp.cache_size = -${TEMP_CACHE_SIZE_KIB};`,
+    );
+    const intervalMs = opts.maintenanceIntervalMs === undefined ? DEFAULT_MAINTENANCE_INTERVAL_MS : opts.maintenanceIntervalMs;
+    if (!this.isMemory && !this.readOnly && Number.isFinite(intervalMs) && intervalMs > 0) {
+      this.maintenanceTimer = setInterval(() => {
+        if (this.closed) return;
+        try { this.maintainStorage(); } catch { /* best-effort idle maintenance */ }
+      }, intervalMs);
+      this.maintenanceTimer.unref?.();
+    }
+    if (this.readOnly) return;
     const stamped = this.db.prepare('PRAGMA user_version').get();
     if (Number(stamped?.user_version) === PREPARED_STAMP) return;
     this.db.exec(DDL);
@@ -397,7 +476,64 @@ export class Core {
     console.error(`[super-core] pre-migration backup written: ${target}`);
   }
 
-  close() { this.db.close(); }
+  /**
+   * Non-blocking storage hygiene for file-backed stores: checkpoints WAL (PASSIVE
+   * normally; zero-timeout TRUNCATE when `-wal` exceeds threshold, then restores
+   * busy_timeout), reclaims incremental free pages, and shrinks SQLite page cache.
+   */
+  maintainStorage(opts?: { walTruncateThresholdBytes?: number }): StorageMaintenanceResult {
+    if (this.closed) return { skipped: true, reason: 'closed', walBytes: 0, checkpointMode: 'none' };
+    if (this.isMemory) return { skipped: true, reason: 'memory', walBytes: 0, checkpointMode: 'none' };
+    if (this.readOnly) {
+      this.db.exec('PRAGMA shrink_memory');
+      return { skipped: true, reason: 'readonly', walBytes: 0, checkpointMode: 'none' };
+    }
+    const threshold = typeof opts?.walTruncateThresholdBytes === 'number' && Number.isFinite(opts.walTruncateThresholdBytes) && opts.walTruncateThresholdBytes >= 0
+      ? opts.walTruncateThresholdBytes
+      : this.walTruncateThresholdBytes;
+    let walBytes = 0;
+    try {
+      walBytes = fs.statSync(`${this.dbPath}-wal`).size;
+    } catch {
+      walBytes = 0;
+    }
+    let checkpointMode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE';
+    let cpRow: { busy?: number; log?: number; checkpointed?: number } | undefined;
+    if (walBytes > threshold) {
+      checkpointMode = 'TRUNCATE';
+      this.db.exec('PRAGMA busy_timeout = 0');
+      try {
+        cpRow = this.stmt('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      } catch {
+        cpRow = { busy: 1 };
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+      }
+    } else {
+      cpRow = this.stmt('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+    }
+    this.db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES})`);
+    this.db.exec('PRAGMA shrink_memory');
+    return {
+      skipped: false,
+      walBytes,
+      checkpointMode,
+      checkpointBusy: typeof cpRow?.busy === 'number' ? cpRow.busy : undefined,
+      checkpointLog: typeof cpRow?.log === 'number' ? cpRow.log : undefined,
+      checkpointCheckpointed: typeof cpRow?.checkpointed === 'number' ? cpRow.checkpointed : undefined,
+    };
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
+    }
+    this.stmtCache.clear();
+    this.db.close();
+  }
 
   /**
    * Backfill statementHash and collapse duplicate normalized statements.
@@ -455,29 +591,61 @@ export class Core {
   }
 
   stats() {
-    const c = (t: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n;
+    const row = this.stmt(
+      `SELECT
+        (SELECT COUNT(*) FROM artifacts) AS artifacts,
+        (SELECT COUNT(*) FROM claims) AS claims,
+        (SELECT COUNT(*) FROM evidence) AS evidence,
+        (SELECT COUNT(*) FROM units) AS units,
+        (SELECT COUNT(*) FROM skills) AS skills,
+        (SELECT COUNT(*) FROM lineage) AS lineage,
+        (SELECT COUNT(*) FROM conflicts) AS conflicts,
+        (SELECT COUNT(*) FROM cases) AS cases,
+        (SELECT COUNT(*) FROM candidates) AS candidates,
+        (SELECT COUNT(*) FROM adjudications) AS adjudications,
+        (SELECT COUNT(*) FROM releases) AS releases,
+        (SELECT COUNT(*) FROM receipts) AS receipts,
+        (SELECT COUNT(*) FROM packs) AS packs,
+        (SELECT COUNT(*) FROM observations) AS observations,
+        (SELECT COUNT(*) FROM experience_nodes) AS experienceNodes,
+        (SELECT COUNT(*) FROM experience_edges) AS experienceEdges,
+        (SELECT COUNT(*) FROM anti_patterns) AS antiPatterns,
+        (SELECT COUNT(*) FROM workarounds) AS workarounds,
+        (SELECT COUNT(*) FROM fix_patterns) AS fixPatterns,
+        (SELECT COUNT(*) FROM corpus_audit) AS corpusAudits,
+        (SELECT COUNT(*) FROM phase_gates) AS phaseGates,
+        (SELECT COUNT(*) FROM regressions) AS regressions,
+        (SELECT COUNT(*) FROM principles) AS principles,
+        (SELECT COUNT(*) FROM hidden_requirements) AS hiddenRequirements,
+        (SELECT COUNT(*) FROM commercial_intel) AS commercialIntel,
+        (SELECT COUNT(*) FROM tool_intel) AS toolIntel,
+        (SELECT COUNT(*) FROM archetypes) AS archetypes,
+        (SELECT COUNT(*) FROM platform_semantics) AS platformSemantics,
+        (SELECT COUNT(*) FROM practice_parity) AS practiceParity,
+        (SELECT COUNT(*) FROM skill_versions) AS skillVersions`,
+    ).get() as Record<string, number>;
     return {
-      artifacts: c('artifacts'), claims: c('claims'), evidence: c('evidence'),
-      units: c('units'), skills: c('skills'), lineage: c('lineage'),
-      conflicts: c('conflicts'), cases: c('cases'), candidates: c('candidates'),
-      adjudications: c('adjudications'), releases: c('releases'), receipts: c('receipts'),
-      packs: c('packs'), observations: c('observations'),
-      experienceNodes: c('experience_nodes'), experienceEdges: c('experience_edges'),
-      antiPatterns: c('anti_patterns'), workarounds: c('workarounds'), fixPatterns: c('fix_patterns'),
-      corpusAudits: c('corpus_audit'), phaseGates: c('phase_gates'), regressions: c('regressions'),
-      principles: c('principles'), hiddenRequirements: c('hidden_requirements'),
-      commercialIntel: c('commercial_intel'), toolIntel: c('tool_intel'),
-      archetypes: c('archetypes'), platformSemantics: c('platform_semantics'),
-      practiceParity: c('practice_parity'), skillVersions: c('skill_versions'),
+      artifacts: Number(row.artifacts), claims: Number(row.claims), evidence: Number(row.evidence),
+      units: Number(row.units), skills: Number(row.skills), lineage: Number(row.lineage),
+      conflicts: Number(row.conflicts), cases: Number(row.cases), candidates: Number(row.candidates),
+      adjudications: Number(row.adjudications), releases: Number(row.releases), receipts: Number(row.receipts),
+      packs: Number(row.packs), observations: Number(row.observations),
+      experienceNodes: Number(row.experienceNodes), experienceEdges: Number(row.experienceEdges),
+      antiPatterns: Number(row.antiPatterns), workarounds: Number(row.workarounds), fixPatterns: Number(row.fixPatterns),
+      corpusAudits: Number(row.corpusAudits), phaseGates: Number(row.phaseGates), regressions: Number(row.regressions),
+      principles: Number(row.principles), hiddenRequirements: Number(row.hiddenRequirements),
+      commercialIntel: Number(row.commercialIntel), toolIntel: Number(row.toolIntel),
+      archetypes: Number(row.archetypes), platformSemantics: Number(row.platformSemantics),
+      practiceParity: Number(row.practiceParity), skillVersions: Number(row.skillVersions),
     };
   }
 
   // ---- import --------------------------------------------------------------
   importScout(reportsDir: string) {
     const ins = {
-      unit: this.db.prepare('INSERT OR REPLACE INTO units(unitId,rootId,relPath,kind,disposition,parentId,markers,dossierPath) VALUES (?,?,?,?,?,?,?,?)'),
-      artifact: this.db.prepare('INSERT OR REPLACE INTO artifacts(entryId,unitId,rootId,relPath,absPath,type,size,mtime,sha256,contentPolicy,disposition,reason,coverage,observedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),
-      conflict: this.db.prepare(`INSERT INTO conflicts(id,kind,subject,positionsJson,state,classification,note,platform,unitId) VALUES (?,?,?,?,?,?,?,?,?)
+      unit: this.stmt('INSERT OR REPLACE INTO units(unitId,rootId,relPath,kind,disposition,parentId,markers,dossierPath) VALUES (?,?,?,?,?,?,?,?)'),
+      artifact: this.stmt('INSERT OR REPLACE INTO artifacts(entryId,unitId,rootId,relPath,absPath,type,size,mtime,sha256,contentPolicy,disposition,reason,coverage,observedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),
+      conflict: this.stmt(`INSERT INTO conflicts(id,kind,subject,positionsJson,state,classification,note,platform,unitId) VALUES (?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
           kind=excluded.kind, subject=excluded.subject, positionsJson=excluded.positionsJson,
           state=CASE WHEN conflicts.state='RESOLVED' THEN 'RESOLVED' ELSE excluded.state END,
@@ -485,14 +653,15 @@ export class Core {
           note=COALESCE(conflicts.note, excluded.note),
           platform=COALESCE(conflicts.platform, excluded.platform),
           unitId=COALESCE(conflicts.unitId, excluded.unitId)`),
-      ftsDel: this.db.prepare('DELETE FROM claims_fts WHERE claimId = ?'),
-      fts: this.db.prepare('INSERT INTO claims_fts(rowid,statement,kind,unitId,claimId) VALUES ((SELECT rowid FROM claims WHERE claimId=?),?,?,?,?)'),
-      evidence: this.db.prepare('INSERT OR REPLACE INTO evidence(id,claimId,entryId,revision,path,anchor) VALUES (?,?,?,?,?,?)'),
-      skill: this.db.prepare('INSERT OR REPLACE INTO skills(skillId,name,namespace,rootId,location,akDisposition,analysisState,unitId) VALUES (?,?,?,?,?,?,?,?)'),
-      lineage: this.db.prepare('INSERT OR REPLACE INTO lineage(id,kind,subject,evidence,strength,membersJson) VALUES (?,?,?,?,?,?)'),
+      ftsDel: this.stmt('DELETE FROM claims_fts WHERE rowid = (SELECT rowid FROM claims WHERE claimId = ?)'),
+      fts: this.stmt('INSERT INTO claims_fts(rowid,statement,kind,unitId,claimId) VALUES ((SELECT rowid FROM claims WHERE claimId=?),?,?,?,?)'),
+      evidence: this.stmt('INSERT OR REPLACE INTO evidence(id,claimId,entryId,revision,path,anchor) VALUES (?,?,?,?,?,?)'),
+      skill: this.stmt('INSERT OR REPLACE INTO skills(skillId,name,namespace,rootId,location,akDisposition,analysisState,unitId) VALUES (?,?,?,?,?,?,?,?)'),
+      skillSurface: this.stmt('UPDATE skills SET surfaceJson = ? WHERE skillId = ?'),
+      lineage: this.stmt('INSERT OR REPLACE INTO lineage(id,kind,subject,evidence,strength,membersJson) VALUES (?,?,?,?,?,?)'),
       // Upsert claims but never resurrect an operator-set terminal status
       // (REVOKED / SUPERSEDED / STALE_SOURCE_CHANGED) back to OBSERVED on re-import.
-      claim: this.db.prepare(`INSERT INTO claims(claimId,unitId,statement,kind,status,extractorVersion,contextPlatform,contextVersion,createdAt,confidence,validFrom,validUntil,sourceKind,subject,namespace,authority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      claim: this.stmt(`INSERT INTO claims(claimId,unitId,statement,kind,status,extractorVersion,contextPlatform,contextVersion,createdAt,confidence,validFrom,validUntil,sourceKind,subject,namespace,authority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(claimId) DO UPDATE SET
           unitId=excluded.unitId, statement=excluded.statement, kind=excluded.kind,
           extractorVersion=excluded.extractorVersion, contextPlatform=excluded.contextPlatform,
@@ -502,8 +671,9 @@ export class Core {
           namespace=COALESCE(excluded.namespace, claims.namespace),
           authority=COALESCE(excluded.authority, claims.authority),
           status=CASE WHEN claims.status IN ('REVOKED','SUPERSEDED','STALE_SOURCE_CHANGED','PROMOTED') THEN claims.status ELSE excluded.status END`),
-      decision: this.db.prepare('INSERT OR REPLACE INTO decisions(decisionId,unitId,statement,context,alternatives,chosen,evidenceJson,problem,tradeoffs,outcome,confidence,platform,createdAt,namespace) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),
-      dependency: this.db.prepare('INSERT OR REPLACE INTO dependencies(id,fromUnitId,toUnitId,kind,evidenceJson) VALUES (?,?,?,?,?)'),
+      decision: this.stmt('INSERT OR REPLACE INTO decisions(decisionId,unitId,statement,context,alternatives,chosen,evidenceJson,problem,tradeoffs,outcome,confidence,platform,createdAt,namespace) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),
+      dependency: this.stmt('INSERT OR REPLACE INTO dependencies(id,fromUnitId,toUnitId,kind,evidenceJson) VALUES (?,?,?,?,?)'),
+      principle: this.stmt('INSERT OR IGNORE INTO principles(principleId,statement,source,derivedFrom,status,createdAt,statementHash) VALUES (?,?,?,?,?,?,?)'),
     };
     let skippedLines = 0;
     let unanchoredPrinciples = 0;
@@ -513,7 +683,7 @@ export class Core {
     // Prepares the statement once and runs it per JSONL line; `row` lists the
     // bind values in the column order of `sql`.
     const loadJsonl = (file: string, sql: string, row: (l: Record<string, unknown>) => unknown[]) => {
-      const stmt = this.db.prepare(sql);
+      const stmt = this.stmt(sql);
       for (const l of jsonl(path.join(reportsDir, file))) stmt.run(...row(l) as never[]);
     };
 
@@ -529,7 +699,7 @@ export class Core {
       for (const s of skills.skills) {
         ins.skill.run(s.skillId, s.name, s.namespace ?? null, s.rootId, s.location, s.akDisposition, s.analysisState ?? null, s.unitId ?? null);
         if (s.surfaceJson !== undefined) {
-          this.db.prepare('UPDATE skills SET surfaceJson = ? WHERE skillId = ?').run(JSON.stringify(s.surfaceJson ?? null), s.skillId);
+          ins.skillSurface.run(JSON.stringify(s.surfaceJson ?? null), s.skillId);
         }
       }
       // lineage + conflicts. Conflict scope: explicit unitId/platform from the
@@ -537,7 +707,7 @@ export class Core {
       // exactly one unit via skills. Platform is backfilled post-import once
       // claims exist (PLATFORM_BACKFILL_SQL).
       const skillUnit: Record<string, string> = {};
-      for (const s of this.db.prepare('SELECT skillId, unitId FROM skills WHERE unitId IS NOT NULL').all() as Array<{ skillId: string; unitId: string }>) {
+      for (const s of this.stmt('SELECT skillId, unitId FROM skills WHERE unitId IS NOT NULL').all() as Array<{ skillId: string; unitId: string }>) {
         skillUnit[s.skillId] = s.unitId;
       }
       for (const l of jsonl(path.join(reportsDir, 'lineage.jsonl'))) {
@@ -572,8 +742,7 @@ export class Core {
         // A line with no provenance would fail the `principles` gate; skip and
         // count it instead of aborting the whole import (same rule as recordPrinciple).
         if (principleAnchors(src, df).length === 0) { unanchoredPrinciples++; continue; }
-        const res = this.db.prepare('INSERT OR IGNORE INTO principles(principleId,statement,source,derivedFrom,status,createdAt,statementHash) VALUES (?,?,?,?,?,?,?)')
-          .run(l.principleId ?? `prin-${uuid()}`, l.statement, src, canonicalDerivedFrom(principleAnchors(src, df)), l.status ?? 'OBSERVED', l.createdAt ?? now(), principleHash(l.statement));
+        const res = ins.principle.run(l.principleId ?? `prin-${uuid()}`, l.statement, src, canonicalDerivedFrom(principleAnchors(src, df)), l.status ?? 'OBSERVED', l.createdAt ?? now(), principleHash(l.statement));
         if (res.changes === 0) {
           this.mergePrincipleProvenance(l.statement, src, df);
         }
@@ -606,6 +775,7 @@ export class Core {
         for (const uid of fs.readdirSync(unitsDir)) {
           const ud = path.join(unitsDir, uid);
           if (!fs.statSync(ud).isDirectory()) continue;
+          const unitIsAntifan = this.isAntifanInternalUnit(uid);
           for (const l of jsonl(path.join(ud, 'content-ledger.jsonl'))) {
             const disp = TERMINAL_DISPOSITIONS.has(l.disposition) || l.disposition === 'BLOCKED' ? l.disposition : 'BLOCKED';
             const reason = l.reason ?? (disp === 'BLOCKED' && l.disposition !== 'BLOCKED' ? `unrecognized disposition '${l.disposition}'` : null);
@@ -616,7 +786,7 @@ export class Core {
               const claimNs = c.namespace ?? (
                 c.context?.platform ? 'PLATFORM_KNOWLEDGE' :
                 (c.kind === 'PRINCIPLE' || c.sourceKind === 'principle') ? 'PERSONAL_PRACTICE' :
-                this.isAntifanInternalUnit(uid) ? 'ANTIFAN_ENGINEERING' :
+                unitIsAntifan ? 'ANTIFAN_ENGINEERING' :
                 null
               );
               const claimAuthority = (AUTHORITY_VALUES as readonly string[]).includes(c.authority) ? c.authority : authorityForSourceKind(c.sourceKind);
@@ -656,31 +826,32 @@ export class Core {
   // Unanimous platform of a unit's claims; null when absent or ambiguous.
   private unitPlatform(unitId?: string | null): string | null {
     if (!unitId) return null;
-    const rows = this.db.prepare('SELECT DISTINCT contextPlatform AS p FROM claims WHERE unitId = ? AND contextPlatform IS NOT NULL').all(unitId) as Array<{ p: string }>;
+    const rows = this.stmt('SELECT DISTINCT contextPlatform AS p FROM claims WHERE unitId = ? AND contextPlatform IS NOT NULL').all(unitId) as Array<{ p: string }>;
     return rows.length === 1 ? rows[0].p : null;
   }
 
   // Batched unitPlatform: the unanimous claim platform of each unit (null when
-  // absent or ambiguous). Falsy ids map to null; ids are chunked so the IN list
-  // stays well under SQLite's variable limit.
+  // absent or ambiguous). Falsy ids map to null; uses json_each so one cached
+  // prepared statement serves any number of unit ids.
   private unitPlatforms(unitIds: Array<string | null | undefined>): Map<string, string | null> {
     const result = new Map<string, string | null>();
     const ids = [...new Set(unitIds.filter((u): u is string => !!u))];
     for (const u of ids) result.set(u, null);
+    if (!ids.length) return result;
+    const queryStmt = this.stmt(
+      'SELECT DISTINCT unitId, contextPlatform AS p FROM claims WHERE contextPlatform IS NOT NULL AND unitId IN (SELECT value FROM json_each(?))',
+    );
+    const seen = new Map<string, string[]>();
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
-      const rows = this.db.prepare(
-        `SELECT DISTINCT unitId, contextPlatform AS p FROM claims
-         WHERE contextPlatform IS NOT NULL AND unitId IN (${chunk.map(() => '?').join(',')})`,
-      ).all(...chunk as never[]) as Array<{ unitId: string; p: string }>;
-      const seen = new Map<string, string[]>();
+      const rows = queryStmt.all(JSON.stringify(chunk)) as Array<{ unitId: string; p: string }>;
       for (const r of rows) {
         const list = seen.get(r.unitId) ?? [];
         list.push(r.p);
         seen.set(r.unitId, list);
       }
-      for (const [u, list] of seen) result.set(u, list.length === 1 ? list[0] : null);
     }
+    for (const [u, list] of seen) result.set(u, list.length === 1 ? list[0] : null);
     return result;
   }
 
@@ -702,7 +873,7 @@ export class Core {
     const components = norm(scope ?? '').split('/').filter(Boolean);
     if (!components.length) return null;
     const scopePath = `/${components.join('/')}/`;
-    const units = (this.db.prepare('SELECT unitId, relPath FROM units').all() as Array<{ unitId: string; relPath: string | null }>)
+    const units = (this.stmt('SELECT unitId, relPath FROM units').all() as Array<{ unitId: string; relPath: string | null }>)
       .map((u) => ({ unitId: u.unitId, rel: norm(u.relPath ?? '') }))
       .filter((u) => u.rel.length > 0);
     const under = (key: string) => units.filter((u) => u.rel === key || u.rel.startsWith(`${key}/`)).map((u) => u.unitId).sort();
@@ -725,8 +896,8 @@ export class Core {
     const where: string[] = ["state = 'UNRESOLVED'"];
     const args: unknown[] = [];
     if (opts.unitIds?.length) {
-      where.push(`(${this.platformPredicate('platform', opts, args)} OR unitId IN (${opts.unitIds.map(() => '?').join(',')}))`);
-      args.push(...opts.unitIds);
+      where.push(`(${this.platformPredicate('platform', opts, args)} OR unitId IN (SELECT value FROM json_each(?)))`);
+      args.push(JSON.stringify(opts.unitIds));
     } else {
       where.push(this.platformPredicate('platform', opts, args));
     }
@@ -734,8 +905,15 @@ export class Core {
   }
 
   // ---- deterministic composite scoring (R4/R6) --------------------------------
-  private claimScore(c: Record<string, unknown>, opts: { platform?: string; conflictSubjects?: Set<string>; targetNamespace?: CoreNamespace | null }) {
-    const ev = Array.isArray(c.evidence) ? c.evidence.length : 0;
+  private claimScore(
+    c: Record<string, unknown>,
+    opts: { platform?: string; conflictSubjects?: Set<string>; targetNamespace?: CoreNamespace | null },
+    nowMs: number,
+    dateCache?: Map<string, number>,
+  ) {
+    const ev = Array.isArray(c.evidence)
+      ? c.evidence.length
+      : (typeof c.evidenceCount === 'number' ? c.evidenceCount : 0);
     const evidenceScore = Math.min(ev, 3) / 3;
     const stateScore = STATE_SCORE[c.status as string] ?? 0.4;
     const platformScore = !opts.platform ? 0.5 : c.contextPlatform === opts.platform ? 1 : 0;
@@ -749,8 +927,18 @@ export class Core {
     } else {
       namespaceScore = 0.3;
     }
-    const created = Date.parse((c.createdAt as string) ?? '') || 0;
-    const ageDays = created ? Math.max(0, (Date.now() - created) / 86400_000) : 365;
+    const createdStr = typeof c.createdAt === 'string' ? c.createdAt : '';
+    let created = 0;
+    if (createdStr) {
+      const cached = dateCache?.get(createdStr);
+      if (cached !== undefined) {
+        created = cached;
+      } else {
+        created = Date.parse(createdStr) || 0;
+        dateCache?.set(createdStr, created);
+      }
+    }
+    const ageDays = created ? Math.max(0, (nowMs - created) / 86400_000) : 365;
     let recencyScore = 1 / (1 + ageDays / 180);
     if (c.reinforcementDates) {
       // Opt-in (ANTIFAN_CORE_REINFORCE_ALPHA > 0): outcome-verified reuse can lift a
@@ -759,7 +947,7 @@ export class Core {
       const days = parseDays(c.reinforcementDates);
       if (alpha > 0 && days.length) {
         const pow = (ageD: number) => Math.pow(Math.max(1, ageD), -REINFORCE_DECAY);
-        const reinforcedSum = days.reduce((a, d) => a + pow((Date.now() - (Date.parse(`${d}T00:00:00Z`) || Date.now())) / 86400_000), 0);
+        const reinforcedSum = days.reduce((a, d) => a + pow((nowMs - (Date.parse(`${d}T00:00:00Z`) || nowMs)) / 86400_000), 0);
         const act = Math.log(1 + pow(ageDays) + alpha * reinforcedSum);
         recencyScore = Math.max(recencyScore, act / (act + 0.5));
       }
@@ -773,7 +961,16 @@ export class Core {
   }
 
   private scoreClaims(claims: Array<Record<string, unknown>>, opts: { platform?: string; conflictSubjects?: Set<string>; targetNamespace?: CoreNamespace | null }): Array<Record<string, unknown> & { score: number; namespace: CoreNamespace | null }> {
-    return claims.map((c) => ({ ...c, namespace: (c.namespace as CoreNamespace | undefined) ?? null, score: this.claimScore(c, opts) }));
+    const nowMs = Date.now();
+    const dateCache = new Map<string, number>();
+    const out = new Array<Record<string, unknown> & { score: number; namespace: CoreNamespace | null }>(claims.length);
+    for (let i = 0; i < claims.length; i++) {
+      const c = claims[i];
+      c.namespace = (c.namespace as CoreNamespace | undefined) ?? null;
+      c.score = this.claimScore(c, opts, nowMs, dateCache);
+      out[i] = c as Record<string, unknown> & { score: number; namespace: CoreNamespace | null };
+    }
+    return out;
   }
 
   private packScore(claims: Array<Record<string, unknown> & { score?: number }>, conflictCount: number) {
@@ -814,7 +1011,7 @@ export class Core {
   private isAntifanInternalUnit(unitId?: string | null): boolean {
     if (!unitId) return false;
     if (unitId.includes('antifan') || unitId.startsWith('u-test') || unitId.startsWith('u-reuse') || unitId.startsWith('u-rank')) return true;
-    const row = this.db.prepare('SELECT relPath, rootId, markers FROM units WHERE unitId = ?').get(unitId) as { relPath?: string; rootId?: string; markers?: string } | undefined;
+    const row = this.stmt('SELECT relPath, rootId, markers FROM units WHERE unitId = ?').get(unitId) as { relPath?: string; rootId?: string; markers?: string } | undefined;
     if (!row) return false;
     const rel = (row.relPath ?? '').toLowerCase();
     const root = (row.rootId ?? '').toLowerCase();
@@ -841,17 +1038,43 @@ export class Core {
     return opts.platform ? 'INSUFFICIENT_PLATFORM_EVIDENCE' : 'INSUFFICIENT_EVIDENCE';
   }
 
+  // Generation-coherent check for whether ANY restricted artifact exists.
+  // Re-verified automatically whenever this connection writes (total_changes)
+  // or another connection commits (PRAGMA data_version), so blocked artifacts
+  // are never missed while clean stores skip the per-claim NOT EXISTS join.
+  private hasRestrictedArtifacts(): boolean {
+    const gen = this.storeGeneration();
+    if (this.restrictedArtifactsMemo && this.restrictedArtifactsMemo.gen === gen) {
+      return this.restrictedArtifactsMemo.has;
+    }
+    const has = Boolean(this.stmt("SELECT 1 FROM artifacts WHERE contentPolicy != 'ALLOWED' LIMIT 1").get());
+    this.restrictedArtifactsMemo = { gen, has };
+    return has;
+  }
+
   // Enforce the pack's 'eligible-content-only' scope: a claim is excluded when
   // any of its evidence anchors to an artifact whose contentPolicy is not
   // ALLOWED. Every retrieval surface must apply this — a path that skips it
   // returns BLOCKED content (secrets, credentials), which is exactly what the
   // policy exists to withhold.
   private eligibleContentPredicate(alias: string): string {
+    if (!this.hasRestrictedArtifacts()) return '1=1';
     return `NOT EXISTS (SELECT 1 FROM evidence e JOIN artifacts a ON a.entryId = e.entryId
                    WHERE e.claimId = ${alias}.claimId AND a.contentPolicy != 'ALLOWED')`;
   }
 
   query(opts: QueryOpts) {
+    return this.queryInternal(opts);
+  }
+
+  private queryInternal(
+    opts: QueryOpts,
+    internal?: {
+      resolvedScope?: { key: string; unitIds: string[] } | null;
+      conflictSubjects?: Set<string>;
+      attachAnchors?: boolean;
+    },
+  ) {
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 200));
     const where: string[] = [
       "c.status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED')",
@@ -860,9 +1083,13 @@ export class Core {
     const args: unknown[] = [];
     where.push(this.platformPredicate('c.contextPlatform', opts, args));
     if (opts.unitId) { where.push('c.unitId = ?'); args.push(opts.unitId); }
-    if (opts.unitIds?.length) { where.push(`c.unitId IN (${opts.unitIds.map(() => '?').join(',')})`); args.push(...opts.unitIds); }
+    if (opts.unitIds?.length) {
+      where.push('c.unitId IN (SELECT value FROM json_each(?))');
+      args.push(JSON.stringify(opts.unitIds));
+    }
     if (opts.kind) { where.push('c.kind = ?'); args.push(opts.kind); }
     const excludeDirs = (opts.excludeSourceDirs ?? []).filter((d) => /^[A-Za-z0-9._-]+$/.test(d));
+    const cacheableSql = excludeDirs.length === 0;
     if (excludeDirs.length) {
       // Artifact relPaths use either separator; compare on a '/'-delimited form so a segment
       // match cannot hit a longer name ("plans-old") and `_`/`%` in a name are not wildcards.
@@ -882,10 +1109,12 @@ export class Core {
     // empty result. scopeTier carries that order through scoring and the final
     // sort — the SQL orders by it so in-scope rows cannot be crowded out of the
     // oversampled pool by higher-ranked out-of-scope rows.
-    const scope = opts.scope ? this.resolveScope(opts.scope) : null;
+    const scope = internal && 'resolvedScope' in internal
+      ? internal.resolvedScope ?? null
+      : (opts.scope ? this.resolveScope(opts.scope) : null);
     const scopeIds = scope?.unitIds ?? [];
-    const scopeCol = scopeIds.length ? `, (CASE WHEN c.unitId IN (${scopeIds.map(() => '?').join(',')}) THEN 0 ELSE 1 END) AS scopeTier` : '';
-    const scopeArgs: unknown[] = scopeIds.length ? [...scopeIds] : [];
+    const scopeCol = scopeIds.length ? ', (CASE WHEN c.unitId IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END) AS scopeTier' : '';
+    const scopeArgs: unknown[] = scopeIds.length ? [JSON.stringify(scopeIds)] : [];
     const scopeOrder = scopeIds.length ? 'scopeTier, ' : '';
     // Over-fetch so the deterministic re-rank layer has candidates to order;
     // the visible window is still `limit`.
@@ -895,15 +1124,13 @@ export class Core {
     // fall back to OR for recall when no claim contains every term.
     const terms = buildFtsTerms(opts.text ?? '');
     if (terms.length) {
+      const ftsSql = `SELECT c.*, bm25(claims_fts) AS rank${scopeCol} FROM claims_fts f JOIN claims c ON c.claimId = f.claimId WHERE claims_fts MATCH ? AND ${where.join(' AND ')} ORDER BY ${scopeOrder}rank LIMIT ?`;
+      const ftsStmt = this.prepareSql(ftsSql, cacheableSql);
       const andQ = ftsExpression(terms, 'AND');
-      rows = this.db.prepare(
-        `SELECT c.*, bm25(claims_fts) AS rank${scopeCol} FROM claims_fts f JOIN claims c ON c.claimId = f.claimId WHERE claims_fts MATCH ? AND ${where.join(' AND ')} ORDER BY ${scopeOrder}rank LIMIT ?`,
-      ).all(...scopeArgs as never[], andQ, ...args as never[], fetchN) as Array<Record<string, unknown>>;
+      rows = ftsStmt.all(...scopeArgs as never[], andQ, ...args as never[], fetchN) as Array<Record<string, unknown>>;
       if (rows.length === 0 && terms.length > 1) {
         const orQ = ftsExpression(terms, 'OR');
-        rows = this.db.prepare(
-          `SELECT c.*, bm25(claims_fts) AS rank${scopeCol} FROM claims_fts f JOIN claims c ON c.claimId = f.claimId WHERE claims_fts MATCH ? AND ${where.join(' AND ')} ORDER BY ${scopeOrder}rank LIMIT ?`,
-        ).all(...scopeArgs as never[], orQ, ...args as never[], fetchN) as Array<Record<string, unknown>>;
+        rows = ftsStmt.all(...scopeArgs as never[], orQ, ...args as never[], fetchN) as Array<Record<string, unknown>>;
       }
     } else if ((opts.text ?? '').trim().length) {
       // Text was given but it carries no content word: the request names nothing
@@ -911,15 +1138,26 @@ export class Core {
       // function-only prompt used to inject 200 irrelevant rows.
       rows = [];
     } else {
-      rows = this.db.prepare(`SELECT * FROM claims c WHERE ${where.join(' AND ')} ORDER BY ${scopeOrder}c.createdAt DESC LIMIT ?`).all(...scopeArgs as never[], ...args as never[], fetchN) as Array<Record<string, unknown>>;
+      const scanSql = `SELECT c.*${scopeCol} FROM claims c WHERE ${where.join(' AND ')} ORDER BY ${scopeOrder}c.createdAt DESC LIMIT ?`;
+      rows = this.prepareSql(scanSql, cacheableSql).all(...scopeArgs as never[], ...args as never[], fetchN) as Array<Record<string, unknown>>;
     }
-    this.attachEvidence(rows);
-    for (const r of rows) r.coverage = contentCoverage(r.statement, terms);
-    const scopeWhere = this.unresolvedConflictScope(opts);
-    const conflictSubjects = new Set(
-      (this.db.prepare(`SELECT subject FROM conflicts WHERE ${scopeWhere.where}`).all(...scopeWhere.args as never[]) as Array<{ subject: string | null }>)
-        .map((r) => r.subject).filter((s): s is string => s != null),
-    );
+    if (rows.length === 0) return [];
+    // Ranking reads only the evidence count (min(count, 3)), so count the whole
+    // oversampled pool in one covering-index batch and load full inline anchors
+    // only for the surviving top-N rows.
+    this.attachEvidenceCounts(rows);
+    const compiledTerms = compileCoverageTerms(terms);
+    for (let i = 0; i < rows.length; i++) {
+      rows[i].coverage = contentCoverageCompiled(rows[i].statement, compiledTerms);
+    }
+    let conflictSubjects = internal?.conflictSubjects;
+    if (!conflictSubjects) {
+      const scopeWhere = this.unresolvedConflictScope(opts);
+      conflictSubjects = new Set(
+        (this.stmt(`SELECT subject FROM conflicts WHERE ${scopeWhere.where}`).all(...scopeWhere.args as never[]) as Array<{ subject: string | null }>)
+          .map((r) => r.subject).filter((s): s is string => s != null),
+      );
+    }
     const targetNamespace = opts.namespace ?? this.inferQueryNamespace(opts);
     const scored = this.scoreClaims(rows, { platform: opts.platform, conflictSubjects, targetNamespace });
     // Deterministic re-rank: the caller's own project first, then how much of the
@@ -933,21 +1171,84 @@ export class Core {
       || (b.score - a.score)
       || (((a.rank as number | undefined) ?? 0) - ((b.rank as number | undefined) ?? 0))
       || String(a.claimId).localeCompare(String(b.claimId)));
-    return scored.slice(0, limit) as Array<Record<string, unknown> & { claimId: string; contextPlatform: string | null; namespace: CoreNamespace | null; evidence: unknown[]; evidenceCount: number; score: number }>;
+    const top = scored.slice(0, limit);
+    if (internal?.attachAnchors !== false) {
+      this.attachEvidence(top, true);
+    }
+    return top as Array<Record<string, unknown> & { claimId: string; contextPlatform: string | null; namespace: CoreNamespace | null; evidence: unknown[]; evidenceCount: number; score: number }>;
   }
 
-  private attachEvidence(rows: Array<Record<string, unknown>>) {
-    const anchors = this.db.prepare('SELECT * FROM evidence WHERE claimId = ? ORDER BY rowid LIMIT ?');
-    const total = this.db.prepare('SELECT COUNT(*) AS n FROM evidence WHERE claimId = ?');
-    for (const r of rows) {
+  private attachEvidenceCounts(rows: Array<Record<string, unknown>>) {
+    if (!rows.length) return;
+    const ids = [...new Set(rows.map((r) => String(r.claimId)))];
+    const counts = new Map<string, number>();
+    const countStmt = this.stmt(
+      'SELECT claimId, COUNT(*) AS n FROM evidence WHERE claimId IN (SELECT value FROM json_each(?)) GROUP BY claimId',
+    );
+    for (let i = 0; i < ids.length; i += EVIDENCE_BATCH_CHUNK) {
+      const chunk = ids.slice(i, i + EVIDENCE_BATCH_CHUNK);
+      const res = countStmt.all(JSON.stringify(chunk)) as Array<{ claimId: string; n: number }>;
+      for (let j = 0; j < res.length; j++) counts.set(res[j].claimId, Number(res[j].n));
+    }
+    for (let i = 0; i < rows.length; i++) {
+      rows[i].evidenceCount = counts.get(String(rows[i].claimId)) ?? 0;
+    }
+  }
+
+  private attachEvidence(rows: Array<Record<string, unknown>>, countsAlreadySet = false) {
+    if (!rows.length) return;
+    if (!countsAlreadySet) this.attachEvidenceCounts(rows);
+    const lightIds: string[] = [];
+    const heavyIds: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
       const claimId = String(r.claimId);
-      const ev = anchors.all(claimId, INLINE_EVIDENCE_ANCHORS);
-      r.evidence = ev;
-      if (ev.length < INLINE_EVIDENCE_ANCHORS) {
-        r.evidenceCount = ev.length;
-      } else {
-        const row = total.get(claimId);
-        r.evidenceCount = row && typeof row.n === 'number' ? row.n : ev.length;
+      const cnt = typeof r.evidenceCount === 'number' ? r.evidenceCount : 0;
+      if (cnt <= 0) {
+        r.evidence = [];
+        r.evidenceCount = 0;
+        continue;
+      }
+      if (seen.has(claimId)) continue;
+      seen.add(claimId);
+      if (cnt <= INLINE_EVIDENCE_ANCHORS) lightIds.push(claimId);
+      else heavyIds.push(claimId);
+    }
+    const byClaim = new Map<string, Array<Record<string, unknown>>>();
+    if (lightIds.length) {
+      const batchStmt = this.stmt(
+        'SELECT * FROM evidence WHERE claimId IN (SELECT value FROM json_each(?)) ORDER BY claimId, rowid',
+      );
+      for (let i = 0; i < lightIds.length; i += EVIDENCE_BATCH_CHUNK) {
+        const chunk = lightIds.slice(i, i + EVIDENCE_BATCH_CHUNK);
+        const evRows = batchStmt.all(JSON.stringify(chunk)) as Array<Record<string, unknown>>;
+        for (let j = 0; j < evRows.length; j++) {
+          const ev = evRows[j];
+          const cid = String(ev.claimId);
+          let list = byClaim.get(cid);
+          if (!list) {
+            list = [];
+            byClaim.set(cid, list);
+          }
+          if (list.length < INLINE_EVIDENCE_ANCHORS) list.push(ev);
+        }
+      }
+    }
+    if (heavyIds.length) {
+      // Heavy claims (>5 anchors, e.g. boilerplate cited by hundreds of files):
+      // fetch only top INLINE_EVIDENCE_ANCHORS via index without materializing all rows.
+      const topStmt = this.stmt('SELECT * FROM evidence WHERE claimId = ? ORDER BY rowid LIMIT ?');
+      for (let i = 0; i < heavyIds.length; i++) {
+        const cid = heavyIds[i];
+        byClaim.set(cid, topStmt.all(cid, INLINE_EVIDENCE_ANCHORS) as Array<Record<string, unknown>>);
+      }
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const cnt = typeof r.evidenceCount === 'number' ? r.evidenceCount : 0;
+      if (cnt > 0) {
+        r.evidence = byClaim.get(String(r.claimId)) ?? [];
       }
     }
   }
@@ -962,14 +1263,21 @@ export class Core {
     const pool = Math.min(limit * 4, 200);
     const projectScope = opts.scope ? this.resolveScope(opts.scope) : null;
     const minScore = typeof opts.minScore === 'number' && Number.isFinite(opts.minScore) ? Math.max(0, Math.min(1, opts.minScore)) : 0;
-    const raw = this.query({ text: opts.task, platform: opts.platform, unitIds: opts.unitIds, scope: opts.scope, includeGlobal: opts.includeGlobal, namespace: opts.namespace, excludeSourceDirs: opts.excludeSourceDirs, limit: pool })
-      .filter((c) => c.score >= minScore);
-    const claims = collapseDuplicateStatements(raw, limit);
     // Conflicts stay store-wide unless units are named explicitly: the conflict
     // list is a warning surface, and hiding a cross-project conflict is worse
-    // than listing one from another project.
+    // than listing one from another project. Fetch once and reuse subjects in query().
     const conflictScope = this.unresolvedConflictScope(opts);
-    const conflicts = this.db.prepare(`SELECT * FROM conflicts WHERE ${conflictScope.where} LIMIT 50`).all(...conflictScope.args as never[]);
+    const allConflicts = this.stmt(`SELECT * FROM conflicts WHERE ${conflictScope.where}`).all(...conflictScope.args as never[]) as Array<Record<string, unknown>>;
+    const conflicts = allConflicts.slice(0, 50);
+    const conflictSubjects = new Set(
+      allConflicts.map((r) => r.subject).filter((s): s is string => typeof s === 'string'),
+    );
+    const raw = this.queryInternal(
+      { text: opts.task, platform: opts.platform, unitIds: opts.unitIds, scope: opts.scope, includeGlobal: opts.includeGlobal, namespace: opts.namespace, excludeSourceDirs: opts.excludeSourceDirs, limit: pool },
+      { resolvedScope: projectScope, conflictSubjects, attachAnchors: false },
+    ).filter((c) => c.score >= minScore);
+    const claims = collapseDuplicateStatements(raw, limit);
+    this.attachEvidence(claims, true);
     // Unknowns = units with blocked/pending artifacts. Scoped to requested
     // units when given; platform-scoped via the unit's unanimous claim
     // platform when a platform is requested.
@@ -977,11 +1285,11 @@ export class Core {
     let unknownSql = `SELECT unitId, COUNT(*) AS n FROM artifacts WHERE disposition IN ('BLOCKED','PENDING')`;
     const unknownUnits = opts.unitIds?.length ? opts.unitIds : projectScope?.unitIds;
     if (unknownUnits?.length) {
-      unknownSql += ` AND unitId IN (${unknownUnits.map(() => '?').join(',')})`;
-      unknownArgs.push(...unknownUnits);
+      unknownSql += ' AND unitId IN (SELECT value FROM json_each(?))';
+      unknownArgs.push(JSON.stringify(unknownUnits));
     }
     unknownSql += ' GROUP BY unitId';
-    let unknowns = this.db.prepare(unknownSql).all(...unknownArgs as never[]) as Array<{ unitId: string; n: number }>;
+    let unknowns = this.stmt(unknownSql).all(...unknownArgs as never[]) as Array<{ unitId: string; n: number }>;
     if (opts.platform) {
       const platforms = this.unitPlatforms(unknowns.map((u) => u.unitId));
       unknowns = unknowns.filter((u) => {
@@ -989,7 +1297,7 @@ export class Core {
         return p === opts.platform || (opts.includeGlobal && p === null);
       });
     }
-    const release = this.db.prepare('SELECT releaseId, createdAt FROM releases ORDER BY createdAt DESC LIMIT 1').get() as { releaseId?: string; createdAt?: string } | undefined;
+    const release = this.stmt('SELECT releaseId, createdAt FROM releases ORDER BY createdAt DESC LIMIT 1').get() as { releaseId?: string; createdAt?: string } | undefined;
     // Pack identity (R3): deterministic packId over (taskHash, platform,
     // sessionId, scope). Same input in the same session returns the same packId
     // and refreshes claimIdsJson in place — no row spam. lastIssuedAt tracks the
@@ -1005,7 +1313,7 @@ export class Core {
     const scopeKey = projectScope?.key ?? null;
     const packId = `pack-${id(`${taskHash}|${opts.platform ?? ''}|${sessionId}|${scopeKey ?? ''}`)}`;
     const issuedAt = now();
-    this.db.prepare(`INSERT INTO packs(packId,task,platform,claimIdsJson,createdAt,taskHash,sessionId,lastIssuedAt,scopeKey) VALUES (?,?,?,?,?,?,?,?,?)
+    this.stmt(`INSERT INTO packs(packId,task,platform,claimIdsJson,createdAt,taskHash,sessionId,lastIssuedAt,scopeKey) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(packId) DO UPDATE SET claimIdsJson=excluded.claimIdsJson, lastIssuedAt=excluded.lastIssuedAt`)
       .run(packId, cleanTask, opts.platform ?? null, JSON.stringify(claims.map((c) => c.claimId)), issuedAt, taskHash, sessionId, issuedAt, scopeKey);
     // Store hygiene rides the pack because the pack is the one caller that
@@ -1026,44 +1334,55 @@ export class Core {
       const gaps = this.knowledgeGaps({ platform: opts.platform });
       // PENDING candidates scoped like the conflict surface: explicit units
       // win, then platform (via the case's platform tag); with neither, the
-      // whole queue counts.
+      // whole queue counts. One query computes count, top-3 and oldest (first row).
       const pendingWhere: string[] = ["c.status = 'PENDING'"];
       const pendingArgs: unknown[] = [];
       const pendingUnits = opts.unitIds?.length ? opts.unitIds : projectScope?.unitIds;
+      const pendingScoped = Boolean(pendingUnits?.length || opts.platform);
       if (pendingUnits?.length) {
-        pendingWhere.push(`cs.unitId IN (${pendingUnits.map(() => '?').join(',')})`);
-        pendingArgs.push(...pendingUnits);
+        pendingWhere.push('cs.unitId IN (SELECT value FROM json_each(?))');
+        pendingArgs.push(JSON.stringify(pendingUnits));
       } else if (opts.platform) {
         pendingWhere.push(opts.includeGlobal ? "(cs.platform = ? OR cs.platform IS NULL)" : 'cs.platform = ?');
         pendingArgs.push(opts.platform);
       }
-      const pendingTotal = (this.db.prepare(
-        `SELECT COUNT(*) AS n FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId WHERE ${pendingWhere.join(' AND ')}`
-      ).get(...pendingArgs as never[]) as { n: number }).n;
-      // node:sqlite .all() returns Record<string,unknown>[]; the SELECT list is
-      // the shape contract, asserted once here for the whole row set.
-      const pendingTop = this.db.prepare(
-        `SELECT c.candidateId, c.statement, c.createdAt, cs.platform, cs.task AS caseTask
+      const pendingRows = this.stmt(
+        `SELECT c.candidateId, c.statement, c.createdAt, cs.platform, cs.task AS caseTask,
+                COUNT(*) OVER () AS totalCount
          FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId
-         WHERE ${pendingWhere.join(' AND ')} ORDER BY c.createdAt ASC LIMIT 3`
-      ).all(...pendingArgs as never[]) as PackDiagnostics['pendingTop'];
-      const oldestRow = this.db.prepare(
-        `SELECT MIN(c.createdAt) AS oldest FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId WHERE ${pendingWhere.join(' AND ')}`
-      ).get(...pendingArgs as never[]) as { oldest: string | null } | undefined;
+         WHERE ${pendingWhere.join(' AND ')} ORDER BY c.createdAt ASC LIMIT 3`,
+      ).all(...pendingArgs as never[]) as Array<{
+        candidateId: string; statement: string; createdAt: string; platform: string | null; caseTask: string | null; totalCount: number;
+      }>;
+      const pendingTotal = pendingRows.length ? Number(pendingRows[0].totalCount) : 0;
+      const pendingTop: PackDiagnostics['pendingTop'] = pendingRows.map((r) => ({
+        candidateId: r.candidateId,
+        statement: r.statement,
+        createdAt: r.createdAt,
+        platform: r.platform,
+        caseTask: r.caseTask,
+      }));
       const ageDays = (iso: string | null | undefined): number => {
         const ms = iso ? Date.parse(iso) : NaN;
         return Number.isFinite(ms) ? Math.max(0, Math.round(((Date.now() - ms) / 86400_000) * 10) / 10) : 0;
       };
-      const pendingOldestDays = ageDays(oldestRow?.oldest);
+      const pendingOldestDays = ageDays(pendingRows[0]?.createdAt);
       // The scoped count is silent about debt in another platform or project, so a
       // task-scoped pack can report healthy while the promotion gate stays red.
       // The alert is driven by the store-wide queue: the only thing adjudication
       // would have to drain.
-      const storePending = this.db.prepare(
-        "SELECT COUNT(*) AS n, MIN(createdAt) AS oldest FROM candidates WHERE status = 'PENDING'"
-      ).get() as { n: number; oldest: string | null };
-      const storePendingCount = storePending.n;
-      const storePendingOldestDays = ageDays(storePending.oldest);
+      let storePendingCount: number;
+      let storePendingOldestDays: number;
+      if (!pendingScoped) {
+        storePendingCount = pendingTotal;
+        storePendingOldestDays = pendingOldestDays;
+      } else {
+        const storePending = this.stmt(
+          "SELECT COUNT(*) AS n, MIN(createdAt) AS oldest FROM candidates WHERE status = 'PENDING'",
+        ).get() as { n: number; oldest: string | null };
+        storePendingCount = storePending.n;
+        storePendingOldestDays = ageDays(storePending.oldest);
+      }
       const pendingAlert = storePendingCount >= envNumber('ANTIFAN_CORE_PENDING_ALERT_COUNT', 25)
         && storePendingOldestDays >= envNumber('ANTIFAN_CORE_PENDING_ALERT_DAYS', 3);
       const gapKinds = (gaps.gaps as PackDiagnostics['gapKinds'])
@@ -1104,21 +1423,21 @@ export class Core {
     let packPlatform: string | null = null;
     let injected: string[] = [];
     if (opts.packId) {
-      const pack = this.db.prepare('SELECT * FROM packs WHERE packId = ?').get(opts.packId) as { claimIdsJson: string; platform: string | null } | undefined;
+      const pack = this.stmt('SELECT * FROM packs WHERE packId = ?').get(opts.packId) as { claimIdsJson: string; platform: string | null } | undefined;
       if (!pack) throw new Error(`unknown packId ${opts.packId}`);
       packPlatform = pack.platform;
       const claimIds = JSON.parse(pack.claimIdsJson) as string[];
       injected = this.injectedClaimsForPacks([opts.packId]);
       revisions = claimIds.length
-        ? (this.db.prepare(`SELECT DISTINCT revision FROM evidence WHERE revision IS NOT NULL AND claimId IN (${claimIds.map(() => '?').join(',')})`).all(...claimIds as never[]) as Array<{ revision: string }>).map((r) => r.revision)
+        ? (this.stmt('SELECT DISTINCT revision FROM evidence WHERE revision IS NOT NULL AND claimId IN (SELECT value FROM json_each(?))').all(JSON.stringify(claimIds)) as Array<{ revision: string }>).map((r) => r.revision)
         : [];
     } else {
-      revisions = (this.db.prepare('SELECT DISTINCT revision FROM evidence WHERE revision IS NOT NULL').all() as Array<{ revision: string }>).map((r) => r.revision);
+      revisions = (this.stmt('SELECT DISTINCT revision FROM evidence WHERE revision IS NOT NULL').all() as Array<{ revision: string }>).map((r) => r.revision);
     }
     const receiptId = `rcpt-${uuid()}`;
     const task = this.clean(opts.task);
     const recommendation = this.clean(opts.recommendation);
-    this.db.prepare('INSERT INTO receipts(receiptId,taskContext,packId,evidenceRevisions,recommendation,abstained,createdAt) VALUES (?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO receipts(receiptId,taskContext,packId,evidenceRevisions,recommendation,abstained,createdAt) VALUES (?,?,?,?,?,?,?)')
       .run(receiptId, task, opts.packId ?? null, JSON.stringify(revisions), recommendation, opts.abstained ? 1 : 0, now());
     // A substantiated receipt reinforces the claims the pack really injected; an
     // abstained one records WHAT was not known as an unknown (same identity as the
@@ -1160,7 +1479,7 @@ export class Core {
     const packIds = [...new Set((Array.isArray(o.packIds) ? o.packIds : []).filter((p): p is string => typeof p === 'string' && p !== ''))];
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('INSERT INTO cases(caseId,task,context,outcome,verificationRef,unitId,platform,createdAt,namespace,projectRoot) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      this.stmt('INSERT INTO cases(caseId,task,context,outcome,verificationRef,unitId,platform,createdAt,namespace,projectRoot) VALUES (?,?,?,?,?,?,?,?,?,?)')
         .run(caseId, o.task, o.context ?? null, o.outcome, o.verificationRef ?? null, o.unitId ?? null, platform, now(), caseNs, o.projectRoot ?? null);
       const { observationId } = this.writeObservation('ingestOutcome', 'TASK_OUTCOME',
         { task: o.task, outcome: o.outcome, caseId, candidateId: candidateIds[0], candidateIds, unitId: o.unitId ?? null, platform, verificationRef: o.verificationRef ?? null, packIds });
@@ -1170,7 +1489,7 @@ export class Core {
         verificationNode = this.writeExperienceNode('VERIFICATION', o.verificationRef, `verification ${o.verificationRef}`, null);
         this.writeExperienceEdge(taskNode, verificationNode, 'VERIFIED_BY', observationId);
       }
-      const insert = this.db.prepare('INSERT INTO candidates(candidateId,caseId,statement,kind,evidenceJson,status,createdAt) VALUES (?,?,?,?,?,?,?)');
+      const insert = this.stmt('INSERT INTO candidates(candidateId,caseId,statement,kind,evidenceJson,status,createdAt) VALUES (?,?,?,?,?,?,?)');
       for (const it of items) {
         const lessonNode = this.writeExperienceNode('LESSON', it.candidateId, it.statement, null);
         this.writeExperienceEdge(taskNode, lessonNode, 'PRODUCED', observationId);
@@ -1186,7 +1505,7 @@ export class Core {
           verificationNode,
         }), 'PENDING', now());
       }
-      const link = this.db.prepare('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) VALUES (?,?,?)');
+      const link = this.stmt('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) VALUES (?,?,?)');
       for (const packId of packIds) link.run(caseId, packId, linkKind);
       // A verified outcome is the success signal that earns reinforcement for the claims its packs injected.
       if (packIds.length && o.verificationRef) this.applyReinforcement(this.injectedClaimsForPacks(packIds), utcDay());
@@ -1202,34 +1521,34 @@ export class Core {
     const { fromCaseId, intoCaseId } = opts ?? ({} as { fromCaseId: string; intoCaseId: string });
     if (typeof fromCaseId !== 'string' || typeof intoCaseId !== 'string' || !fromCaseId || !intoCaseId) throw new Error('mergeCase needs {"fromCaseId","intoCaseId"}');
     if (fromCaseId === intoCaseId) throw new Error('fromCaseId and intoCaseId are the same case');
-    const has = this.db.prepare('SELECT 1 FROM cases WHERE caseId=?');
+    const has = this.stmt('SELECT 1 FROM cases WHERE caseId=?');
     for (const id of [fromCaseId, intoCaseId]) if (!has.get(id)) throw new Error(`case not found: ${id}`);
-    const taskNodeOf = (id: string) => (this.db.prepare("SELECT nodeId FROM experience_nodes WHERE kind='TASK' AND refId=?").get(id) as { nodeId: string } | undefined)?.nodeId ?? null;
+    const taskNodeOf = (id: string) => (this.stmt("SELECT nodeId FROM experience_nodes WHERE kind='TASK' AND refId=?").get(id) as { nodeId: string } | undefined)?.nodeId ?? null;
     const fromNode = taskNodeOf(fromCaseId);
     const intoNode = taskNodeOf(intoCaseId);
     this.db.exec('BEGIN');
     try {
-      const rows = this.db.prepare('SELECT candidateId, evidenceJson FROM candidates WHERE caseId=?').all(fromCaseId) as { candidateId: string; evidenceJson: string | null }[];
-      const upd = this.db.prepare('UPDATE candidates SET caseId=?, evidenceJson=? WHERE candidateId=?');
+      const rows = this.stmt('SELECT candidateId, evidenceJson FROM candidates WHERE caseId=?').all(fromCaseId) as { candidateId: string; evidenceJson: string | null }[];
+      const upd = this.stmt('UPDATE candidates SET caseId=?, evidenceJson=? WHERE candidateId=?');
       for (const r of rows) {
         let ev: Record<string, unknown> | null = null;
         try { ev = r.evidenceJson ? JSON.parse(r.evidenceJson) : null; } catch { ev = null; }
         if (ev && typeof ev === 'object') { ev.caseId = intoCaseId; if (intoNode) ev.taskNode = intoNode; }
         upd.run(intoCaseId, ev ? JSON.stringify(ev) : r.evidenceJson, r.candidateId);
       }
-      this.db.prepare('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) SELECT ?, packId, link FROM outcome_pack_links WHERE caseId=?').run(intoCaseId, fromCaseId);
-      const links = Number(this.db.prepare('DELETE FROM outcome_pack_links WHERE caseId=?').run(fromCaseId).changes);
+      this.stmt('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) SELECT ?, packId, link FROM outcome_pack_links WHERE caseId=?').run(intoCaseId, fromCaseId);
+      const links = Number(this.stmt('DELETE FROM outcome_pack_links WHERE caseId=?').run(fromCaseId).changes);
       let edges = 0;
       if (fromNode) {
         if (intoNode) {
-          edges += Number(this.db.prepare('UPDATE experience_edges SET fromNodeId=? WHERE fromNodeId=?').run(intoNode, fromNode).changes);
-          edges += Number(this.db.prepare('UPDATE experience_edges SET toNodeId=? WHERE toNodeId=?').run(intoNode, fromNode).changes);
+          edges += Number(this.stmt('UPDATE experience_edges SET fromNodeId=? WHERE fromNodeId=?').run(intoNode, fromNode).changes);
+          edges += Number(this.stmt('UPDATE experience_edges SET toNodeId=? WHERE toNodeId=?').run(intoNode, fromNode).changes);
         } else {
-          this.db.prepare('UPDATE experience_nodes SET refId=? WHERE nodeId=?').run(intoCaseId, fromNode);
+          this.stmt('UPDATE experience_nodes SET refId=? WHERE nodeId=?').run(intoCaseId, fromNode);
         }
-        if (intoNode) this.db.prepare('DELETE FROM experience_nodes WHERE nodeId=?').run(fromNode);
+        if (intoNode) this.stmt('DELETE FROM experience_nodes WHERE nodeId=?').run(fromNode);
       }
-      this.db.prepare('DELETE FROM cases WHERE caseId=?').run(fromCaseId);
+      this.stmt('DELETE FROM cases WHERE caseId=?').run(fromCaseId);
       this.db.exec('COMMIT');
       return { fromCaseId, intoCaseId, candidatesMoved: rows.length, packLinksMoved: links, edgesMoved: edges };
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
@@ -1247,7 +1566,7 @@ export class Core {
     const stored = typeof payload === 'string'
       ? sanitizeText(payload, this.redaction).text
       : JSON.stringify(this.clean(payload ?? null));
-    this.db.prepare('INSERT INTO observations(id,source,kind,payload,ingestedAt) VALUES (?,?,?,?,?)')
+    this.stmt('INSERT INTO observations(id,source,kind,payload,ingestedAt) VALUES (?,?,?,?,?)')
       .run(observationId, source, kind, stored, now());
     return { observationId };
   }
@@ -1262,31 +1581,31 @@ export class Core {
       throw new Error('authority required — adjudication needs an explicit human authority');
     const scope = opts.scope ?? 'production';
     if (scope !== 'production' && scope !== 'acceptance-test') throw new Error(`invalid scope ${scope}`);
-    const cand = this.db.prepare('SELECT * FROM candidates WHERE candidateId = ?').get(opts.candidateId) as { status: string } | undefined;
+    const cand = this.stmt('SELECT * FROM candidates WHERE candidateId = ?').get(opts.candidateId) as { status: string } | undefined;
     if (!cand) throw new Error(`unknown candidate ${opts.candidateId}`);
     const adjId = `adj-${uuid()}`;
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('INSERT INTO adjudications(id,candidateId,decision,authority,rationale,at,scope) VALUES (?,?,?,?,?,?,?)')
+      this.stmt('INSERT INTO adjudications(id,candidateId,decision,authority,rationale,at,scope) VALUES (?,?,?,?,?,?,?)')
         .run(adjId, opts.candidateId, opts.decision, opts.authority, opts.rationale == null ? null : this.clean(opts.rationale), now(), scope);
       const status = opts.decision === 'PROMOTE' ? 'PROMOTED' : opts.decision === 'REJECT' ? 'REJECTED' : 'SUPERSEDED';
-      this.db.prepare('UPDATE candidates SET status = ? WHERE candidateId = ?').run(status, opts.candidateId);
+      this.stmt('UPDATE candidates SET status = ? WHERE candidateId = ?').run(status, opts.candidateId);
       if (opts.decision === 'PROMOTE') {
         // Materialize the promoted outcome as a claim so query/contextPack/
         // recommend can see it; candidates alone are invisible to retrieval.
-        const full = this.db.prepare('SELECT c.*, s.unitId AS caseUnitId, s.platform AS casePlatform, s.namespace AS caseNamespace, s.verificationRef AS caseVerificationRef FROM candidates c LEFT JOIN cases s ON s.caseId = c.caseId WHERE c.candidateId = ?')
+        const full = this.stmt('SELECT c.*, s.unitId AS caseUnitId, s.platform AS casePlatform, s.namespace AS caseNamespace, s.verificationRef AS caseVerificationRef FROM candidates c LEFT JOIN cases s ON s.caseId = c.caseId WHERE c.candidateId = ?')
           .get(opts.candidateId) as { statement: string; kind: string; evidenceJson: string | null; caseUnitId: string | null; casePlatform: string | null; caseNamespace: string | null; caseVerificationRef: string | null } | undefined;
         if (full) {
           const claimId = `claim-${opts.candidateId}`;
           const claimNs = full.caseNamespace ?? (full.casePlatform ? 'PLATFORM_KNOWLEDGE' : 'ANTIFAN_ENGINEERING');
-          this.db.prepare(`INSERT INTO claims(claimId,unitId,statement,kind,status,extractorVersion,createdAt,confidence,sourceKind,subject,contextPlatform,namespace,authority)
+          this.stmt(`INSERT INTO claims(claimId,unitId,statement,kind,status,extractorVersion,createdAt,confidence,sourceKind,subject,contextPlatform,namespace,authority)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(claimId) DO UPDATE SET statement=excluded.statement, status='PROMOTED', namespace=COALESCE(excluded.namespace, claims.namespace)`)
             .run(claimId, full.caseUnitId ?? 'learning-loop', full.statement, full.kind, 'PROMOTED', 'adjudication', now(), 'observed', 'adjudication', opts.candidateId, full.casePlatform ?? null, claimNs, 'adjudication');
-          this.db.prepare('DELETE FROM claims_fts WHERE claimId = ?').run(claimId);
-          this.db.prepare('INSERT INTO claims_fts(rowid,statement,kind,unitId,claimId) VALUES ((SELECT rowid FROM claims WHERE claimId=?),?,?,?,?)')
+          this.stmt('DELETE FROM claims_fts WHERE rowid = (SELECT rowid FROM claims WHERE claimId = ?)').run(claimId);
+          this.stmt('INSERT INTO claims_fts(rowid,statement,kind,unitId,claimId) VALUES ((SELECT rowid FROM claims WHERE claimId=?),?,?,?,?)')
             .run(claimId, full.statement, full.kind, full.caseUnitId ?? 'learning-loop', claimId);
-          this.db.prepare('INSERT OR REPLACE INTO evidence(id,claimId,entryId,revision,path,anchor) VALUES (?,?,?,?,?,?)')
+          this.stmt('INSERT OR REPLACE INTO evidence(id,claimId,entryId,revision,path,anchor) VALUES (?,?,?,?,?,?)')
             .run(id(`${claimId}${adjId}`), claimId, null, full.caseVerificationRef ?? null, null, `adjudication:${adjId}`);
         }
       }
@@ -1302,15 +1621,15 @@ export class Core {
     const where = opts?.status ? 'WHERE status = ?' : "WHERE status = 'PENDING'";
     const args = opts?.status ? [opts.status] : [];
     const limit = Math.max(1, Math.min(opts?.limit ?? 200, 1000));
-    const rows = this.db.prepare(`SELECT * FROM candidates ${where} ORDER BY createdAt ASC LIMIT ?`).all(...args as never[], limit);
+    const rows = this.stmt(`SELECT * FROM candidates ${where} ORDER BY createdAt ASC LIMIT ?`).all(...args as never[], limit);
     return opts?.triage ? this.triageCandidates(rows as Array<Record<string, unknown>>) : rows;
   }
 
   // Advisory only: the recommendation never adjudicates anything. Duplicate
   // detection is by normalized statement within the returned page (earliest wins).
   private triageCandidates(rows: Array<Record<string, unknown>>) {
-    const caseRef = this.db.prepare('SELECT verificationRef FROM cases WHERE caseId = ?');
-    const isReceipt = this.db.prepare('SELECT 1 AS x FROM receipts WHERE receiptId = ?');
+    const caseRef = this.stmt('SELECT verificationRef FROM cases WHERE caseId = ?');
+    const isReceipt = this.stmt('SELECT 1 AS x FROM receipts WHERE receiptId = ?');
     const firstByKey = new Map<string, string>();
     return rows.map((r) => {
       const statement = String(r.statement ?? '');
@@ -1358,42 +1677,42 @@ export class Core {
     const releaseId = `rel-${uuid()}`;
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('INSERT INTO releases(releaseId,createdAt,note) VALUES (?,?,?)').run(releaseId, now(), note ?? null);
-      this.db.prepare('INSERT INTO release_claims(releaseId,claimId,status) SELECT ?, claimId, status FROM claims').run(releaseId);
-      this.db.prepare('INSERT INTO release_candidates(releaseId,candidateId,status) SELECT ?, candidateId, status FROM candidates').run(releaseId);
+      this.stmt('INSERT INTO releases(releaseId,createdAt,note) VALUES (?,?,?)').run(releaseId, now(), note ?? null);
+      this.stmt('INSERT INTO release_claims(releaseId,claimId,status) SELECT ?, claimId, status FROM claims').run(releaseId);
+      this.stmt('INSERT INTO release_candidates(releaseId,candidateId,status) SELECT ?, candidateId, status FROM candidates').run(releaseId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     return { releaseId };
   }
 
   rollback(releaseId: string) {
-    const rel = this.db.prepare('SELECT * FROM releases WHERE releaseId = ?').get(releaseId);
+    const rel = this.stmt('SELECT * FROM releases WHERE releaseId = ?').get(releaseId);
     if (!rel) throw new Error(`unknown release ${releaseId}`);
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('DELETE FROM claims_fts WHERE claimId NOT IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId);
-      this.db.prepare('DELETE FROM adjudications WHERE candidateId NOT IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId);
+      this.stmt('DELETE FROM claims_fts WHERE claimId NOT IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId);
+      this.stmt('DELETE FROM adjudications WHERE candidateId NOT IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId);
       // Adjudications recorded AFTER the snapshot for candidates that existed at
       // snapshot time must also go — otherwise a rolled-back PENDING candidate
       // keeps the adjudication that promoted it.
-      this.db.prepare(`DELETE FROM adjudications WHERE at > (SELECT createdAt FROM releases WHERE releaseId = ?)
+      this.stmt(`DELETE FROM adjudications WHERE at > (SELECT createdAt FROM releases WHERE releaseId = ?)
         AND candidateId IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)`).run(releaseId, releaseId);
       // Claims materialized after the snapshot (e.g. by adjudicate PROMOTE) are
       // not in release_claims and must be removed, not just re-stated — a true
       // rollback restores the claim SET, not only claim statuses.
-      this.db.prepare('DELETE FROM claims WHERE claimId NOT IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId);
-      this.db.prepare('UPDATE claims SET status = (SELECT status FROM release_claims WHERE release_claims.releaseId = ? AND release_claims.claimId = claims.claimId) WHERE claimId IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId, releaseId);
-      this.db.prepare('DELETE FROM candidates WHERE candidateId NOT IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId);
-      this.db.prepare('UPDATE candidates SET status = (SELECT status FROM release_candidates WHERE release_candidates.releaseId = ? AND release_candidates.candidateId = candidates.candidateId) WHERE candidateId IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId, releaseId);
-      this.db.prepare('DELETE FROM cases WHERE caseId NOT IN (SELECT caseId FROM candidates WHERE caseId IS NOT NULL)').run();
+      this.stmt('DELETE FROM claims WHERE claimId NOT IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId);
+      this.stmt('UPDATE claims SET status = (SELECT status FROM release_claims WHERE release_claims.releaseId = ? AND release_claims.claimId = claims.claimId) WHERE claimId IN (SELECT claimId FROM release_claims WHERE releaseId = ?)').run(releaseId, releaseId);
+      this.stmt('DELETE FROM candidates WHERE candidateId NOT IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId);
+      this.stmt('UPDATE candidates SET status = (SELECT status FROM release_candidates WHERE release_candidates.releaseId = ? AND release_candidates.candidateId = candidates.candidateId) WHERE candidateId IN (SELECT candidateId FROM release_candidates WHERE releaseId = ?)').run(releaseId, releaseId);
+      this.stmt('DELETE FROM cases WHERE caseId NOT IN (SELECT caseId FROM candidates WHERE caseId IS NOT NULL)').run();
       // The v7 learning surfaces are append-only and timestamped, so nothing
       // recorded after the snapshot belongs to it. Restoring claims and
       // candidates alone would leave a rolled-back release's observations and
       // experience graph in place, still readable by later queries.
       const cutoff = '(SELECT createdAt FROM releases WHERE releaseId = ?)';
-      this.db.prepare(`DELETE FROM experience_edges WHERE createdAt > ${cutoff}`).run(releaseId);
-      this.db.prepare(`DELETE FROM experience_nodes WHERE createdAt > ${cutoff}`).run(releaseId);
-      this.db.prepare('DELETE FROM observations WHERE ingestedAt > (SELECT createdAt FROM releases WHERE releaseId = ?)').run(releaseId);
+      this.stmt(`DELETE FROM experience_edges WHERE createdAt > ${cutoff}`).run(releaseId);
+      this.stmt(`DELETE FROM experience_nodes WHERE createdAt > ${cutoff}`).run(releaseId);
+      this.stmt('DELETE FROM observations WHERE ingestedAt > (SELECT createdAt FROM releases WHERE releaseId = ?)').run(releaseId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     return { releaseId, restored: true };
@@ -1406,27 +1725,27 @@ export class Core {
   }
 
   supersede(opts: { claimId: string; byClaimId: string; at?: string }) {
-    const target = this.db.prepare('SELECT claimId FROM claims WHERE claimId = ?').get(opts.claimId);
-    const source = this.db.prepare('SELECT claimId FROM claims WHERE claimId = ?').get(opts.byClaimId);
+    const target = this.stmt('SELECT claimId FROM claims WHERE claimId = ?').get(opts.claimId);
+    const source = this.stmt('SELECT claimId FROM claims WHERE claimId = ?').get(opts.byClaimId);
     if (!target || !source) throw new Error('supersede requires both claims to exist');
     this.db.exec('BEGIN');
     try {
-      this.db.prepare("UPDATE claims SET status = 'SUPERSEDED', supersededBy = ? WHERE claimId = ?").run(opts.byClaimId, opts.claimId);
+      this.stmt("UPDATE claims SET status = 'SUPERSEDED', supersededBy = ? WHERE claimId = ?").run(opts.byClaimId, opts.claimId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     return { superseded: opts.claimId, by: opts.byClaimId };
   }
 
   domain(name: string) {
-    const units = this.db.prepare(
+    const units = this.stmt(
       `SELECT DISTINCT u.* FROM units u WHERE u.kind = ?
        OR u.unitId IN (SELECT unitId FROM claims WHERE contextPlatform = ?)
        OR u.unitId IN (SELECT unitId FROM skills WHERE name LIKE ? OR namespace LIKE ?)
        OR u.relPath LIKE ?`,
     ).all(name, name, `%${name}%`, `%${name}%`, `%${name}%`) as Array<Record<string, unknown>>;
-    const claims = this.db.prepare('SELECT * FROM claims WHERE contextPlatform = ? OR kind = ? OR subject = ? LIMIT 500').all(name, name, name) as Array<Record<string, unknown>>;
-    const skills = this.db.prepare('SELECT * FROM skills WHERE akDisposition != ? AND (name LIKE ? OR namespace LIKE ? OR ? = ?)').all('EXCLUDED_AK_SKILL', `%${name}%`, `%${name}%`, name, '*');
-    const gaps = this.db.prepare("SELECT unitId, COUNT(*) AS n FROM artifacts WHERE disposition IN ('BLOCKED','PENDING') GROUP BY unitId").all();
+    const claims = this.stmt('SELECT * FROM claims WHERE contextPlatform = ? OR kind = ? OR subject = ? LIMIT 500').all(name, name, name) as Array<Record<string, unknown>>;
+    const skills = this.stmt('SELECT * FROM skills WHERE akDisposition != ? AND (name LIKE ? OR namespace LIKE ? OR ? = ?)').all('EXCLUDED_AK_SKILL', `%${name}%`, `%${name}%`, name, '*');
+    const gaps = this.stmt("SELECT unitId, COUNT(*) AS n FROM artifacts WHERE disposition IN ('BLOCKED','PENDING') GROUP BY unitId").all();
     return { domain: name, units, claims, eligibleSkills: skills, gaps, insufficientEvidence: claims.length === 0 && units.length === 0 };
   }
 
@@ -1468,7 +1787,7 @@ export class Core {
   // absent selector binds NULL, which matches nothing, so an entryId-only call
   // cannot match evidence whose path is empty.
   private markClaimsFromSource(status: string, opts: { entryId?: string; path?: string }): number {
-    const res = this.db.prepare(
+    const res = this.stmt(
       `UPDATE claims SET status = ? WHERE claimId IN (
          SELECT claimId FROM evidence WHERE entryId = ?
          UNION SELECT claimId FROM evidence WHERE path = ?
@@ -1486,7 +1805,7 @@ export class Core {
 
   private writeExperienceNode(kind: string, refId: string | null, label: string | null, context: string | null) {
     const nodeId = `exp-${uuid()}`;
-    this.db.prepare('INSERT INTO experience_nodes(nodeId,kind,refId,label,context,createdAt) VALUES (?,?,?,?,?,?)')
+    this.stmt('INSERT INTO experience_nodes(nodeId,kind,refId,label,context,createdAt) VALUES (?,?,?,?,?,?)')
       .run(nodeId, kind, refId, label, context, now());
     return nodeId;
   }
@@ -1498,7 +1817,7 @@ export class Core {
 
   private writeExperienceEdge(fromNodeId: string, toNodeId: string, kind: string, evidence: string | null) {
     const edgeId = `edge-${uuid()}`;
-    this.db.prepare('INSERT INTO experience_edges(edgeId,fromNodeId,toNodeId,kind,evidence,createdAt) VALUES (?,?,?,?,?,?)')
+    this.stmt('INSERT INTO experience_edges(edgeId,fromNodeId,toNodeId,kind,evidence,createdAt) VALUES (?,?,?,?,?,?)')
       .run(edgeId, fromNodeId, toNodeId, kind, evidence, now());
     return edgeId;
   }
@@ -1507,13 +1826,15 @@ export class Core {
     const visited = new Set<string>();
     const chain: Array<Record<string, unknown>> = [];
     const queue: Array<{ id: string; d: number }> = [{ id: fromNodeId, d: 0 }];
+    const nodeStmt = this.stmt('SELECT * FROM experience_nodes WHERE nodeId = ?');
+    const edgesStmt = this.stmt('SELECT * FROM experience_edges WHERE fromNodeId = ?');
     while (queue.length && chain.length < 200) {
       const { id: nid, d } = queue.shift()!;
       if (visited.has(nid) || d > depth) continue;
       visited.add(nid);
-      const node = this.db.prepare('SELECT * FROM experience_nodes WHERE nodeId = ?').get(nid) as Record<string, unknown> | undefined;
+      const node = nodeStmt.get(nid) as Record<string, unknown> | undefined;
       if (!node) continue;
-      const edges = this.db.prepare('SELECT * FROM experience_edges WHERE fromNodeId = ?').all(nid) as Array<Record<string, unknown>>;
+      const edges = edgesStmt.all(nid) as Array<Record<string, unknown>>;
       chain.push({ ...node, edges });
       for (const e of edges) queue.push({ id: e.toNodeId as string, d: d + 1 });
     }
@@ -1524,7 +1845,7 @@ export class Core {
   recordAntiPattern(opts: { name: string; whatNotToDo?: string; symptoms?: string; evidence?: string; affectedPlatform?: string; replacement?: string }) {
     opts = this.clean(opts);
     const patternId = `ap-${uuid()}`;
-    this.db.prepare('INSERT INTO anti_patterns(patternId,name,whatNotToDo,symptoms,evidence,affectedPlatform,replacement,status,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO anti_patterns(patternId,name,whatNotToDo,symptoms,evidence,affectedPlatform,replacement,status,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(patternId, opts.name, opts.whatNotToDo ?? null, opts.symptoms ?? null, opts.evidence ?? null, opts.affectedPlatform ?? null, opts.replacement ?? null, 'OBSERVED', now());
     return { patternId };
   }
@@ -1535,14 +1856,14 @@ export class Core {
     if (opts?.platform) { where.push('affectedPlatform = ?'); args.push(opts.platform); }
     if (opts?.status) { where.push('status = ?'); args.push(opts.status); }
     const sql = `SELECT * FROM anti_patterns${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY createdAt DESC LIMIT ? OFFSET ?`;
-    return this.db.prepare(sql).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(sql).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Workaround Library (§29) ------------------------------------------
   recordWorkaround(opts: { problem: string; condition?: string; solution?: string; reason?: string; platform?: string; version?: string; evidence?: string }) {
     opts = this.clean(opts);
     const workaroundId = `wa-${uuid()}`;
-    this.db.prepare('INSERT INTO workarounds(workaroundId,problem,condition,solution,reason,platform,version,evidence,stillValid,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO workarounds(workaroundId,problem,condition,solution,reason,platform,version,evidence,stillValid,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?)')
       .run(workaroundId, opts.problem, opts.condition ?? null, opts.solution ?? null, opts.reason ?? null, opts.platform ?? null, opts.version ?? null, opts.evidence ?? null, 1, now());
     return { workaroundId };
   }
@@ -1553,14 +1874,14 @@ export class Core {
     if (opts?.platform) { where.push('platform = ?'); args.push(opts.platform); }
     if (opts?.stillValid !== undefined) { where.push('stillValid = ?'); args.push(opts.stillValid ? 1 : 0); }
     const sql = `SELECT * FROM workarounds${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY createdAt DESC LIMIT ? OFFSET ?`;
-    return this.db.prepare(sql).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(sql).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Fix Patterns (§31) -------------------------------------------------
   recordFixPattern(opts: { before?: string; after?: string; why?: string; evidence?: string; lesson?: string; platform?: string }) {
     opts = this.clean(opts);
     const fixId = `fix-${uuid()}`;
-    this.db.prepare('INSERT INTO fix_patterns(fixId,before,after,why,evidence,lesson,platform,createdAt) VALUES (?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO fix_patterns(fixId,before,after,why,evidence,lesson,platform,createdAt) VALUES (?,?,?,?,?,?,?,?)')
       .run(fixId, opts.before ?? null, opts.after ?? null, opts.why ?? null, opts.evidence ?? null, opts.lesson ?? null, opts.platform ?? null, now());
     return { fixId };
   }
@@ -1568,7 +1889,7 @@ export class Core {
   fixPatterns(opts?: { platform?: string } & ListPage) {
     const where = opts?.platform ? 'WHERE platform = ?' : '';
     const args = opts?.platform ? [opts.platform] : [];
-    return this.db.prepare(`SELECT * FROM fix_patterns ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts, 50));
+    return this.stmt(`SELECT * FROM fix_patterns ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts, 50));
   }
 
   // ---- v4: Case-Based Reasoning (§16) ----------------------------------------
@@ -1587,44 +1908,45 @@ export class Core {
     const claimNsPred = opts.namespace ? 'AND c.namespace = ?' : '';
     if (opts.namespace) claimArgs.push(opts.namespace);
     const claims = terms.length
-      ? this.db.prepare(`SELECT c.*, bm25(claims_fts) AS rank FROM claims_fts f JOIN claims c ON c.claimId = f.claimId WHERE claims_fts MATCH ? AND c.status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED') AND ${policyPred} AND ${claimPred} ${claimNsPred} ORDER BY rank LIMIT ?`).all(orQ, ...claimArgs as never[], limit)
+      ? this.stmt(`SELECT c.*, bm25(claims_fts) AS rank FROM claims_fts f JOIN claims c ON c.claimId = f.claimId WHERE claims_fts MATCH ? AND c.status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED') AND ${policyPred} AND ${claimPred} ${claimNsPred} ORDER BY rank LIMIT ?`).all(orQ, ...claimArgs as never[], limit)
       : [];
+    const compiledTerms = compileCoverageTerms(contentTerms);
     const caseArgs: unknown[] = [];
     const casePred = this.platformPredicate('platform', opts, caseArgs);
     const caseNsPred = opts.namespace ? 'AND namespace = ?' : '';
     if (opts.namespace) caseArgs.push(opts.namespace);
-    const cases = this.similarRows('cases', ['task', 'context'], opts.task, contentTerms, `${casePred} ${caseNsPred}`, caseArgs, limit);
+    const cases = this.similarRows('cases', ['task', 'context'], opts.task, compiledTerms, `${casePred} ${caseNsPred}`, caseArgs, limit);
     const decArgs: unknown[] = [];
     const decPred = this.platformPredicate('platform', opts, decArgs);
     const decNsPred = opts.namespace ? 'AND namespace = ?' : '';
     if (opts.namespace) decArgs.push(opts.namespace);
-    const decisions = this.similarRows('decisions', ['statement', 'context', 'chosen'], opts.task, contentTerms, `${decPred} ${decNsPred}`, decArgs, limit);
+    const decisions = this.similarRows('decisions', ['statement', 'context', 'chosen'], opts.task, compiledTerms, `${decPred} ${decNsPred}`, decArgs, limit);
     const apArgs: unknown[] = [];
     const apPred = this.platformPredicate('affectedPlatform', opts, apArgs);
-    const antiPatterns = this.similarRows('anti_patterns', ['name', 'whatNotToDo', 'symptoms'], opts.task, contentTerms, apPred, apArgs, limit);
+    const antiPatterns = this.similarRows('anti_patterns', ['name', 'whatNotToDo', 'symptoms'], opts.task, compiledTerms, apPred, apArgs, limit);
     const waArgs: unknown[] = [];
     const waPred = this.platformPredicate('platform', opts, waArgs);
-    const workarounds = this.similarRows('workarounds', ['problem', 'condition', 'solution'], opts.task, contentTerms, waPred, waArgs, limit);
+    const workarounds = this.similarRows('workarounds', ['problem', 'condition', 'solution'], opts.task, compiledTerms, waPred, waArgs, limit);
     const fpArgs: unknown[] = [];
     const fpPred = this.platformPredicate('platform', opts, fpArgs);
-    const fixPatterns = this.similarRows('fix_patterns', ['before', 'after', 'lesson'], opts.task, contentTerms, fpPred, fpArgs, limit);
+    const fixPatterns = this.similarRows('fix_patterns', ['before', 'after', 'lesson'], opts.task, compiledTerms, fpPred, fpArgs, limit);
     return { claims, cases, decisions, antiPatterns, workarounds, fixPatterns };
   }
 
   // Matching the whole request as one LIKE substring returned nothing for any
   // multi-word task. Scoring runs on folded text because SQLite LIKE does not
   // fold Vietnamese diacritics.
-  private similarRows(table: string, columns: string[], task: string, terms: string[], where: string, args: unknown[], limit: number): Array<Record<string, unknown>> {
-    const pool = (this.db.prepare(`SELECT * FROM ${table} WHERE ${where} ORDER BY createdAt DESC LIMIT ?`)
+  private similarRows(table: string, columns: string[], task: string, compiledTerms: string[][], where: string, args: unknown[], limit: number): Array<Record<string, unknown>> {
+    const pool = (this.stmt(`SELECT * FROM ${table} WHERE ${where} ORDER BY createdAt DESC LIMIT ?`)
       .all(...args as never[], SIMILAR_CANDIDATE_POOL) as Array<Record<string, unknown>>)
       .map((row, order) => ({ row, order, text: columns.map((c) => row[c]).filter((v) => typeof v === 'string').join('\n') }));
-    if (terms.length === 0) {
+    if (compiledTerms.length === 0) {
       const needle = foldTerm((task ?? '').trim());
       return needle ? pool.filter((s) => foldTerm(s.text).includes(needle)).slice(0, limit).map((s) => s.row) : [];
     }
-    const required = terms.length >= 3 ? 2 : 1;
+    const required = compiledTerms.length >= 3 ? 2 : 1;
     return pool
-      .map((s) => ({ ...s, hit: contentCoverage(s.text, terms) }))
+      .map((s) => ({ ...s, hit: contentCoverageCompiled(s.text, compiledTerms) }))
       .filter((s) => s.hit >= required)
       .sort((a, b) => b.hit - a.hit || a.order - b.order)
       .slice(0, limit)
@@ -1634,16 +1956,16 @@ export class Core {
   // ---- v4: Uncertainty Engine (§37) ------------------------------------------
   classifyUncertainty(opts: { claimId?: string; task?: string; platform?: string }) {
     if (opts.claimId) {
-      const claim = this.db.prepare('SELECT * FROM claims WHERE claimId = ?').get(opts.claimId) as Record<string, unknown> | undefined;
+      const claim = this.stmt('SELECT * FROM claims WHERE claimId = ?').get(opts.claimId) as Record<string, unknown> | undefined;
       if (!claim) return { level: 'UNKNOWN', reason: 'claim not found' };
-      const conflicts = this.db.prepare("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED' AND subject = ?").get((claim.subject as string) ?? '') as { n: number };
+      const conflicts = this.stmt("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED' AND subject = ?").get((claim.subject as string) ?? '') as { n: number };
       if (conflicts.n > 0) return { level: 'CONFLICTED', reason: `${conflicts.n} unresolved conflict(s)` };
-      const evidence = this.db.prepare('SELECT COUNT(*) AS n FROM evidence WHERE claimId = ?').get(opts.claimId) as { n: number };
+      const evidence = this.stmt('SELECT COUNT(*) AS n FROM evidence WHERE claimId = ?').get(opts.claimId) as { n: number };
       if (claim.status === 'PROMOTED' && evidence.n >= 2) return { level: 'STRONGLY_SUPPORTED', reason: `${evidence.n} evidence anchors` };
       if (claim.status === 'PROMOTED' || claim.status === 'ACTIVE') return { level: 'PROBABLE', reason: 'promoted/active with evidence' };
       return { level: 'UNKNOWN', reason: `status=${claim.status}` };
     }
-    const claims = this.query({ text: opts.task ?? '', platform: opts.platform, limit: 5 });
+    const claims = this.queryInternal({ text: opts.task ?? '', platform: opts.platform, limit: 5 }, { attachAnchors: false });
     if (claims.length === 0) return { level: 'UNKNOWN', reason: 'no matching claims' };
     const promoted = claims.filter((c) => c.status === 'PROMOTED').length;
     if (promoted >= 2) return { level: 'STRONGLY_SUPPORTED', reason: `${promoted} promoted claims` };
@@ -1668,34 +1990,39 @@ export class Core {
     const staleArgs: unknown[] = [cutoff, cutoff];
     const agingWhere: string[] = ['agingSince IS NOT NULL AND agingSince < ?'];
     const agingArgs: unknown[] = [cutoff];
+    let scopeCond = '';
+    const scopeArgs: unknown[] = [];
     if (opts?.unitIds?.length) {
-      const ph = opts.unitIds.map(() => '?').join(',');
-      staleWhere.push(`unitId IN (${ph})`);
-      staleArgs.push(...opts.unitIds);
-      agingWhere.push(`unitId IN (${ph})`);
-      agingArgs.push(...opts.unitIds);
+      scopeCond = 'unitId IN (SELECT value FROM json_each(?))';
+      const jsonUnits = JSON.stringify(opts.unitIds);
+      scopeArgs.push(jsonUnits);
+      staleWhere.push(scopeCond);
+      staleArgs.push(jsonUnits);
+      agingWhere.push(scopeCond);
+      agingArgs.push(jsonUnits);
     } else if (opts?.platform) {
       // includeGlobal parity with pendingWhere: a platform-scoped pack still
       // sees platform-agnostic (NULL) claims when it opted into global content;
       // without the flag, NULL-platform decay stays out of scope.
-      const platformCond = opts.includeGlobal
+      scopeCond = opts.includeGlobal
         ? '(contextPlatform = ? OR contextPlatform IS NULL)'
         : 'contextPlatform = ?';
-      staleWhere.push(platformCond);
+      scopeArgs.push(opts.platform);
+      staleWhere.push(scopeCond);
       staleArgs.push(opts.platform);
-      agingWhere.push(platformCond);
+      agingWhere.push(scopeCond);
       agingArgs.push(opts.platform);
     }
-    return { staleWhere, staleArgs, agingWhere, agingArgs, cutoff };
+    return { staleWhere, staleArgs, agingWhere, agingArgs, scopeCond, scopeArgs, cutoff, deferred };
   }
 
   decayCheck(opts?: { staleDays?: number; platform?: string; unitIds?: string[]; includeGlobal?: boolean }) {
     const { staleWhere, staleArgs, agingWhere, agingArgs, cutoff } = this.decayScope(opts);
-    const stale = this.db.prepare(
+    const stale = this.stmt(
       `SELECT claimId, statement, status, lastSeen, createdAt FROM claims
        WHERE ${staleWhere.join(' AND ')}`,
     ).all(...staleArgs as never[]);
-    const aging = this.db.prepare(
+    const aging = this.stmt(
       `SELECT claimId, statement, status, agingSince FROM claims
        WHERE ${agingWhere.join(' AND ')}`,
     ).all(...agingArgs as never[]);
@@ -1705,12 +2032,14 @@ export class Core {
   // Same scope as decayCheck, counts only: the pack diagnostics need two
   // numbers and must not materialise every decayed claim statement per turn.
   private decayCounts(opts?: { staleDays?: number; platform?: string; unitIds?: string[]; includeGlobal?: boolean }) {
-    const { staleWhere, staleArgs, agingWhere, agingArgs } = this.decayScope(opts);
-    const staleCount = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM claims WHERE ${staleWhere.join(' AND ')}`)
-      .get(...staleArgs as never[]) as { n: number }).n);
-    const agingCount = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM claims WHERE ${agingWhere.join(' AND ')}`)
-      .get(...agingArgs as never[]) as { n: number }).n);
-    return { staleCount, agingCount };
+    const { scopeCond, scopeArgs, cutoff, deferred } = this.decayScope(opts);
+    const staleExpr = deferred
+      ? '0'
+      : "COALESCE(SUM(CASE WHEN status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED') AND (lastSeen IS NULL OR lastSeen < ?) AND createdAt < ? THEN 1 ELSE 0 END), 0)";
+    const sql = `SELECT ${staleExpr} AS staleCount, COALESCE(SUM(CASE WHEN agingSince IS NOT NULL AND agingSince < ? THEN 1 ELSE 0 END), 0) AS agingCount FROM claims${scopeCond ? ` WHERE ${scopeCond}` : ''}`;
+    const args: unknown[] = deferred ? [cutoff, ...scopeArgs] : [cutoff, cutoff, cutoff, ...scopeArgs];
+    const row = this.stmt(sql).get(...args as never[]) as { staleCount: number; agingCount: number };
+    return { staleCount: Number(row.staleCount), agingCount: Number(row.agingCount) };
   }
 
   // `record: true` appends a `corpus_audit` row; every other call computes the
@@ -1720,24 +2049,24 @@ export class Core {
   // as a health poll that grows the store. Only a real audit run should persist.
   corpusAudit(opts: { record?: boolean } = {}) {
     const s = this.stats();
-    const disp = this.db.prepare('SELECT disposition, COUNT(*) AS n FROM artifacts GROUP BY disposition').all() as Array<{ disposition: string; n: number }>;
+    const disp = this.stmt('SELECT disposition, COUNT(*) AS n FROM artifacts GROUP BY disposition').all() as Array<{ disposition: string; n: number }>;
     const byDisp: Record<string, number> = {};
     for (const r of disp) byDisp[r.disposition] = r.n;
     const discovered = s.artifacts;
     const analyzed = (byDisp['ANALYZED_NO_CLAIM'] ?? 0) + (byDisp['ANALYZED_WITH_CLAIMS'] ?? 0);
     const extracted = byDisp['ANALYZED_WITH_CLAIMS'] ?? 0;
     const blocked = byDisp['BLOCKED'] ?? 0;
-    const blockedReasonless = (this.db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE disposition = 'BLOCKED' AND (reason IS NULL OR reason = '')").get() as { n: number }).n;
+    const blockedReasonless = (this.stmt("SELECT COUNT(*) AS n FROM artifacts WHERE disposition = 'BLOCKED' AND (reason IS NULL OR reason = '')").get() as { n: number }).n;
     const pending = discovered - analyzed - (byDisp['EXCLUDED'] ?? 0) - blocked;
-    const connected = (this.db.prepare('SELECT COUNT(DISTINCT entryId) AS n FROM evidence WHERE entryId IS NOT NULL').get() as { n: number }).n;
-    const unresolved = (this.db.prepare("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED'").get() as { n: number }).n;
-    const rules = (this.db.prepare("SELECT COUNT(*) AS n FROM claims WHERE kind IN ('RULE','CONSTRAINT')").get() as { n: number }).n;
+    const connected = (this.stmt('SELECT COUNT(DISTINCT entryId) AS n FROM evidence WHERE entryId IS NOT NULL').get() as { n: number }).n;
+    const unresolved = (this.stmt("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED'").get() as { n: number }).n;
+    const rules = (this.stmt("SELECT COUNT(*) AS n FROM claims WHERE kind IN ('RULE','CONSTRAINT')").get() as { n: number }).n;
     // The blocked-reason histogram is the only surface that can print WHY the
     // blocked artifacts are blocked: the count alone was stored for every audit
     // while the reasons themselves had no read path. NULL/empty reasons are
     // bucketed as '(none)' so the histogram reconciles with `blocked`.
     const blockedReasons: Record<string, number> = {};
-    for (const r of this.db.prepare("SELECT reason, COUNT(*) AS n FROM artifacts WHERE disposition = 'BLOCKED' GROUP BY reason").all() as Array<{ reason: string | null; n: number }>) {
+    for (const r of this.stmt("SELECT reason, COUNT(*) AS n FROM artifacts WHERE disposition = 'BLOCKED' GROUP BY reason").all() as Array<{ reason: string | null; n: number }>) {
       blockedReasons[r.reason && r.reason !== '' ? r.reason : '(none)'] = r.n;
     }
     // coveragePct = claim-yield: share of discovered artifacts that produced
@@ -1747,10 +2076,10 @@ export class Core {
     const processedPct = discovered > 0 ? Math.round(((analyzed + (byDisp['EXCLUDED'] ?? 0)) / discovered) * 1000) / 10 : 0;
     const reasonsJson = JSON.stringify({ byDisposition: byDisp, blockedReasonless, blockedReasons, pending });
     const auditId = `audit-${uuid()}`;
-    const pendingCands = (this.db.prepare("SELECT COUNT(*) AS n FROM candidates WHERE status = 'PENDING'").get() as { n: number }).n;
+    const pendingCands = (this.stmt("SELECT COUNT(*) AS n FROM candidates WHERE status = 'PENDING'").get() as { n: number }).n;
     const recorded = opts.record === true;
     if (recorded) {
-      this.db.prepare('INSERT INTO corpus_audit(auditId,artifactsDiscovered,artifactsRead,artifactsAnalyzed,artifactsClassified,artifactsConnected,artifactsExtracted,blocked,reasonsJson,unresolved,coveragePct,rulesGenerated,candidatesPending,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      this.stmt('INSERT INTO corpus_audit(auditId,artifactsDiscovered,artifactsRead,artifactsAnalyzed,artifactsClassified,artifactsConnected,artifactsExtracted,blocked,reasonsJson,unresolved,coveragePct,rulesGenerated,candidatesPending,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(auditId, discovered, analyzed, analyzed, analyzed, connected, extracted, blocked, reasonsJson, unresolved, coveragePct, rules, pendingCands, now());
     }
     return { auditId: recorded ? auditId : null, artifacts: discovered, claims: s.claims, analyzed, extracted, connected, blocked, blockedReasonless, blockedReasons, pending, unresolved, coveragePct, processedPct, candidatesPending: pendingCands };
@@ -1765,7 +2094,7 @@ export class Core {
     const { cutoff, deferred } = this.decayCutoff(staleDays);
     // While the decay epoch is inside the window every claim still counts as fresh ('' is below every timestamp).
     const freshCutoff = deferred ? '' : cutoff;
-    const platforms = (this.db.prepare(
+    const platforms = (this.stmt(
       `SELECT p FROM (
          SELECT contextPlatform AS p FROM claims WHERE contextPlatform IS NOT NULL
          UNION SELECT platform FROM conflicts WHERE platform IS NOT NULL
@@ -1781,7 +2110,7 @@ export class Core {
     // One aggregate for every platform: active/fresh claim counts and unresolved
     // conflicts. A platform-scoped call narrows both arms to that platform.
     const stats = new Map<string, { active: number; fresh: number; unresolved: number }>();
-    const aggregate = this.db.prepare(
+    const aggregate = this.stmt(
       `SELECT p, SUM(active) AS active, SUM(fresh) AS fresh, SUM(unresolved) AS unresolved FROM (
          SELECT contextPlatform AS p, 1 AS active,
                 CASE WHEN createdAt >= ? OR lastSeen >= ? THEN 1 ELSE 0 END AS fresh, 0 AS unresolved
@@ -1818,31 +2147,31 @@ export class Core {
     if (gate === 'coverage') {
       // §3/§50: every artifact must hold a terminal disposition; BLOCKED counts
       // only with a recorded reason. Claim-yield is reported, not gated.
-      const nonTerminal = (this.db.prepare(
+      const nonTerminal = (this.stmt(
         `SELECT COUNT(*) AS n FROM artifacts WHERE disposition NOT IN ('ANALYZED_NO_CLAIM','ANALYZED_WITH_CLAIMS','EXCLUDED','BLOCKED')
          OR (disposition = 'BLOCKED' AND (reason IS NULL OR reason = ''))`,
       ).get() as { n: number }).n;
-      const total = (this.db.prepare('SELECT COUNT(*) AS n FROM artifacts').get() as { n: number }).n;
+      const total = (this.stmt('SELECT COUNT(*) AS n FROM artifacts').get() as { n: number }).n;
       passed = total > 0 && nonTerminal === 0 ? 1 : 0;
       detail = `${nonTerminal} artifacts non-terminal or BLOCKED without reason (of ${total})`;
     } else if (gate === 'evidence') {
-      const noEvidence = this.db.prepare('SELECT COUNT(*) AS n FROM claims WHERE claimId NOT IN (SELECT DISTINCT claimId FROM evidence)').get() as { n: number };
+      const noEvidence = this.stmt('SELECT COUNT(*) AS n FROM claims WHERE claimId NOT IN (SELECT DISTINCT claimId FROM evidence)').get() as { n: number };
       passed = noEvidence.n === 0 ? 1 : 0;
       detail = `${noEvidence.n} claims without evidence`;
     } else if (gate === 'conflict') {
-      const unresolved = (this.db.prepare("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED'").get() as { n: number }).n;
+      const unresolved = (this.stmt("SELECT COUNT(*) AS n FROM conflicts WHERE state = 'UNRESOLVED'").get() as { n: number }).n;
       passed = unresolved === 0 ? 1 : 0;
       detail = `${unresolved} unresolved conflicts`;
     } else if (gate === 'temporal') {
-      const stale = (this.db.prepare("SELECT COUNT(*) AS n FROM claims WHERE status = 'STALE_SOURCE_CHANGED'").get() as { n: number }).n;
+      const stale = (this.stmt("SELECT COUNT(*) AS n FROM claims WHERE status = 'STALE_SOURCE_CHANGED'").get() as { n: number }).n;
       passed = stale === 0 ? 1 : 0;
       detail = `${stale} stale claims`;
     } else if (gate === 'promotion') {
-      const pending = (this.db.prepare("SELECT COUNT(*) AS n FROM candidates WHERE status = 'PENDING'").get() as { n: number }).n;
+      const pending = (this.stmt("SELECT COUNT(*) AS n FROM candidates WHERE status = 'PENDING'").get() as { n: number }).n;
       passed = pending === 0 ? 1 : 0;
       detail = `${pending} pending candidates`;
     } else if (gate === 'regression') {
-      const lastReg = this.db.prepare('SELECT replayResult, replayedAt FROM regressions ORDER BY createdAt DESC LIMIT 1').get() as { replayResult?: string; replayedAt?: string } | undefined;
+      const lastReg = this.stmt('SELECT replayResult, replayedAt FROM regressions ORDER BY createdAt DESC, rowid DESC LIMIT 1').get() as { replayResult?: string; replayedAt?: string } | undefined;
       // A verdict only counts when a replay produced it. replayResult without a
       // replayedAt is an asserted value, not an observed one, so it cannot open
       // the gate — the migration that withdrew legacy assertions makes this
@@ -1863,23 +2192,23 @@ export class Core {
       // (sha1 of the normalized key below), so the duplicate check is an
       // indexed aggregate instead of an O(N) row scan; a NULL hash belongs to
       // a pre-v12 row and counts only against itself.
-      const dupGroups = (this.db.prepare(
+      const dupGroups = (this.stmt(
         `SELECT COUNT(*) AS n FROM (
            SELECT COALESCE(statementHash, 'legacy:' || principleId) AS h, COUNT(*) AS c
            FROM principles WHERE TRIM(statement) != ''
            GROUP BY h HAVING c > 1)`,
       ).get() as { n: number }).n;
-      const dupRows = (this.db.prepare(
+      const dupRows = (this.stmt(
         `SELECT COALESCE(SUM(c - 1), 0) AS n FROM (
            SELECT COALESCE(statementHash, 'legacy:' || principleId) AS h, COUNT(*) AS c
            FROM principles WHERE TRIM(statement) != ''
            GROUP BY h HAVING c > 1)`,
       ).get() as { n: number }).n;
-      const unanchored = (this.db.prepare(
+      const unanchored = (this.stmt(
         `SELECT COUNT(*) AS n FROM principles
          WHERE (source IS NULL OR source = '') AND (derivedFrom IS NULL OR derivedFrom = '' OR derivedFrom = '[]')`,
       ).get() as { n: number }).n;
-      const total = (this.db.prepare('SELECT COUNT(*) AS n FROM principles').get() as { n: number }).n;
+      const total = (this.stmt('SELECT COUNT(*) AS n FROM principles').get() as { n: number }).n;
       passed = dupGroups === 0 && unanchored === 0 ? 1 : 0;
       detail = `${dupRows} duplicate normalized statement(s), ${unanchored} unanchored principle(s) (of ${total})`;
     } else {
@@ -1888,7 +2217,7 @@ export class Core {
     }
     const recorded = opts.record === true;
     if (recorded) {
-      this.db.prepare('INSERT INTO phase_gates(gateId,phase,gate,passed,detail,checkedAt) VALUES (?,?,?,?,?,?)')
+      this.stmt('INSERT INTO phase_gates(gateId,phase,gate,passed,detail,checkedAt) VALUES (?,?,?,?,?,?)')
         .run(gateId, phase, gate, passed, detail, now());
     }
     return { gateId: recorded ? gateId : null, phase, gate, passed: Boolean(passed), detail };
@@ -1911,8 +2240,8 @@ export class Core {
    * every gate input read the same rows.
    */
   private storeGeneration(): string {
-    const dv = this.db.prepare('PRAGMA data_version').get();
-    const tc = this.db.prepare('SELECT total_changes() AS n').get();
+    const dv = this.stmt('PRAGMA data_version').get();
+    const tc = this.stmt('SELECT total_changes() AS n').get();
     const dataVersion = dv && 'data_version' in dv ? String(dv.data_version) : '?';
     const totalChanges = tc && 'n' in tc ? String(tc.n) : '?';
     return `${dataVersion}:${totalChanges}`;
@@ -1979,41 +2308,37 @@ export class Core {
   // and it would also report a synthetic answer instead of what the task reused.
   reuseMetric(opts: { task: string; limit?: number }) {
     if (!opts?.task) throw new Error('reuseMetric requires a task');
-    const foundRows = this.query({ text: opts.task, limit: opts.limit ?? 200 }) as Array<{ claimId: string }>;
+    const foundRows = this.queryInternal({ text: opts.task, limit: opts.limit ?? 200 }, { attachAnchors: false }) as Array<{ claimId: string }>;
     const foundIds = foundRows.map((r) => r.claimId).sort();
     // "Latest" means last issued, not first created: the dedupe upsert refreshes
     // lastIssuedAt on every re-issue while createdAt stays put. COALESCE covers
     // rows written before the column existed; rowid and packId break same-millisecond
     // ties by real insert order and stable key so the pick stays deterministic.
-    const packRow = this.db
-      .prepare('SELECT packId, claimIdsJson FROM packs WHERE task = ? ORDER BY COALESCE(lastIssuedAt, createdAt) DESC, rowid DESC, packId DESC LIMIT 1')
-      .get(opts.task) as { packId: string; claimIdsJson: string } | undefined;
+    const packRow = this.stmt(
+      'SELECT packId, claimIdsJson FROM packs WHERE task = ? ORDER BY COALESCE(lastIssuedAt, createdAt) DESC, rowid DESC, packId DESC LIMIT 1',
+    ).get(opts.task) as { packId: string; claimIdsJson: string } | undefined;
     const injectedIds = packRow ? (JSON.parse(packRow.claimIdsJson) as string[]).slice().sort() : [];
     const injectedFlag: Record<string, true> = {};
     for (const id of injectedIds) injectedFlag[id] = true;
     const linkedFlag: Record<string, true> = {};
     if (packRow) {
-      const linkRows = this.db
-        .prepare(
-          `SELECT p.claimIdsJson AS ids FROM cases c
-           JOIN receipts r ON r.receiptId = c.verificationRef
-           JOIN packs p ON p.packId = r.packId
-           WHERE c.task = ? AND p.packId = ?`,
-        )
-        .all(opts.task, packRow.packId) as Array<{ ids: string }>;
+      const linkRows = this.stmt(
+        `SELECT p.claimIdsJson AS ids FROM cases c
+         JOIN receipts r ON r.receiptId = c.verificationRef
+         JOIN packs p ON p.packId = r.packId
+         WHERE c.task = ? AND p.packId = ?`,
+      ).all(opts.task, packRow.packId) as Array<{ ids: string }>;
       for (const row of linkRows) {
         for (const id of JSON.parse(row.ids) as string[]) if (injectedFlag[id]) linkedFlag[id] = true;
       }
       // Second witness: the case was explicitly linked to the pack it consumed, and
       // the claims that pack ACTUALLY injected (ledger) intersect what it returned.
-      const injectedRows = this.db
-        .prepare(
-          `SELECT DISTINCT i.claimId AS claimId FROM cases c
-           JOIN outcome_pack_links l ON l.caseId = c.caseId
-           JOIN pack_injections i ON i.packId = l.packId
-           WHERE c.task = ? AND l.packId = ?`,
-        )
-        .all(opts.task, packRow.packId) as Array<{ claimId: string }>;
+      const injectedRows = this.stmt(
+        `SELECT DISTINCT i.claimId AS claimId FROM cases c
+         JOIN outcome_pack_links l ON l.caseId = c.caseId
+         JOIN pack_injections i ON i.packId = l.packId
+         WHERE c.task = ? AND l.packId = ?`,
+      ).all(opts.task, packRow.packId) as Array<{ claimId: string }>;
       for (const row of injectedRows) if (injectedFlag[row.claimId]) linkedFlag[row.claimId] = true;
     }
     return {
@@ -2035,10 +2360,10 @@ export class Core {
     if (!CONFLICT_CLASSIFICATIONS.has(opts.classification)) {
       throw new Error(`invalid classification ${opts.classification}; must be one of ${[...CONFLICT_CLASSIFICATIONS].join('|')}`);
     }
-    const row = this.db.prepare('SELECT id FROM conflicts WHERE id = ?').get(opts.id);
+    const row = this.stmt('SELECT id FROM conflicts WHERE id = ?').get(opts.id);
     if (!row) throw new Error(`unknown conflict ${opts.id}`);
     const state = opts.resolved === false || opts.classification === 'UNRESOLVED' || opts.classification === 'CONFLICTED' ? 'UNRESOLVED' : 'RESOLVED';
-    this.db.prepare('UPDATE conflicts SET state = ?, classification = ?, note = COALESCE(?, note) WHERE id = ?')
+    this.stmt('UPDATE conflicts SET state = ?, classification = ?, note = COALESCE(?, note) WHERE id = ?')
       .run(state, opts.classification, opts.note ?? null, opts.id);
     return { id: opts.id, state, classification: opts.classification };
   }
@@ -2064,7 +2389,7 @@ export class Core {
       ...(opts.checks ?? []),
     ];
     const regressionId = `reg-${uuid()}`;
-    this.db.prepare('INSERT INTO regressions(regressionId,newKnowledge,affectedRulesJson,affectedCasesJson,affectedRecommendationsJson,checksJson,replayResult,replayedAt,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO regressions(regressionId,newKnowledge,affectedRulesJson,affectedCasesJson,affectedRecommendationsJson,checksJson,replayResult,replayedAt,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(regressionId, opts.newKnowledge ?? null, JSON.stringify(opts.affectedRules ?? []), JSON.stringify(opts.affectedCases ?? []), JSON.stringify(opts.affectedRecommendations ?? []), JSON.stringify(checks), null, null, now());
     return { regressionId };
   }
@@ -2072,7 +2397,7 @@ export class Core {
   private runRegressionCheck(c: RegressionCheck): { kind: string; pass: boolean; detail: string } {
     if (c.kind === 'claim-status') {
       if (!c.claimId) return { kind: c.kind, pass: false, detail: 'check missing claimId' };
-      const row = this.db.prepare('SELECT status FROM claims WHERE claimId = ?').get(c.claimId) as { status: string } | undefined;
+      const row = this.stmt('SELECT status FROM claims WHERE claimId = ?').get(c.claimId) as { status: string } | undefined;
       const expect = c.expect ?? 'LIVE';
       const pass = expect === 'LIVE'
         ? !!row && !['STALE_SOURCE_CHANGED', 'REVOKED', 'SUPERSEDED'].includes(row.status)
@@ -2081,12 +2406,12 @@ export class Core {
     }
     if (c.kind === 'case-present') {
       if (!c.claimId) return { kind: c.kind, pass: false, detail: 'check missing caseId' };
-      const row = this.db.prepare('SELECT caseId FROM cases WHERE caseId = ?').get(c.claimId);
+      const row = this.stmt('SELECT caseId FROM cases WHERE caseId = ?').get(c.claimId);
       return { kind: c.kind, pass: !!row, detail: `case ${c.claimId} ${row ? 'present' : 'missing'}` };
     }
     if (c.kind === 'query-hit') {
       if (!c.text) return { kind: c.kind, pass: false, detail: 'check missing text' };
-      const hits = this.query({ text: c.text, platform: c.platform, limit: 50 });
+      const hits = this.queryInternal({ text: c.text, platform: c.platform, limit: 50 }, { attachAnchors: false });
       const min = typeof c.min === 'number' ? c.min : 1;
       const pass = hits.length >= min && (!c.claimId || hits.some((h) => h.claimId === c.claimId));
       return { kind: c.kind, pass, detail: `query '${c.text}' hits=${hits.length} min=${min}${c.claimId ? ` claimId=${c.claimId}` : ''}` };
@@ -2095,13 +2420,13 @@ export class Core {
   }
 
   replayRegression(regressionId: string) {
-    const reg = this.db.prepare('SELECT * FROM regressions WHERE regressionId = ?').get(regressionId) as { checksJson: string | null } | undefined;
+    const reg = this.stmt('SELECT * FROM regressions WHERE regressionId = ?').get(regressionId) as { checksJson: string | null } | undefined;
     if (!reg) throw new Error(`unknown regression ${regressionId}`);
     const checks: RegressionCheck[] = reg.checksJson ? (JSON.parse(reg.checksJson) as RegressionCheck[]) : [];
     const results = checks.map((c) => this.runRegressionCheck(c));
     const replayResult = results.length > 0 && results.every((r) => r.pass) ? 'PASS' : 'FAIL';
     const replayedAt = now();
-    this.db.prepare('UPDATE regressions SET replayResult = ?, replayedAt = ?, replayDetailJson = ? WHERE regressionId = ?')
+    this.stmt('UPDATE regressions SET replayResult = ?, replayedAt = ?, replayDetailJson = ? WHERE regressionId = ?')
       .run(replayResult, replayedAt, JSON.stringify(results), regressionId);
     return { regressionId, replayResult, replayedAt, checks: results };
   }
@@ -2119,7 +2444,7 @@ export class Core {
       throw new Error('PRINCIPLE_PROVENANCE_REQUIRED: record_principle needs `source` (where the lesson came from, e.g. "leader-session:2026-11-03:user correction about <topic>") or `derivedFrom` (a JSON list of anchors); a principle without either is refused.');
     }
     const principleId = `prin-${uuid()}`;
-    const res = this.db.prepare('INSERT OR IGNORE INTO principles(principleId,statement,source,derivedFrom,status,createdAt,statementHash) VALUES (?,?,?,?,?,?,?)')
+    const res = this.stmt('INSERT OR IGNORE INTO principles(principleId,statement,source,derivedFrom,status,createdAt,statementHash) VALUES (?,?,?,?,?,?,?)')
       .run(principleId, opts.statement, source, canonicalDerivedFrom(anchors), 'OBSERVED', now(), principleHash(opts.statement));
     if (res.changes === 0) {
       const existing = this.mergePrincipleProvenance(opts.statement, source, derivedFrom);
@@ -2134,14 +2459,14 @@ export class Core {
    * derivedFrom as the canonical anchor list. Returns the keeper id.
    */
   private mergePrincipleProvenance(statement: string, source: string | null, derivedFrom: string | null) {
-    const row = this.db.prepare('SELECT principleId, source, derivedFrom FROM principles WHERE statementHash = ?').get(principleHash(statement)) as { principleId: string; source: string | null; derivedFrom: string | null } | undefined;
+    const row = this.stmt('SELECT principleId, source, derivedFrom FROM principles WHERE statementHash = ?').get(principleHash(statement)) as { principleId: string; source: string | null; derivedFrom: string | null } | undefined;
     if (!row) return null;
     const incoming = principleAnchors(source, derivedFrom);
     if (incoming.length) {
       const nextSource = row.source || source;
       const merged = canonicalDerivedFrom([...principleAnchors(nextSource, row.derivedFrom), ...incoming]);
       if (merged !== row.derivedFrom || nextSource !== row.source) {
-        this.db.prepare('UPDATE principles SET source = ?, derivedFrom = ? WHERE principleId = ?').run(nextSource, merged, row.principleId);
+        this.stmt('UPDATE principles SET source = ?, derivedFrom = ? WHERE principleId = ?').run(nextSource, merged, row.principleId);
       }
     }
     return row.principleId;
@@ -2150,14 +2475,14 @@ export class Core {
   principles(opts?: { status?: string } & ListPage) {
     const where = opts?.status ? 'WHERE status = ?' : '';
     const args = opts?.status ? [opts.status] : [];
-    return this.db.prepare(`SELECT * FROM principles ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM principles ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Hidden Requirements (§25) --------------------------------------------
   recordHiddenRequirement(opts: { task: string; explicitReq?: string; inferredReq?: string; likelihood?: string; evidence?: string }) {
     opts = this.clean(opts);
     const reqId = `req-${uuid()}`;
-    this.db.prepare('INSERT INTO hidden_requirements(reqId,task,explicitReq,inferredReq,likelihood,evidence,createdAt) VALUES (?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO hidden_requirements(reqId,task,explicitReq,inferredReq,likelihood,evidence,createdAt) VALUES (?,?,?,?,?,?,?)')
       .run(reqId, opts.task, opts.explicitReq ?? null, opts.inferredReq ?? null, opts.likelihood ?? null, opts.evidence ?? null, now());
     return { reqId };
   }
@@ -2165,14 +2490,14 @@ export class Core {
   hiddenRequirements(opts?: { task?: string } & ListPage) {
     const where = opts?.task ? 'WHERE task LIKE ?' : '';
     const args = opts?.task ? [`%${opts.task}%`] : [];
-    return this.db.prepare(`SELECT * FROM hidden_requirements ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM hidden_requirements ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Commercial Intelligence (§26) ----------------------------------------
   recordCommercial(opts: { taskType: string; quote?: number; scope?: string; estimate?: number; actual?: number; risk?: string; revisionCount?: number }) {
     opts = this.clean(opts);
     const intelId = `ci-${uuid()}`;
-    this.db.prepare('INSERT INTO commercial_intel(intelId,taskType,quote,scope,estimate,actual,risk,revisionCount,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO commercial_intel(intelId,taskType,quote,scope,estimate,actual,risk,revisionCount,createdAt) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(intelId, opts.taskType, opts.quote ?? null, opts.scope ?? null, opts.estimate ?? null, opts.actual ?? null, opts.risk ?? null, opts.revisionCount ?? null, now());
     return { intelId };
   }
@@ -2180,14 +2505,14 @@ export class Core {
   commercialIntel(opts?: { taskType?: string } & ListPage) {
     const where = opts?.taskType ? 'WHERE taskType = ?' : '';
     const args = opts?.taskType ? [opts.taskType] : [];
-    return this.db.prepare(`SELECT * FROM commercial_intel ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM commercial_intel ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Tool Intelligence (§27) -----------------------------------------------
   recordTool(opts: { name: string; problemSolved?: string; workflowStage?: string; inputs?: string; outputs?: string; failureModes?: string; timeSaved?: number; maintenanceCost?: number; roi?: number; usageFrequency?: string }) {
     opts = this.clean(opts);
     const toolId = `tool-${uuid()}`;
-    this.db.prepare('INSERT INTO tool_intel(toolId,name,problemSolved,workflowStage,inputs,outputs,failureModes,timeSaved,maintenanceCost,roi,usageFrequency,status,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO tool_intel(toolId,name,problemSolved,workflowStage,inputs,outputs,failureModes,timeSaved,maintenanceCost,roi,usageFrequency,status,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(toolId, opts.name, opts.problemSolved ?? null, opts.workflowStage ?? null, opts.inputs ?? null, opts.outputs ?? null, opts.failureModes ?? null, opts.timeSaved ?? null, opts.maintenanceCost ?? null, opts.roi ?? null, opts.usageFrequency ?? null, 'OBSERVED', now());
     return { toolId };
   }
@@ -2195,14 +2520,14 @@ export class Core {
   toolIntel(opts?: { status?: string } & ListPage) {
     const where = opts?.status ? 'WHERE status = ?' : '';
     const args = opts?.status ? [opts.status] : [];
-    return this.db.prepare(`SELECT * FROM tool_intel ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM tool_intel ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Archetypes (§33) ------------------------------------------------------
   recordArchetype(opts: { name: string; platform?: string; maturityLevel?: number; evidence?: string[] }) {
     opts = this.clean(opts);
     const archetypeId = `arch-${uuid()}`;
-    this.db.prepare('INSERT INTO archetypes(archetypeId,name,platform,maturityLevel,evidenceJson,createdAt) VALUES (?,?,?,?,?,?)')
+    this.stmt('INSERT INTO archetypes(archetypeId,name,platform,maturityLevel,evidenceJson,createdAt) VALUES (?,?,?,?,?,?)')
       .run(archetypeId, opts.name, opts.platform ?? null, opts.maturityLevel ?? null, JSON.stringify(opts.evidence ?? []), now());
     return { archetypeId };
   }
@@ -2210,14 +2535,14 @@ export class Core {
   archetypes(opts?: { platform?: string } & ListPage) {
     const where = opts?.platform ? 'WHERE platform = ?' : '';
     const args = opts?.platform ? [opts.platform] : [];
-    return this.db.prepare(`SELECT * FROM archetypes ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM archetypes ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Platform Semantics (§12) -----------------------------------------------
   recordPlatformSemantic(opts: { platform: string; semanticRole: string; propertyName?: string; cssFact?: string; semanticTruth?: string; evidence?: string }) {
     opts = this.clean(opts);
     const semanticId = `sem-${uuid()}`;
-    this.db.prepare('INSERT INTO platform_semantics(semanticId,platform,semanticRole,propertyName,cssFact,semanticTruth,evidence,createdAt) VALUES (?,?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO platform_semantics(semanticId,platform,semanticRole,propertyName,cssFact,semanticTruth,evidence,createdAt) VALUES (?,?,?,?,?,?,?,?)')
       .run(semanticId, opts.platform, opts.semanticRole, opts.propertyName ?? null, opts.cssFact ?? null, opts.semanticTruth ?? null, opts.evidence ?? null, now());
     return { semanticId };
   }
@@ -2228,14 +2553,14 @@ export class Core {
     if (opts?.platform) { where.push('platform = ?'); args.push(opts.platform); }
     if (opts?.semanticRole) { where.push('semanticRole = ?'); args.push(opts.semanticRole); }
     const sql = `SELECT * FROM platform_semantics${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY createdAt DESC LIMIT ? OFFSET ?`;
-    return this.db.prepare(sql).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(sql).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Practice Parity (§21) ---------------------------------------------------
   recordPracticeParity(opts: { practice: string; declared?: string; observed?: string; gap?: string; evidence?: string }) {
     opts = this.clean(opts);
     const parityId = `pp-${uuid()}`;
-    this.db.prepare('INSERT INTO practice_parity(parityId,practice,declared,observed,gap,evidence,createdAt) VALUES (?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO practice_parity(parityId,practice,declared,observed,gap,evidence,createdAt) VALUES (?,?,?,?,?,?,?)')
       .run(parityId, opts.practice, opts.declared ?? null, opts.observed ?? null, opts.gap ?? null, opts.evidence ?? null, now());
     return { parityId };
   }
@@ -2243,20 +2568,20 @@ export class Core {
   practiceParity(opts?: { practice?: string } & ListPage) {
     const where = opts?.practice ? 'WHERE practice LIKE ?' : '';
     const args = opts?.practice ? [`%${opts.practice}%`] : [];
-    return this.db.prepare(`SELECT * FROM practice_parity ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
+    return this.stmt(`SELECT * FROM practice_parity ${where} ORDER BY createdAt DESC LIMIT ? OFFSET ?`).all(...args as never[], ...pageArgs(opts));
   }
 
   // ---- v4: Skill Genealogy (§22) ----------------------------------------------------
   recordSkillVersion(opts: { skillId: string; version?: string; failure?: string; fix?: string; production?: string }) {
     opts = this.clean(opts);
     const versionId = `sv-${uuid()}`;
-    this.db.prepare('INSERT INTO skill_versions(versionId,skillId,version,failure,fix,production,createdAt) VALUES (?,?,?,?,?,?,?)')
+    this.stmt('INSERT INTO skill_versions(versionId,skillId,version,failure,fix,production,createdAt) VALUES (?,?,?,?,?,?,?)')
       .run(versionId, opts.skillId, opts.version ?? null, opts.failure ?? null, opts.fix ?? null, opts.production ?? null, now());
     return { versionId };
   }
 
   skillGenealogy(opts: { skillId: string }) {
-    return this.db.prepare('SELECT * FROM skill_versions WHERE skillId = ? ORDER BY createdAt ASC').all(opts.skillId);
+    return this.stmt('SELECT * FROM skill_versions WHERE skillId = ? ORDER BY createdAt ASC').all(opts.skillId);
   }
 
   // ---- v4: Enriched Context Pack (§39) -----------------------------------------------
@@ -2313,17 +2638,15 @@ export class Core {
     let confidence = 'UNKNOWN';
     let reasonCode: string | null = 'NO_PACK';
     if (opts.packId) {
-      const pack = this.db.prepare('SELECT * FROM packs WHERE packId = ?').get(opts.packId) as { claimIdsJson: string; platform: string | null } | undefined;
+      const pack = this.stmt('SELECT * FROM packs WHERE packId = ?').get(opts.packId) as { claimIdsJson: string; platform: string | null } | undefined;
       const claimIds = pack ? (JSON.parse(pack.claimIdsJson) as string[]) : [];
       const platform = opts.platform ?? pack?.platform ?? undefined;
       const scope = this.unresolvedConflictScope({ platform });
-      const conflictSubjects = new Set(
-        (this.db.prepare(`SELECT subject FROM conflicts WHERE ${scope.where}`).all(...scope.args as never[]) as Array<{ subject: string | null }>)
-          .map((r) => r.subject).filter((s): s is string => s != null),
-      );
-      const conflictCount = (this.db.prepare(`SELECT COUNT(*) AS n FROM conflicts WHERE ${scope.where}`).get(...scope.args as never[]) as { n: number }).n;
+      const conflictRows = this.stmt(`SELECT subject FROM conflicts WHERE ${scope.where}`).all(...scope.args as never[]) as Array<{ subject: string | null }>;
+      const conflictSubjects = new Set(conflictRows.map((r) => r.subject).filter((s): s is string => s != null));
+      const conflictCount = conflictRows.length;
       const rows = claimIds.length
-        ? (this.db.prepare(`SELECT * FROM claims WHERE claimId IN (${claimIds.map(() => '?').join(',')})`).all(...claimIds as never[]) as Array<Record<string, unknown>>)
+        ? (this.stmt('SELECT * FROM claims WHERE claimId IN (SELECT value FROM json_each(?))').all(JSON.stringify(claimIds)) as Array<Record<string, unknown>>)
         : [];
       this.attachEvidence(rows);
       const targetNs = opts.platform ? 'PLATFORM_KNOWLEDGE' : this.inferQueryNamespace({ platform, task: opts.task });
@@ -2368,7 +2691,7 @@ export class Core {
    */
   private decayCutoff(staleDays: number): { cutoff: string; epoch: string | null; deferred: boolean } {
     const cutoff = new Date(Date.now() - staleDays * 86400_000).toISOString();
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'decayEpoch'").get() as { value: string } | undefined;
+    const row = this.stmt("SELECT value FROM meta WHERE key = 'decayEpoch'").get() as { value: string } | undefined;
     const epoch = row?.value && Number.isFinite(Date.parse(row.value)) ? new Date(row.value).toISOString() : null;
     return { cutoff, epoch, deferred: epoch !== null && epoch >= cutoff };
   }
@@ -2380,10 +2703,10 @@ export class Core {
     const scopeOpts = staleDays ? { staleDays } : undefined;
     const { staleCount, agingCount } = this.decayCounts(scopeOpts);
     const { staleWhere, staleArgs, agingWhere, agingArgs, cutoff } = this.decayScope(scopeOpts);
-    const stale = this.db.prepare(
+    const stale = this.stmt(
       `SELECT claimId, substr(statement, 1, 200) AS statement, status, lastSeen, createdAt FROM claims WHERE ${staleWhere.join(' AND ')} LIMIT ?`,
     ).all(...staleArgs as never[], Core.DECAY_SAMPLE);
-    const aging = this.db.prepare(
+    const aging = this.stmt(
       `SELECT claimId, substr(statement, 1, 200) AS statement, status, agingSince FROM claims WHERE ${agingWhere.join(' AND ')} LIMIT ?`,
     ).all(...agingArgs as never[], Core.DECAY_SAMPLE);
     return { staleCount, agingCount, stale, aging, sampleLimit: Core.DECAY_SAMPLE, cutoff, decayEpoch: this.decayCutoff(staleDays ?? 90).epoch };
@@ -2396,9 +2719,9 @@ export class Core {
     const ids = [...new Set((Array.isArray(o.claimIds) ? o.claimIds : []).filter((c): c is string => typeof c === 'string' && c !== ''))].slice(0, 200);
     if (!ids.length) return { recorded: 0 };
     const at = now();
-    const exists = this.db.prepare('SELECT 1 AS x FROM claims WHERE claimId = ?');
-    const ins = this.db.prepare('INSERT OR IGNORE INTO pack_injections(injectionId,packId,claimId,sessionId,projectRoot,rank,injectedAt) VALUES (?,?,?,?,?,?,?)');
-    const seen = this.db.prepare('UPDATE claims SET lastSeen = ? WHERE claimId = ?');
+    const exists = this.stmt('SELECT 1 AS x FROM claims WHERE claimId = ?');
+    const ins = this.stmt('INSERT OR IGNORE INTO pack_injections(injectionId,packId,claimId,sessionId,projectRoot,rank,injectedAt) VALUES (?,?,?,?,?,?,?)');
+    const seen = this.stmt('UPDATE claims SET lastSeen = ? WHERE claimId = ?');
     let recorded = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -2415,8 +2738,8 @@ export class Core {
 
   private injectedClaimsForPacks(packIds: string[]): string[] {
     if (!packIds.length) return [];
-    return (this.db.prepare(`SELECT DISTINCT claimId FROM pack_injections WHERE packId IN (${packIds.map(() => '?').join(',')})`)
-      .all(...packIds as never[]) as Array<{ claimId: string }>).map((r) => r.claimId);
+    return (this.stmt('SELECT DISTINCT claimId FROM pack_injections WHERE packId IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(packIds)) as Array<{ claimId: string }>).map((r) => r.claimId);
   }
 
   /** Success-triggered reinforcement: idempotent per UTC day, FIFO-capped history, also refreshes lastSeen. */
@@ -2434,8 +2757,8 @@ export class Core {
   }
 
   private applyReinforcement(claimIds: string[], day: string): number {
-    const sel = this.db.prepare('SELECT reinforcementDates FROM claims WHERE claimId = ?');
-    const upd = this.db.prepare('UPDATE claims SET reinforcementDates = ?, lastReinforced = ?, lastSeen = ? WHERE claimId = ?');
+    const sel = this.stmt('SELECT reinforcementDates FROM claims WHERE claimId = ?');
+    const upd = this.stmt('UPDATE claims SET reinforcementDates = ?, lastReinforced = ?, lastSeen = ? WHERE claimId = ?');
     const at = now();
     let changed = 0;
     for (const claimId of claimIds) {
@@ -2476,12 +2799,12 @@ export class Core {
     const requiredConfidence = o.requiredConfidence === undefined ? 'observed' : assertConfidence(o.requiredConfidence);
     const scopeKey = typeof o.scope === 'string' && o.scope.trim() !== '' ? o.scope.trim() : null;
     const unknownId = `unk_${id(`${o.domain.trim().toLowerCase()}|${normalizeStatement(o.question).toLowerCase()}|${scopeKey ?? ''}`)}`;
-    const existing = this.db.prepare('SELECT revision FROM unknowns WHERE unknownId = ?').get(unknownId) as { revision: number } | undefined;
+    const existing = this.stmt('SELECT revision FROM unknowns WHERE unknownId = ?').get(unknownId) as { revision: number } | undefined;
     if (existing) return { unknownId, status: 'exists' as const, revision: Number(existing.revision) };
     const at = now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare(`INSERT INTO unknowns(unknownId,domain,question,scopeKey,platform,status,severity,requiredAuthority,requiredConfidence,probesJson,revision,createdAt,updatedAt)
+      this.stmt(`INSERT INTO unknowns(unknownId,domain,question,scopeKey,platform,status,severity,requiredAuthority,requiredConfidence,probesJson,revision,createdAt,updatedAt)
         VALUES (?,?,?,?,?,'open',?,?,?,?,1,?,?)`)
         .run(unknownId, o.domain.trim(), normalizeStatement(o.question), scopeKey, o.platform ?? null, severity, requiredAuthority, requiredConfidence, JSON.stringify(o.probes ?? []), at, at);
       this.snapshotUnknown(unknownId);
@@ -2491,8 +2814,8 @@ export class Core {
   }
 
   private snapshotUnknown(unknownId: string) {
-    const row = this.db.prepare('SELECT * FROM unknowns WHERE unknownId = ?').get(unknownId) as Record<string, unknown>;
-    this.db.prepare('INSERT OR REPLACE INTO unknown_revisions(unknownId,revision,snapshotJson,at) VALUES (?,?,?,?)')
+    const row = this.stmt('SELECT * FROM unknowns WHERE unknownId = ?').get(unknownId) as Record<string, unknown>;
+    this.stmt('INSERT OR REPLACE INTO unknown_revisions(unknownId,revision,snapshotJson,at) VALUES (?,?,?,?)')
       .run(unknownId, Number(row.revision), JSON.stringify(this.hydrateUnknown(row)), now());
   }
 
@@ -2503,7 +2826,7 @@ export class Core {
     relations?: UnknownRelation[]; resolution?: UnknownResolution;
   }): UnknownRecord {
     const o = this.clean(input);
-    const row = this.db.prepare('SELECT * FROM unknowns WHERE unknownId = ?').get(o.unknownId) as Record<string, unknown> | undefined;
+    const row = this.stmt('SELECT * FROM unknowns WHERE unknownId = ?').get(o.unknownId) as Record<string, unknown> | undefined;
     if (!row) throw new UnknownRegistryError('not-found', String(o.unknownId));
     const cur = this.hydrateUnknown(row);
     if (cur.revision !== o.expectedRevision) throw new UnknownRegistryError('revision-conflict', `expected ${String(o.expectedRevision)}, current ${cur.revision}`);
@@ -2534,14 +2857,14 @@ export class Core {
     const at = now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const res = this.db.prepare(`UPDATE unknowns SET status=?, severity=?, supportingJson=?, contradictingJson=?, probesJson=?, relationsJson=?, resolutionJson=?, revision=revision+1, updatedAt=?
+      const res = this.stmt(`UPDATE unknowns SET status=?, severity=?, supportingJson=?, contradictingJson=?, probesJson=?, relationsJson=?, resolutionJson=?, revision=revision+1, updatedAt=?
         WHERE unknownId=? AND revision=?`)
         .run(status, severity, JSON.stringify(supporting), JSON.stringify(contradicting), JSON.stringify(probes), JSON.stringify(relations), resolution ? JSON.stringify(resolution) : null, at, cur.unknownId, cur.revision);
       if (Number(res.changes) !== 1) throw new UnknownRegistryError('revision-conflict', 'concurrent update');
       this.snapshotUnknown(cur.unknownId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
-    return this.hydrateUnknown(this.db.prepare('SELECT * FROM unknowns WHERE unknownId = ?').get(cur.unknownId) as Record<string, unknown>);
+    return this.hydrateUnknown(this.stmt('SELECT * FROM unknowns WHERE unknownId = ?').get(cur.unknownId) as Record<string, unknown>);
   }
 
   unknowns(opts?: { status?: UnknownStatus; platform?: string; scope?: string } & ListPage): UnknownRecord[] {
@@ -2551,14 +2874,14 @@ export class Core {
     if (opts?.platform) { where.push('platform = ?'); args.push(opts.platform); }
     if (opts?.scope) { where.push('scopeKey = ?'); args.push(opts.scope); }
     const sql = `SELECT * FROM unknowns${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY updatedAt DESC, unknownId LIMIT ? OFFSET ?`;
-    return (this.db.prepare(sql).all(...args as never[], ...pageArgs(opts)) as Array<Record<string, unknown>>).map((r) => this.hydrateUnknown(r));
+    return (this.stmt(sql).all(...args as never[], ...pageArgs(opts)) as Array<Record<string, unknown>>).map((r) => this.hydrateUnknown(r));
   }
 
   /** Explicit expiry: open unknowns untouched for `days` (default 60) become withdrawn. Returns what it closed. */
   resolveStale(opts?: { days?: number }): { resolved: number; unknownIds: string[] } {
     const days = opts?.days ?? 60;
     const cutoff = new Date(Date.now() - days * 86400_000).toISOString();
-    const rows = this.db.prepare("SELECT unknownId, revision FROM unknowns WHERE status = 'open' AND updatedAt < ?").all(cutoff) as Array<{ unknownId: string; revision: number }>;
+    const rows = this.stmt("SELECT unknownId, revision FROM unknowns WHERE status = 'open' AND updatedAt < ?").all(cutoff) as Array<{ unknownId: string; revision: number }>;
     const unknownIds: string[] = [];
     for (const r of rows) {
       this.updateUnknown({ unknownId: r.unknownId, expectedRevision: Number(r.revision), status: 'resolved', resolution: { disposition: 'withdrawn', rationale: `auto-expired: untouched ${days} days` } });
@@ -2573,9 +2896,15 @@ export class Core {
     if (!terms.length) return [];
     const args: unknown[] = [];
     const platformSql = this.platformPredicate('platform', opts, args);
-    const rows = this.db.prepare(`SELECT unknownId, question, severity, status FROM unknowns WHERE status IN ('open','blocked') AND ${platformSql} ORDER BY updatedAt DESC LIMIT 100`)
+    const rows = this.stmt(`SELECT unknownId, question, severity, status FROM unknowns WHERE status IN ('open','blocked') AND ${platformSql} ORDER BY updatedAt DESC LIMIT 100`)
       .all(...args as never[]) as Array<{ unknownId: string; question: string; severity: string; status: string }>;
-    return rows.filter((r) => contentCoverage(r.question, terms) > 0).slice(0, 3);
+    if (!rows.length) return [];
+    const compiledTerms = compileCoverageTerms(terms);
+    const matched: Array<{ unknownId: string; question: string; severity: string; status: string }> = [];
+    for (let i = 0; i < rows.length && matched.length < 3; i++) {
+      if (contentCoverageCompiled(rows[i].question, compiledTerms) > 0) matched.push(rows[i]);
+    }
+    return matched;
   }
 
   // ---- session summaries (CM-13) ----------------------------------------------------------
@@ -2589,7 +2918,7 @@ export class Core {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       // Repeated upserts of the same (session, segment) refine one row; createdAt is the last write time.
-      this.db.prepare(`INSERT INTO session_summaries(summaryId,sessionId,segment,projectRoot,request,investigated,learned,completed,nextSteps,notes,createdAt)
+      this.stmt(`INSERT INTO session_summaries(summaryId,sessionId,segment,projectRoot,request,investigated,learned,completed,nextSteps,notes,createdAt)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(sessionId, segment) DO UPDATE SET
           projectRoot=COALESCE(excluded.projectRoot, session_summaries.projectRoot),
@@ -2601,9 +2930,9 @@ export class Core {
           notes=COALESCE(excluded.notes, session_summaries.notes),
           createdAt=excluded.createdAt`)
         .run(summaryId, o.sessionId, segment, cap(o.projectRoot), cap(o.request), cap(o.investigated), cap(o.learned), cap(o.completed), cap(o.nextSteps), cap(o.notes), now());
-      const row = this.db.prepare('SELECT request, learned, completed, nextSteps FROM session_summaries WHERE summaryId = ?').get(summaryId) as Record<string, string | null>;
-      this.db.prepare('DELETE FROM session_summaries_fts WHERE summaryId = ?').run(summaryId);
-      this.db.prepare('INSERT INTO session_summaries_fts(request,learned,completed,nextSteps,summaryId) VALUES (?,?,?,?,?)')
+      const row = this.stmt('SELECT request, learned, completed, nextSteps FROM session_summaries WHERE summaryId = ?').get(summaryId) as Record<string, string | null>;
+      this.stmt('DELETE FROM session_summaries_fts WHERE summaryId = ?').run(summaryId);
+      this.stmt('INSERT INTO session_summaries_fts(request,learned,completed,nextSteps,summaryId) VALUES (?,?,?,?,?)')
         .run(row.request ?? '', row.learned ?? '', row.completed ?? '', row.nextSteps ?? '', summaryId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
@@ -2614,7 +2943,7 @@ export class Core {
   lastSummary(opts?: { projectRoot?: string }): Record<string, unknown> | null {
     const where = opts?.projectRoot ? 'WHERE lower(projectRoot) = lower(?)' : '';
     const args = opts?.projectRoot ? [opts.projectRoot] : [];
-    return (this.db.prepare(`SELECT * FROM session_summaries ${where} ORDER BY createdAt DESC, rowid DESC LIMIT 1`).get(...args as never[]) as Record<string, unknown> | undefined) ?? null;
+    return (this.stmt(`SELECT * FROM session_summaries ${where} ORDER BY createdAt DESC, rowid DESC LIMIT 1`).get(...args as never[]) as Record<string, unknown> | undefined) ?? null;
   }
 
   // ---- layered retrieval (CM-10): index -> timeline -> getMany -------------------------------
@@ -2623,10 +2952,14 @@ export class Core {
     const limit = Math.max(1, Math.min(Math.floor(Number(o?.limit ?? 20)) || 20, 100));
     const kinds = new Set<MemKind>(o?.kinds?.length ? o.kinds : ['claim', 'candidate', 'summary']);
     const terms = buildFtsTerms(o?.text ?? '');
+    const compiledTerms = compileCoverageTerms(terms);
     const title = (s: unknown) => normalizeStatement(s).slice(0, INDEX_TITLE_MAX);
     const lists: Record<MemKind, IndexRow[]> = { claim: [], candidate: [], summary: [] };
     if (kinds.has('claim')) {
-      lists.claim = this.query({ text: o.text, platform: o.platform, scope: o.scope, limit: Math.min(limit * 2, 200) }).map((c) => ({
+      lists.claim = this.queryInternal(
+        { text: o.text, platform: o.platform, scope: o.scope, limit: Math.min(limit * 2, 200) },
+        { attachAnchors: false },
+      ).map((c) => ({
         id: `${MEM_PREFIX.claim}${c.claimId}`, kind: 'claim' as const, title: title(c.statement), score: c.score,
         platform: c.contextPlatform, namespace: c.namespace, authority: (c.authority as string | null) ?? null,
         evidenceCount: c.evidenceCount, createdAt: String(c.createdAt),
@@ -2635,26 +2968,33 @@ export class Core {
     if (kinds.has('candidate') && terms.length) {
       const args: unknown[] = [];
       const platformSql = o.platform ? (args.push(o.platform), 'cs.platform = ?') : '1=1';
-      const rows = this.db.prepare(
+      const rows = this.stmt(
         `SELECT c.candidateId, c.statement, c.createdAt, cs.platform, cs.namespace FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId
          WHERE ${platformSql} ORDER BY c.createdAt DESC LIMIT 500`,
       ).all(...args as never[]) as Array<{ candidateId: string; statement: string; createdAt: string; platform: string | null; namespace: string | null }>;
-      lists.candidate = rows
-        .map((r) => ({ r, score: contentCoverage(r.statement, terms) }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => (b.score - a.score) || b.r.createdAt.localeCompare(a.r.createdAt) || a.r.candidateId.localeCompare(b.r.candidateId))
-        .slice(0, limit)
-        .map(({ r, score }) => ({ id: `${MEM_PREFIX.candidate}${r.candidateId}`, kind: 'candidate' as const, title: title(r.statement), score, platform: r.platform, namespace: r.namespace, authority: null, evidenceCount: 0, createdAt: r.createdAt }));
+      if (rows.length) {
+        const matched: Array<{ r: typeof rows[number]; score: number }> = [];
+        for (let i = 0; i < rows.length; i++) {
+          const score = contentCoverageCompiled(rows[i].statement, compiledTerms);
+          if (score > 0) matched.push({ r: rows[i], score });
+        }
+        matched.sort((a, b) => (b.score - a.score) || b.r.createdAt.localeCompare(a.r.createdAt) || a.r.candidateId.localeCompare(b.r.candidateId));
+        lists.candidate = matched
+          .slice(0, limit)
+          .map(({ r, score }) => ({ id: `${MEM_PREFIX.candidate}${r.candidateId}`, kind: 'candidate' as const, title: title(r.statement), score, platform: r.platform, namespace: r.namespace, authority: null, evidenceCount: 0, createdAt: r.createdAt }));
+      }
     }
     // Summaries carry no platform tag: under the platform policy they are excluded when one is requested.
     if (kinds.has('summary') && terms.length && !o.platform) {
-      const run = (join: 'AND' | 'OR') => this.db.prepare(
+      const summaryStmt = this.stmt(
         `SELECT s.summaryId, s.request, s.learned, s.completed, s.createdAt, bm25(session_summaries_fts) AS rank
          FROM session_summaries_fts f JOIN session_summaries s ON s.summaryId = f.summaryId
          WHERE session_summaries_fts MATCH ? ORDER BY rank LIMIT ?`,
-      ).all(ftsExpression(terms, join), limit) as Array<{ summaryId: string; request: string | null; learned: string | null; completed: string | null; createdAt: string; rank: number }>;
-      let rows = run('AND');
-      if (!rows.length && terms.length > 1) rows = run('OR');
+      );
+      let rows = summaryStmt.all(ftsExpression(terms, 'AND'), limit) as Array<{ summaryId: string; request: string | null; learned: string | null; completed: string | null; createdAt: string; rank: number }>;
+      if (!rows.length && terms.length > 1) {
+        rows = summaryStmt.all(ftsExpression(terms, 'OR'), limit) as Array<{ summaryId: string; request: string | null; learned: string | null; completed: string | null; createdAt: string; rank: number }>;
+      }
       lists.summary = rows.map((r) => {
         const mag = Math.max(0, -r.rank);
         return { id: `${MEM_PREFIX.summary}${r.summaryId}`, kind: 'summary' as const, title: title(r.request || r.learned || r.completed), score: mag / (mag + BM25_HALF_SATURATION), platform: null, namespace: null, authority: null, evidenceCount: 0, createdAt: r.createdAt };
@@ -2711,12 +3051,12 @@ export class Core {
     const anchor = this.parseMemId(o?.anchorId);
     if (!anchor) return [];
     const union = this.memoryUnionSql();
-    const a = this.db.prepare(`SELECT * FROM (${union}) WHERE kind = ? AND rid = ?`).get(anchor.kind, anchor.rid) as Record<string, unknown> | undefined;
+    const a = this.stmt(`SELECT * FROM (${union}) WHERE kind = ? AND rid = ?`).get(anchor.kind, anchor.rid) as Record<string, unknown> | undefined;
     if (!a) return [];
     const clamp = (n: unknown, d: number) => Math.max(0, Math.min(Math.floor(Number(n ?? d)), 50) || 0);
-    const before = this.db.prepare(`SELECT * FROM (${union}) WHERE (createdAt, kind, rid) < (?, ?, ?) ORDER BY createdAt DESC, kind DESC, rid DESC LIMIT ?`)
+    const before = this.stmt(`SELECT * FROM (${union}) WHERE (createdAt, kind, rid) < (?, ?, ?) ORDER BY createdAt DESC, kind DESC, rid DESC LIMIT ?`)
       .all(a.createdAt as string, a.kind as string, a.rid as string, clamp(o.before, 3)) as Array<Record<string, unknown>>;
-    const after = this.db.prepare(`SELECT * FROM (${union}) WHERE (createdAt, kind, rid) > (?, ?, ?) ORDER BY createdAt ASC, kind ASC, rid ASC LIMIT ?`)
+    const after = this.stmt(`SELECT * FROM (${union}) WHERE (createdAt, kind, rid) > (?, ?, ?) ORDER BY createdAt ASC, kind ASC, rid ASC LIMIT ?`)
       .all(a.createdAt as string, a.kind as string, a.rid as string, clamp(o.after, 3)) as Array<Record<string, unknown>>;
     return [...before.reverse(), a, ...after].map((r) => this.toIndexRow(r));
   }
@@ -2726,21 +3066,24 @@ export class Core {
     const max = Math.max(1, Math.min(Math.floor(Number(o?.maxIds ?? GET_MANY_DEFAULT)) || GET_MANY_DEFAULT, 200));
     const ids = [...new Set(Array.isArray(o?.ids) ? o.ids : [])].slice(0, max);
     const out: Array<{ id: string; kind: MemKind; body: Record<string, unknown>; evidence: Array<{ path: string | null; anchor: string | null; revision: string | null }> }> = [];
-    const evidenceFor = this.db.prepare('SELECT path, anchor, revision FROM evidence WHERE claimId = ? ORDER BY rowid LIMIT 200');
+    const evidenceFor = this.stmt('SELECT path, anchor, revision FROM evidence WHERE claimId = ? ORDER BY rowid LIMIT 200');
+    const claimFor = this.stmt(`SELECT * FROM claims c WHERE c.claimId = ? AND c.status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED') AND ${this.eligibleContentPredicate('c')}`);
+    const candFor = this.stmt(
+      `SELECT c.*, cs.task AS caseTask, cs.outcome AS caseOutcome, cs.verificationRef AS caseVerificationRef, cs.platform AS casePlatform, cs.projectRoot AS caseProjectRoot
+       FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId WHERE c.candidateId = ?`,
+    );
+    const summaryFor = this.stmt('SELECT * FROM session_summaries WHERE summaryId = ?');
     for (const raw of ids) {
       const p = this.parseMemId(raw);
       if (!p) continue;
       if (p.kind === 'claim') {
-        const row = this.db.prepare(`SELECT * FROM claims c WHERE c.claimId = ? AND c.status NOT IN ('STALE_SOURCE_CHANGED','REVOKED','SUPERSEDED') AND ${this.eligibleContentPredicate('c')}`).get(p.rid) as Record<string, unknown> | undefined;
+        const row = claimFor.get(p.rid) as Record<string, unknown> | undefined;
         if (row) out.push({ id: raw, kind: 'claim', body: row, evidence: evidenceFor.all(p.rid) as never });
       } else if (p.kind === 'candidate') {
-        const row = this.db.prepare(
-          `SELECT c.*, cs.task AS caseTask, cs.outcome AS caseOutcome, cs.verificationRef AS caseVerificationRef, cs.platform AS casePlatform, cs.projectRoot AS caseProjectRoot
-           FROM candidates c LEFT JOIN cases cs ON cs.caseId = c.caseId WHERE c.candidateId = ?`,
-        ).get(p.rid) as Record<string, unknown> | undefined;
+        const row = candFor.get(p.rid) as Record<string, unknown> | undefined;
         if (row) out.push({ id: raw, kind: 'candidate', body: row, evidence: [] });
       } else {
-        const row = this.db.prepare('SELECT * FROM session_summaries WHERE summaryId = ?').get(p.rid) as Record<string, unknown> | undefined;
+        const row = summaryFor.get(p.rid) as Record<string, unknown> | undefined;
         if (row) out.push({ id: raw, kind: 'summary', body: row, evidence: [] });
       }
     }
@@ -2748,4 +3091,4 @@ export class Core {
   }
 }
 
-export function openCore(dbPath: string) { return new Core(dbPath); }
+export function openCore(dbPath: string, opts?: CoreOpenOpts) { return new Core(dbPath, opts); }

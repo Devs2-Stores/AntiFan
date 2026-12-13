@@ -93,11 +93,43 @@ export function stripPrivate(text: string): { text: string; blocks: number } {
   return { text: out + text.slice(pos), blocks };
 }
 
+interface CompiledRedaction {
+  patterns: Array<{ name: string; re: RegExp }>;
+  quickRe: RegExp | null;
+}
+
+const compiledCache = new WeakMap<RedactionConfig['patterns'], CompiledRedaction>();
+
+function compilePatterns(patterns: RedactionConfig['patterns']): CompiledRedaction {
+  const cached = compiledCache.get(patterns);
+  if (cached) return cached;
+  const normalized = patterns.map((p) => ({
+    name: p.name,
+    re: p.re.global ? new RegExp(p.re.source, p.re.flags) : new RegExp(p.re.source, `${p.re.flags}g`),
+  }));
+  let quickRe: RegExp | null = null;
+  if (normalized.length > 0 && normalized.every((p) => !/\\[1-9]/.test(p.re.source))) {
+    try {
+      quickRe = new RegExp(normalized.map((p) => `(?:${p.re.source})`).join('|'), 'i');
+    } catch {
+      quickRe = null;
+    }
+  }
+  const entry: CompiledRedaction = { patterns: normalized, quickRe };
+  compiledCache.set(patterns, entry);
+  return entry;
+}
+
 export function redactSecrets(text: string, cfg: RedactionConfig = defaultRedactionConfig()): { text: string; hits: Record<string, number> } {
   const hits: Record<string, number> = {};
+  if (typeof text !== 'string' || text.length === 0 || cfg.patterns.length === 0) return { text, hits };
+  const compiled = compilePatterns(cfg.patterns);
+  if (compiled.quickRe && !compiled.quickRe.test(text)) return { text, hits };
   let out = text;
-  for (const p of cfg.patterns) {
-    out = out.replace(new RegExp(p.re.source, p.re.flags.includes('g') ? p.re.flags : `${p.re.flags}g`), () => {
+  for (let i = 0; i < compiled.patterns.length; i++) {
+    const p = compiled.patterns[i];
+    p.re.lastIndex = 0;
+    out = out.replace(p.re, () => {
       hits[p.name] = (hits[p.name] ?? 0) + 1;
       return `[REDACTED:${p.name}]`;
     });
