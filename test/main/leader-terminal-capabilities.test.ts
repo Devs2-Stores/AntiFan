@@ -16,6 +16,8 @@ import {
 } from '../../src/main/tools/terminal-capabilities';
 import { LeaderRegistry } from '../../src/main/leader/leader-registry';
 import {
+  recoverLeaderWorkerProjects,
+  registerLeaderPlacementAdoptPort,
   registerLeaderPlacementPort,
   type LeaderPlacementRequest,
   type LeaderPlacementResult,
@@ -429,6 +431,132 @@ describe('Leader scope of the terminal capabilities', () => {
         assert.deepStrictEqual(calls.splitCreates, ['terminal-lead']);
         assert.strictEqual(requests.length, 1);
       } finally {
+        release();
+      }
+    });
+
+    it('attributes a Worker in an unaffiliated folder before returning, without claiming a reused capsule', async () => {
+      const registry = LeaderRegistry.getInstance();
+      registry.setLeader('terminal-lead', true);
+      registry.recordMinted('terminal-old', { capsuleId: 'cap-kit', workspacePath: 'E:/Work/tools/Kit', leaderId: 'other-lead' });
+      const release = registerLeaderPlacementPort({
+        placeTerminal: async () => ({ ok: true, sessionId: 'terminal-kit', capsuleId: 'cap-kit', ownerKey: 'unassigned' }),
+      });
+      const releaseAdopt = registerLeaderPlacementAdoptPort({
+        adoptTerminal: async ({ sessionId }) => {
+          assert.strictEqual(sessionId, 'terminal-kit');
+          return { ownerKey: 'project:kit', capsuleId: 'cap-kit', mintedProjectId: 'kit' };
+        },
+      });
+      try {
+        const { catalogue } = build();
+        const created = await catalogue.dispatch('terminal.create', { cwd: 'E:/Work/tools/Kit' }, ctx()) as {
+          ownerKey?: string; capsuleId?: string; minted?: unknown; warning?: string;
+        };
+        assert.strictEqual(created.ownerKey, 'project:kit');
+        assert.strictEqual(created.capsuleId, 'cap-kit');
+        assert.strictEqual(created.warning, undefined);
+        assert.strictEqual(created.minted, undefined);
+        LeaderRegistry.resetInstance();
+        const saved = LeaderRegistry.getInstance();
+        assert.strictEqual(saved.workerOf('terminal-kit')?.ownerKey, 'project:kit');
+        assert.strictEqual(saved.mintedOf('terminal-kit')?.leaderId, 'other-lead');
+        assert.strictEqual(saved.mintedOf('terminal-kit')?.mintedProjectId, undefined);
+      } finally {
+        releaseAdopt();
+        release();
+      }
+    });
+
+    it('keeps a refused folder gated and never replaces an explicit owner', async () => {
+      const registry = LeaderRegistry.getInstance();
+      registry.setLeader('terminal-lead', true);
+      const release = registerLeaderPlacementPort({
+        placeTerminal: async ({ name }) => name === 'owned'
+          ? { ok: true, sessionId: 'owned', ownerKey: 'project:original' }
+          : { ok: true, sessionId: 'unclaimed' },
+      });
+      const attempted: string[] = [];
+      const releaseAdopt = registerLeaderPlacementAdoptPort({
+        adoptTerminal: async ({ sessionId }) => {
+          attempted.push(sessionId);
+          throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'WORK_ROOT');
+        },
+      });
+      try {
+        const { catalogue, calls } = build();
+        const refused = await catalogue.dispatch('terminal.create', { cwd: 'E:/Work' }, ctx()) as { warning?: string };
+        assert.match(refused.warning ?? '', /^NO_PROJECT_OWNER:/);
+        assert.strictEqual(registry.workerOf('unclaimed')?.ownerKey, 'unassigned');
+        await catalogue.dispatch('terminal.create', { cwd: 'E:/Work/owned', name: 'owned' }, ctx());
+        assert.deepStrictEqual(attempted, ['unclaimed']);
+        assert.strictEqual(registry.workerOf('owned')?.ownerKey, 'project:original');
+        assert.deepStrictEqual(calls.closedBases, []);
+      } finally {
+        releaseAdopt();
+        release();
+      }
+    });
+
+    it('recovers only running unassigned Worker tabs and continues after a refused folder', async () => {
+      const registry = LeaderRegistry.getInstance();
+      registry.setLeader('terminal-lead', true);
+      const row = { state: 'running', role: 'agent', ownerKey: 'unassigned', cwd: 'E:/Work/tools/Kit' } as const;
+      const rows = [
+        { ...row, id: 'group', cwd: 'E:/Work' },
+        { ...row, id: 'worker' },
+        { ...row, id: 'manual', role: undefined },
+        { ...row, id: 'split', splitOf: 'worker' },
+        { ...row, id: 'agent', ownerKey: 'agent:tab' },
+        { ...row, id: 'assigned', ownerKey: 'project:existing' },
+        { ...row, id: 'sleeping', state: 'sleeping' as const },
+        { ...row, id: 'unrecorded' },
+      ];
+      for (const { id } of rows) if (id !== 'unrecorded') registry.assignWorker(id, 'terminal-lead', id, 'unassigned');
+      const attempted: string[] = [];
+      const release = registerLeaderPlacementAdoptPort({
+        adoptTerminal: async ({ sessionId }) => {
+          attempted.push(sessionId);
+          if (sessionId === 'group') throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'WORK_ROOT');
+          return { ownerKey: 'project:kit' };
+        },
+      });
+      try {
+        await recoverLeaderWorkerProjects(rows);
+        assert.deepStrictEqual(attempted, ['group', 'worker']);
+        LeaderRegistry.resetInstance();
+        const saved = LeaderRegistry.getInstance();
+        assert.strictEqual(saved.workerOf('worker')?.ownerKey, 'project:kit');
+        assert.strictEqual(saved.workerOf('group')?.ownerKey, 'unassigned');
+        assert.strictEqual(saved.workerOf('worker')?.leaderId, 'terminal-lead');
+      } finally {
+        release();
+      }
+    });
+
+    it('reports the containing project capsule without marking the ancestor as created by the Worker', async () => {
+      const registry = LeaderRegistry.getInstance();
+      registry.setLeader('terminal-lead', true);
+      const release = registerLeaderPlacementPort({
+        placeTerminal: async () => ({
+          ok: true, sessionId: 'terminal-nested', capsuleId: 'cap-child', minted: { capsuleId: 'cap-child' },
+        }),
+      });
+      const releaseAdopt = registerLeaderPlacementAdoptPort({
+        adoptTerminal: async () => ({ ownerKey: 'project:parent', capsuleId: 'cap-parent' }),
+      });
+      try {
+        const { catalogue } = build();
+        const created = await catalogue.dispatch('terminal.create', { cwd: 'E:/Work/other/sub' }, ctx()) as {
+          ownerKey?: string; capsuleId?: string;
+        };
+        assert.strictEqual(created.ownerKey, 'project:parent');
+        assert.strictEqual(created.capsuleId, 'cap-parent');
+        const minted = registry.mintedOf('terminal-nested');
+        assert.strictEqual(minted?.capsuleId, 'cap-child');
+        assert.strictEqual(minted?.mintedProjectId, undefined);
+      } finally {
+        releaseAdopt();
         release();
       }
     });

@@ -135,6 +135,7 @@ export class LeaderRegistry extends EventEmitter {
           workspacePath: record.workspacePath,
           mintedAt: typeof record.mintedAt === 'number' ? record.mintedAt : 0,
           ...(typeof record.leaderId === 'string' && record.leaderId ? { leaderId: record.leaderId } : {}),
+          ...(typeof record.mintedProjectId === 'string' && record.mintedProjectId ? { mintedProjectId: record.mintedProjectId } : {}),
         });
         if (key !== record.capsuleId) this.placements.set(key, record.capsuleId);
       }

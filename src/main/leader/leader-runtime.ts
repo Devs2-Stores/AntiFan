@@ -3,6 +3,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { StorageLocations } from '../config/storage-locations';
+import type { SessionSummary } from '../browser/terminal-manager';
+import { isLegacyPrivatePath } from '../security/legacy-private-partition-guard';
+import { LeaderRegistry } from './leader-registry';
 import { readTerminalRunSnapshot, type TerminalRunSnapshotOptions } from '../run/run-state-service';
 import type { TerminalRunSnapshot } from '../../shared/contracts';
 import { CapabilityError } from '../../shared/control-plane-contracts';
@@ -120,7 +123,7 @@ export function getLeaderProjectRemovalPort(): LeaderProjectRemovalPort | undefi
  * Absent (Main not ready) or no decision: the worker keeps the unassigned warning.
  */
 export interface LeaderPlacementAdoptPort {
-  adoptTerminal(request: { sessionId: string }): Promise<{ ownerKey?: string; mintedProjectId?: string }>;
+  adoptTerminal(request: { sessionId: string }): Promise<{ ownerKey?: string; capsuleId?: string; mintedProjectId?: string }>;
 }
 
 let placementAdoptPort: LeaderPlacementAdoptPort | undefined;
@@ -135,6 +138,36 @@ export function registerLeaderPlacementAdoptPort(port: LeaderPlacementAdoptPort)
 
 export function getLeaderPlacementAdoptPort(): LeaderPlacementAdoptPort | undefined {
   return placementAdoptPort;
+}
+
+/** The PTY already exists. A refused folder must not turn a successful spawn into a retry. */
+export async function adoptLeaderWorkerProject(sessionId: string) {
+  const port = getLeaderPlacementAdoptPort();
+  if (!port) return undefined;
+  try {
+    const adopted = await port.adoptTerminal({ sessionId });
+    return adopted.ownerKey?.startsWith('project:') ? adopted : undefined;
+  } catch (err) {
+    // Expected refusals are journaled by the terminal adopter.
+    if (!(err instanceof CapabilityError && err.code === 'TERMINAL_SCOPE_UNRESOLVED')) {
+      console.warn(`[leader] could not attribute worker ${sessionId}:`, err);
+    }
+    return undefined;
+  }
+}
+
+/** Recover daemon-held Workers from before eager attribution, never a manual or agent-held tab. */
+export async function recoverLeaderWorkerProjects(
+  sessions: readonly Pick<SessionSummary, 'id' | 'cwd' | 'state' | 'role' | 'splitOf' | 'splitSessionIds' | 'ownerKey'>[],
+) {
+  const registry = LeaderRegistry.getInstance();
+  for (const row of sessions) {
+    if (row.state !== 'running' || row.role !== 'agent' || row.splitOf || row.splitSessionIds?.length) continue;
+    if (row.ownerKey && row.ownerKey !== 'unassigned') continue;
+    if (registry.workerOf(row.id)?.ownerKey !== 'unassigned' || isLegacyPrivatePath(row.cwd)) continue;
+    const adopted = await adoptLeaderWorkerProject(row.id);
+    if (adopted?.ownerKey) registry.syncWorkerOwnerKey(row.id, adopted.ownerKey);
+  }
 }
 
 /**

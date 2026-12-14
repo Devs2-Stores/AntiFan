@@ -21,6 +21,7 @@ import {
 } from '../../src/main/tools/terminal-capabilities';
 import { LeaderRegistry } from '../../src/main/leader/leader-registry';
 import {
+  registerLeaderPlacementAdoptPort,
   registerLeaderPlacementPort,
   type LeaderPlacementRequest,
   type LeaderPlacementResult,
@@ -184,7 +185,13 @@ describe('Path A: terminal.create -> FIFO SpawnQueue -> auto-spawn -> Leader wak
       placeTerminal: async (req: LeaderPlacementRequest): Promise<LeaderPlacementResult> => {
         const id = `terminal-minted-${++mintedCount}`;
         liveSessions.set(id, { id, name: req.name || id, cwd: req.cwd, capsuleId: 'cap-w', state: 'running' });
-        return { ok: true, sessionId: id, ownerKey: 'project:p1', capsuleId: 'cap-w' };
+        return { ok: true, sessionId: id, capsuleId: 'cap-w', minted: { capsuleId: 'cap-w' } };
+      },
+    });
+    const releaseAdopt = registerLeaderPlacementAdoptPort({
+      adoptTerminal: async ({ sessionId }) => {
+        assert.ok(liveSessions.has(sessionId));
+        return { ownerKey: 'project:p1', capsuleId: 'cap-w', mintedProjectId: 'p1' };
       },
     });
 
@@ -217,6 +224,9 @@ describe('Path A: terminal.create -> FIFO SpawnQueue -> auto-spawn -> Leader wak
       assert.equal(drain.spawned[0]?.ticketId, queued.ticketId);
       assert.equal(mintedCount, 1);
       assert.equal(LeaderRegistry.getInstance().workerOf('terminal-minted-1')?.leaderId, 'terminal-leader');
+      assert.equal(LeaderRegistry.getInstance().workerOf('terminal-minted-1')?.ownerKey, 'project:p1');
+      LeaderRegistry.resetInstance();
+      assert.equal(LeaderRegistry.getInstance().mintedOf('terminal-minted-1')?.mintedProjectId, 'p1');
       assert.equal(spawnQueue.hasActiveTimer, false, 'idle timer must stop once queue drains');
 
       const events = readQueueEvents({ dataRoot, leaderId: 'terminal-leader' });
@@ -225,7 +235,9 @@ describe('Path A: terminal.create -> FIFO SpawnQueue -> auto-spawn -> Leader wak
           (e) =>
             e.event === 'spawned' &&
             e.ticketId === queued.ticketId &&
-            (e.result as { sessionId?: string })?.sessionId === 'terminal-minted-1',
+            e.result && typeof e.result === 'object' &&
+            'sessionId' in e.result && e.result.sessionId === 'terminal-minted-1' &&
+            'ownerKey' in e.result && e.result.ownerKey === 'project:p1',
         ),
       );
 
@@ -233,6 +245,7 @@ describe('Path A: terminal.create -> FIFO SpawnQueue -> auto-spawn -> Leader wak
       const inbox = fs.readFileSync(inboxPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
       assert.ok(inbox.some((row) => row.kind === 'spawned' && row.ticketId === queued.ticketId && row.terminal === 'terminal-minted-1'));
     } finally {
+      releaseAdopt();
       await spawnQueue.dispose();
       release();
     }

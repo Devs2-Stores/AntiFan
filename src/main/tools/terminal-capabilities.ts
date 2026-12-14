@@ -17,6 +17,7 @@ import { createLegacyPrivateLockedError, isLegacyPrivatePath } from '../security
 import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 import { LeaderRegistry, type LeaderMintedRecord } from '../leader/leader-registry';
 import {
+  adoptLeaderWorkerProject,
   clearRunFilesOf,
   getLeaderPlacementPort,
   type LeaderPlacementResult,
@@ -1200,7 +1201,12 @@ async function executeLeaderWorkerPlacement(
   const registry = LeaderRegistry.getInstance();
   registry.forget(placed.sessionId);
   clearRunFilesOf(placed.sessionId);
-  const projectOwnerKey = placed.ownerKey && placed.ownerKey.startsWith('project:') ? placed.ownerKey : undefined;
+  // Resolve from the PTY's recorded folder, including when a previous Worker left a bare capsule.
+  const adopted = !placed.ownerKey || placed.ownerKey === 'unassigned'
+    ? await adoptLeaderWorkerProject(placed.sessionId)
+    : undefined;
+  const projectOwnerKey = placed.ownerKey?.startsWith('project:') ? placed.ownerKey : adopted?.ownerKey;
+  const capsuleId = adopted?.capsuleId ?? placed.capsuleId;
   // The registry keeps what the warning below is based on, so a later dispatch can refuse a worker whose OMP cannot reach the browser tools.
   if (!registry.assignWorker(placed.sessionId, homeId, name || undefined, projectOwnerKey ?? 'unassigned')) {
     const closed = await closeUnrecordedTerminal(() => terminal.closeSession(placed.sessionId));
@@ -1210,7 +1216,14 @@ async function executeLeaderWorkerPlacement(
   // remove exactly it later. A record that cannot be saved only means the capsule is left for the user to remove.
   // A worker placed in a capsule an earlier placement minted is recorded as joined, so its close can finish a
   // removal that the earlier worker's close had to refuse while this one was still open.
-  const minted = placed.minted && registry.recordMinted(placed.sessionId, { capsuleId: placed.minted.capsuleId, workspacePath: path.resolve(cwd), leaderId: homeId })
+  const minted = placed.minted && registry.recordMinted(placed.sessionId, {
+    capsuleId: placed.minted.capsuleId,
+    workspacePath: path.resolve(cwd),
+    leaderId: homeId,
+    ...(adopted?.mintedProjectId && adopted.capsuleId === placed.minted.capsuleId
+      ? { mintedProjectId: adopted.mintedProjectId }
+      : {}),
+  })
     ? { capsuleId: placed.minted.capsuleId }
     : undefined;
   if (!placed.minted && placed.capsuleId) registry.recordJoined(placed.sessionId, placed.capsuleId);
@@ -1219,7 +1232,7 @@ async function executeLeaderWorkerPlacement(
     cwd,
     workerOf: homeId,
     ...(projectOwnerKey ? { ownerKey: projectOwnerKey } : { warning: NO_PROJECT_OWNER_WARNING }),
-    ...(placed.capsuleId ? { capsuleId: placed.capsuleId } : {}),
+    ...(capsuleId ? { capsuleId } : {}),
     ...(minted ? { minted } : {}),
   };
 }

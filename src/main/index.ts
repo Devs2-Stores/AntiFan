@@ -38,7 +38,7 @@ import { ensureProjectForWorkspace } from './project/auto-project';
 import { listProjectsFromDeps, resolveProjectForUrlFromDeps } from './project/project-routing';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
-import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
+import { isUnderLeaderScratchRoot, recoverLeaderWorkerProjects, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
 import {
   hasValidatedAffiliation,
   parseOwnerKey,
@@ -5924,9 +5924,12 @@ async function createWindow(): Promise<void> {
     adoptTerminal: async ({ sessionId }) => {
       const outcome = await adoptTerminalProject(sessionId);
       if (!outcome) return {};
-      const ownerKeyValue = `project:${outcome.projectId}`;
-      LeaderRegistry.getInstance().syncWorkerOwnerKey(sessionId, ownerKeyValue);
-      return { ownerKey: ownerKeyValue, ...(outcome.source === 'create' ? { mintedProjectId: outcome.projectId } : {}) };
+      if (outcome.source === 'create') scheduleProjectInventoryBroadcast();
+      return {
+        ownerKey: `project:${outcome.projectId}`,
+        capsuleId: terminalManager.sessionCapsuleId(sessionId),
+        ...(outcome.source === 'create' ? { mintedProjectId: outcome.projectId } : {}),
+      };
     },
   });
 
@@ -6156,6 +6159,8 @@ async function createWindow(): Promise<void> {
       return false;
     }
   });
+  // Only a populated registry can distinguish a containing project from a new folder.
+  if (capsuleManager) await recoverLeaderWorkerProjects(terminalManager.listSessions());
   // Saved tabs move to their project windows once, before any window restores its own record.
   const openProjectIdsAtBoot = (await runSavedTabsMigrationAtBoot()).openProjectIds;
   runStateService = new RunStateService({
