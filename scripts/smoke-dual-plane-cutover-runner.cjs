@@ -283,14 +283,20 @@ function checkStaticAbsence() {
   findings.push(...scanBridgeInfoBody(persistBody));
 
   // 4. No shared-world privileged preload expose (contextIsolation preserved).
-  //    Comment-only mentions (e.g. documenting the removed bridge) are allowed.
+  //    Comment-only mentions (e.g. documenting the removed bridge) are allowed, and so is the
+  //    passkey shim: executeInMainWorld runs a function in the page world with the IPC callbacks
+  //    as closure arguments, which leaves no global behind (exposeInMainWorld would).
   scanSource(
     ['src/preload/tab-preload.ts'],
     'shared-world-preload',
     /contextBridge|exposeInMainWorld|antifanTab/,
     true,
     'tab-preload must not expose privileged API into the page world.',
-    (line) => line.trim().startsWith('//') || line.trim().startsWith('*')
+    (line) =>
+      line.trim().startsWith('//') ||
+      line.trim().startsWith('*') ||
+      /^import \{ contextBridge, ipcRenderer \} from 'electron';$/.test(line.trim()) ||
+      (/\bcontextBridge\.executeInMainWorld\(\{ func: installPasskeyShim,/.test(line) && !/exposeInMainWorld|antifanTab/.test(line))
   );
 
   // 5. No credentials in URL query patterns remaining in scripts (migrated to headers).

@@ -2,7 +2,7 @@
  * AntiFan Browser Desktop — Tab Preload Script
  * Lightweight preload for JSON Viewer, tab utilities, and anti-detection consistency.
  */
-import { ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer } from 'electron';
 
 // 1. Browser Identity Baseline
 (() => {
@@ -747,7 +747,188 @@ window.addEventListener(
   } catch {}
 })();
 
+// 9. Passkeys — AntiFan answers WebAuthn requests the owner routes to it (see main passkey-broker)
+// Electron on Windows hands every passkey request to Windows, which only offers Windows Hello or a
+// USB key. The page-world wrapper below asks main first; main shows the owner a native prompt and,
+// when the owner picks an AntiFan passkey, serves the page's own call from a virtual authenticator.
+// Skipped on Google properties, whose sign-in pages check for tampered browser APIs.
+(() => {
+  if (isGoogleProperty || typeof window === 'undefined') return;
+  if (location.protocol !== 'https:' && location.protocol !== 'http:') return;
+  const begin = (request: unknown): Promise<unknown> => ipcRenderer.invoke('antifan:passkey:begin', request);
+  const end = (message: unknown): Promise<unknown> => ipcRenderer.invoke('antifan:passkey:end', message);
+  try {
+    // executeInMainWorld runs a self-contained function in the page world and hands it `begin` and
+    // `end` as arguments: they stay in its closure, so the page never gets a global to call.
+    contextBridge.executeInMainWorld({ func: installPasskeyShim, args: [begin, end] });
+  } catch {}
+})();
+
+/**
+ * Runs in the page's main world, serialised by `executeInMainWorld`: it must not reference
+ * anything outside its own body. Wraps `navigator.credentials.create/get` for `publicKey`
+ * requests and reports AntiFan as a platform authenticator.
+ */
+function installPasskeyShim(
+  beginFn: (request: unknown) => Promise<unknown>,
+  endFn: (message: unknown) => Promise<unknown>
+): void {
+  type Decision = { route?: unknown; token?: unknown; credentialId?: unknown } | null | undefined;
+  type CredentialDescriptor = { id?: unknown } | null | undefined;
+  type PublicKeyOptions = {
+    rp?: { id?: unknown } | null;
+    rpId?: unknown;
+    user?: { name?: unknown; displayName?: unknown } | null;
+    excludeCredentials?: unknown;
+    allowCredentials?: unknown;
+    authenticatorSelection?: { authenticatorAttachment?: unknown } | null;
+    timeout?: unknown;
+  };
+  type RequestOptions = { publicKey?: unknown; mediation?: unknown; signal?: AbortSignal | null };
+  type Method = (...args: unknown[]) => unknown;
+
+  const Container = window.CredentialsContainer;
+  if (!Container || !Container.prototype || typeof Container.prototype.get !== 'function') return;
+  const proto = Container.prototype as unknown as { get: Method; create: Method };
+  // Captured before page scripts run: the native methods return native promises, and a page that
+  // replaces `Promise` (zone.js, polyfills) must not change what the wrapper hands back.
+  const NativePromise = Promise;
+
+  const toB64 = (value: unknown): string | null => {
+    let bytes: Uint8Array | null = null;
+    if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+    else if (ArrayBuffer.isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (!bytes || bytes.length === 0) return null;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i] as number);
+    return btoa(binary);
+  };
+  const fromB64 = (value: string): Uint8Array => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+  const ids = (list: unknown): string[] =>
+    Array.isArray(list)
+      ? list.map((c: CredentialDescriptor) => (c ? toB64(c.id) : null)).filter((id): id is string => id !== null)
+      : [];
+  const str = (value: unknown): string => (typeof value === 'string' ? value : '');
+  const summarize = (kind: 'create' | 'get', pk: PublicKeyOptions): Record<string, unknown> => ({
+    kind,
+    rpId: kind === 'create' ? (pk.rp && str(pk.rp.id)) || null : str(pk.rpId) || null,
+    userName: kind === 'create' && pk.user ? str(pk.user.name) : '',
+    userDisplayName: kind === 'create' && pk.user ? str(pk.user.displayName) : '',
+    excludeCredentials: kind === 'create' ? ids(pk.excludeCredentials) : [],
+    allowCredentials: kind === 'get' ? ids(pk.allowCredentials) : [],
+    attachment: kind === 'create' && pk.authenticatorSelection ? str(pk.authenticatorSelection.authenticatorAttachment) || null : null,
+    timeout: typeof pk.timeout === 'number' ? pk.timeout : null,
+  });
+  const notAllowed = (): DOMException =>
+    new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError');
+  const ignore = (): void => undefined;
+
+  // The request the virtual authenticator answers: a create never asks it for attestation (a
+  // virtual one is meaningless to the site), and a get without a credential list names the
+  // passkey the owner picked, which the authenticator needs to answer without its own picker.
+  const vaultOptions = (kind: 'create' | 'get', options: RequestOptions, pk: PublicKeyOptions, decision: Decision): RequestOptions => {
+    if (kind === 'create') return { ...options, publicKey: { ...pk, attestation: 'none' } };
+    const listed = Array.isArray(pk.allowCredentials) && pk.allowCredentials.length > 0;
+    if (listed || !decision || typeof decision.credentialId !== 'string') return options;
+    return { ...options, publicKey: { ...pk, allowCredentials: [{ type: 'public-key', id: fromB64(decision.credentialId) }] } };
+  };
+
+  const wrap = (kind: 'create' | 'get', native: Method): Method =>
+    new Proxy(native, {
+      apply(target, thisArg, args: unknown[]) {
+        const options = args[0] as RequestOptions | null | undefined;
+        const pk = options && typeof options === 'object' ? (options.publicKey as PublicKeyOptions | undefined) : undefined;
+        const signal = options ? options.signal : null;
+        // Passkey autofill (conditional mediation) waits in the background; an aborted request fails at once.
+        if (!options || !pk || typeof pk !== 'object' || options.mediation === 'conditional' || (signal && signal.aborted)) {
+          return Reflect.apply(target, thisArg, args);
+        }
+        let request: Record<string, unknown>;
+        try {
+          request = summarize(kind, pk);
+        } catch {
+          return Reflect.apply(target, thisArg, args);
+        }
+        const callNative = (callArgs: unknown[]): unknown => {
+          try {
+            return Reflect.apply(target, thisArg, callArgs);
+          } catch (err) {
+            return NativePromise.reject(err);
+          }
+        };
+        const { promise, resolve, reject } = NativePromise.withResolvers<unknown>();
+        let answered = false;
+        const onAbort = (): void => {
+          if (answered) return;
+          answered = true;
+          reject(signal && signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+          NativePromise.resolve(endFn({ cancel: true })).catch(ignore);
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        NativePromise.resolve(beginFn(request)).then(
+          (raw) => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            const decision = raw as Decision;
+            const route = decision ? decision.route : undefined;
+            const token = decision && typeof decision.token === 'string' ? decision.token : null;
+            if (answered) {
+              // The page gave up while the owner chose; a session that opened anyway is closed.
+              if (route === 'vault' && token) NativePromise.resolve(endFn({ token })).catch(ignore);
+              return;
+            }
+            answered = true;
+            if (route === 'cancel') {
+              reject(notAllowed());
+              return;
+            }
+            if (route !== 'vault' || !token) {
+              resolve(callNative(args));
+              return;
+            }
+            const pending = callNative([vaultOptions(kind, options, pk, decision)]);
+            const done = (): void => {
+              NativePromise.resolve(endFn({ token })).catch(ignore);
+            };
+            NativePromise.resolve(pending).then(done, done);
+            resolve(pending);
+          },
+          () => {
+            // Main did not answer: Windows serves the request, as it did before AntiFan held passkeys.
+            if (signal) signal.removeEventListener('abort', onAbort);
+            if (answered) return;
+            answered = true;
+            resolve(callNative(args));
+          }
+        );
+        return promise;
+      },
+    });
+
+  proto.get = wrap('get', proto.get);
+  proto.create = wrap('create', proto.create);
+
+  // Sites offer passkey creation only to browsers with a platform authenticator; AntiFan is one.
+  const PKC = window.PublicKeyCredential as unknown as Record<string, Method | undefined> | undefined;
+  if (!PKC) return;
+  const uvpaa = PKC.isUserVerifyingPlatformAuthenticatorAvailable;
+  if (typeof uvpaa === 'function') {
+    PKC.isUserVerifyingPlatformAuthenticatorAvailable = new Proxy(uvpaa, { apply: () => NativePromise.resolve(true) });
+  }
+  const capabilities = PKC.getClientCapabilities;
+  if (typeof capabilities === 'function') {
+    PKC.getClientCapabilities = new Proxy(capabilities, {
+      apply: (target, thisArg, args: unknown[]) =>
+        NativePromise.resolve(Reflect.apply(target, thisArg, args)).then((caps) => ({
+          ...(caps && typeof caps === 'object' ? caps : {}),
+          userVerifyingPlatformAuthenticator: true,
+          passkeyPlatformAuthenticator: true,
+        })),
+    });
+  }
+}
+
 // (Scroll position and theme errors are reported by this preload directly via
-// ipcRenderer in the listeners above; no privileged object is exposed to the
-// page main world. External content running with contextIsolation: true must
-// never see an antifanTab/antifan* global — Phase 5 deleted the dead bridge.)
+// ipcRenderer in the listeners above. No privileged object is exposed to the
+// page main world: external content running with contextIsolation: true must
+// never see an antifanTab/antifan* global — Phase 5 deleted the dead bridge. The
+// passkey shim's IPC functions live only in the closure executeInMainWorld runs.)

@@ -47,6 +47,24 @@ with `-native` mode for clean user agents), migrated from legacy `persist:capsul
   routed externally via `SecurityPolicy`; permissions are deny-by-default.
 - Arbitrary `eval` and raw IPC/filesystem are never exposed to a page.
 
+## Passkeys
+
+- The tab preload wraps `navigator.credentials.create/get` in the page world through
+  `contextBridge.executeInMainWorld` (`src/preload/tab-preload.ts`): the IPC callbacks live
+  only in that closure, no page global is added. Google properties are skipped.
+- Main (`src/main/browser/passkey-broker.ts`) derives the origin from the sender top frame,
+  requires https (or localhost) and an RP ID equal to the host or a parent domain, and asks the
+  owner in a native dialog before any passkey is created or used, whoever drives the tab. The
+  owner's click is the user verification the authenticator asserts.
+- A vault request turns on Chromium's virtual authenticator (CDP `WebAuthn`) on that tab for
+  the seconds the request runs, seeds just the passkeys the request may use, and reads it back
+  before turning it off. Frames of that tab without the shim (cross-origin iframes) reach the
+  same authenticator while it is on; a passkey one of them creates for another site is
+  discarded, never stored. The private key never reaches a renderer.
+- `src/main/browser/passkey-vault.ts` keeps private keys only as `safeStorage` (DPAPI)
+  ciphertext in `<configDir>/passkey-vault.json`; without encryption nothing is stored and the
+  request stays on the Windows path. Owner guide: [`passkeys.md`](passkeys.md).
+
 ## Local bridge
 
 - OS-user-scoped transport with explicit pairing and short-lived session keys;

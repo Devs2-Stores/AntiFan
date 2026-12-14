@@ -13,6 +13,7 @@ import { ChromeProfileSyncManager } from './chrome-profile-sync';
 import { TerminalManager } from './terminal-manager';
 import { LocalSessionVault } from './local-session-vault';
 import { LocalCredentialVault } from './local-credential-vault';
+import { managePasskeyVault } from './passkey-electron';
 import { StorageLocations } from '../config/storage-locations';
 import { listLiveRuns } from '../run/live-runs';
 import { LiveRunsError, describeLiveRuns } from '../terminal-daemon/protocol';
@@ -751,6 +752,10 @@ export function buildApplicationMenu(mainWindow: BrowserWindow, tabHost?: Native
         {
           label: '🔑 Quản lý mật khẩu đã lưu (Password Vault)',
           click: () => void managePasswordVault(mainWindow),
+        },
+        {
+          label: '🔐 Quản lý passkey (Passkey Vault)',
+          click: (_item, focusedWindow: BaseWindow | undefined) => void managePasskeyVault(focusedWindow ?? mainWindow ?? null),
         },
       ],
     },

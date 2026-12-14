@@ -10,6 +10,7 @@ Index of active engineering specifications, security boundaries, and operational
 | [`security-model.md`](security-model.md) | Trust boundaries, process isolation, profile partitions, lease authorization, MCP capability gating, and Safety Allowlist invariants. |
 | [`operations.md`](operations.md) | Control plane operations, Theme QA verification gates, Disk/RAM spawn gates, Super Core provenance, MCP dispatch accounting, Semantic Ref invariants, and real-device adapter contracts. |
 | [`mcp-advertised-schema-enforcement.md`](mcp-advertised-schema-enforcement.md) | Fail-closed enforcement of advertised `required` schema fields at the MCP proxy and authenticated capability dispatch boundaries. |
+| [`passkeys.md`](passkeys.md) | Owner guide (Vietnamese): AntiFan passkey vault, moving a Shopify login to an AntiFan passkey, managing passkeys, limits. |
 
 ## Archived & External Knowledge
 - Historical design specs (`docs/superpowers/specs/*`), dated research spikes (`docs/research-*`), and old root/CI audit reports (`reports/*.md`) are preserved in `git log`.

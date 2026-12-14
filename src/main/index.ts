@@ -73,6 +73,7 @@ import { closeAuxiliaryWindow } from './browser/auxiliary-close';
 import { ProjectWindowManager, type OpenIntent } from './browser/project-window-manager';
 import { ProjectWindowShell, ownerKey, ownerLabel, resolveRendererAsset, resolvePreloadAsset, type ChromeSurface, type WindowOwner } from './browser/project-window-shell';
 import { WebHubWindow } from './browser/webhub-window';
+import { installPasskeySupport } from './browser/passkey-electron';
 import { TabAuthorityDirectory } from './browser/tab-authority-directory';
 import { TabAmbientAuthority } from './browser/tab-ambient-authority';
 import {
@@ -5885,6 +5886,16 @@ async function createWindow(): Promise<void> {
   // half that does not include the project-opening and search channels.
   installProjectWindowChromeRoutes();
   installWebHubIpc();
+  // Passkey requests from tab pages: the owner may answer them with an AntiFan passkey.
+  installPasskeySupport({
+    tabWindowFor: (sender) => {
+      for (const host of tabAuthorities.hosts()) {
+        const found = host.findTabByWebContents(sender);
+        if (found) return tabAuthorities.shellForTab(found.tabId)?.window ?? null;
+      }
+      return null;
+    },
+  });
 
   // Bring up or re-attach to the detached terminal host daemon so GUI restarts
   // never kill live agent sessions or shell processes.
