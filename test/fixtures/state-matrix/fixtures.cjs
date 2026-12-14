@@ -395,3 +395,72 @@ nav ul{list-style:none;margin:0;padding:0;display:flex;gap:16px}
     expect: { triggers: 1, status: { 0: 'PASS' }, noCodes: { 0: ['OVERLAY_NOT_OPENED', 'STATE_STUCK_OPEN'] }, closeClosed: { 0: ['escape', 'close-button', 'backdrop'] } },
   });
 }
+
+module.exports.push(
+  {
+    // (a)+(c) Fixed wrapper with pointer-events:none wrapping an interactive pointer-events:auto
+    // non-modal role="region" panel whose toggle remains hit-testable when open and closes on Esc.
+    id: 'fab-disclosure-pointer-auto-and-non-modal',
+    html: `<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${BASE_CSS}
+.fab{position:fixed;right:20px;bottom:20px;z-index:80;display:flex;flex-direction:column;align-items:flex-end;gap:12px;pointer-events:none}
+.fab>*{pointer-events:auto}
+.fab__toggle{width:48px;height:48px;border-radius:50%;border:1px solid #1f3d33;background:#1f3d33;color:#fff;font:inherit;cursor:pointer}
+.fab__panel{position:absolute;right:0;bottom:calc(100% + 12px);width:320px;max-width:calc(100vw - 32px);min-height:180px;background:#fff;border:1px solid #ccc;padding:16px;box-sizing:border-box;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.fab__panel[hidden]{display:none}
+.fab__link{display:flex;align-items:center;min-height:48px;padding:0 12px;color:#111;text-decoration:none;border:1px solid #ddd;margin-bottom:8px}
+</style></head><body>
+<header><strong>Shop</strong></header>
+<main><p>Nội dung trang chủ.</p></main>
+<div class="fab">
+  <div id="fab-panel" class="fab__panel" role="region" aria-label="Liên hệ nhanh" hidden>
+    <a class="fab__link" href="#hotline">Gọi 1900 1234</a>
+    <a class="fab__link" href="#zalo">Chat Zalo</a>
+  </div>
+  <button type="button" class="fab__toggle" aria-expanded="false" aria-controls="fab-panel" aria-label="Liên hệ">?</button>
+</div>
+<script>
+  const btn = document.querySelector('.fab__toggle');
+  const panel = document.getElementById('fab-panel');
+  const open = () => { panel.removeAttribute('hidden'); btn.setAttribute('aria-expanded', 'true'); };
+  const shut = () => { panel.setAttribute('hidden', ''); btn.setAttribute('aria-expanded', 'false'); btn.focus(); };
+  btn.addEventListener('click', () => (panel.hasAttribute('hidden') ? open() : shut()));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !panel.hasAttribute('hidden')) shut(); });
+</script></body></html>`,
+    expect: { triggers: 1, status: { 0: 'PASS' }, noCodes: { 0: ['OVERLAY_POINTER_EVENTS_NONE', 'CLOSE_CONTROL_MISSING', 'SCROLL_NOT_LOCKED', 'FOCUS_NOT_MOVED'] } },
+  },
+  {
+    // (b) Overlay whose own effective pointer-events is none must still fail OVERLAY_POINTER_EVENTS_NONE.
+    id: 'fab-disclosure-effective-pointer-events-none',
+    html: overlayPage({ kind: 'modal' }).replace('style=""', 'style="pointer-events:none"'),
+    expect: { triggers: 1, status: { 0: 'FAIL' }, codes: { 0: ['OVERLAY_POINTER_EVENTS_NONE'] } },
+  },
+  {
+    // (e) role="region" panel that covers its toggle button when open and has no internal close button
+    // must still fail CLOSE_CONTROL_MISSING.
+    id: 'fab-disclosure-region-covers-toggle',
+    html: `<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${BASE_CSS}
+.fab{position:fixed;right:20px;bottom:20px;z-index:80;pointer-events:none}
+.fab__toggle{position:fixed;right:20px;bottom:20px;z-index:81;width:48px;height:48px;border-radius:50%;border:1px solid #1f3d33;background:#1f3d33;color:#fff;font:inherit;pointer-events:auto}
+.fab__panel{position:fixed;right:12px;bottom:12px;z-index:90;width:320px;max-width:calc(100vw - 24px);min-height:220px;background:#fff;border:1px solid #ccc;padding:16px;box-sizing:border-box;pointer-events:auto}
+.fab__panel[hidden]{display:none}
+.fab__link{display:flex;align-items:center;min-height:48px;padding:0 12px;color:#111;text-decoration:none}
+</style></head><body>
+<header><strong>Shop</strong></header>
+<main><p>Nội dung trang chủ.</p></main>
+<div class="fab">
+  <button type="button" class="fab__toggle" aria-expanded="false" aria-controls="fab-cover" aria-label="Liên hệ">?</button>
+  <div id="fab-cover" class="fab__panel" role="region" aria-label="Liên hệ che nút" hidden>
+    <a class="fab__link" href="#hotline">Gọi 1900 1234</a>
+  </div>
+</div>
+<script>
+  const btn = document.querySelector('.fab__toggle');
+  const panel = document.getElementById('fab-cover');
+  const open = () => { panel.removeAttribute('hidden'); btn.setAttribute('aria-expanded', 'true'); };
+  const shut = () => { panel.setAttribute('hidden', ''); btn.setAttribute('aria-expanded', 'false'); btn.focus(); };
+  btn.addEventListener('click', () => (panel.hasAttribute('hidden') ? open() : shut()));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !panel.hasAttribute('hidden')) shut(); });
+</script></body></html>`,
+    expect: { triggers: 1, status: { 0: 'FAIL' }, codes: { 0: ['CLOSE_CONTROL_MISSING'] }, noCodes: { 0: ['OVERLAY_POINTER_EVENTS_NONE'] } },
+  },
+);

@@ -109,6 +109,10 @@ export interface StateMatrixOpenMeasurement {
   backdropPoint: { x: number; y: number } | null;
   /** The panel actually measured (resolved at open time when discovery could not name it). */
   panelSelector?: string | null;
+  /** True when the open overlay behaves as a non-modal disclosure (aria-expanded/controls toggle stays hit-testable, no modal semantics, no scroll lock). */
+  nonModalDisclosure?: boolean;
+  /** True when the trigger remains visible and hit-testable at its centre while the panel is open. */
+  triggerAccessibleWhenOpen?: boolean;
 }
 
 export interface StateMatrixCloseAttempt {
@@ -309,10 +313,31 @@ const PAGE_HELPERS = String.raw`
   };
   const effectivePointerEvents = (el) => {
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-      const pe = getComputedStyle(cur).pointerEvents;
-      if (pe === 'none') return 'none';
+      if (cur.inert === true || cur.hasAttribute('inert')) return 'none';
+    }
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const pe = (getComputedStyle(cur).pointerEvents || '').trim().toLowerCase();
+      if (pe && pe !== 'inherit') return pe === 'none' ? 'none' : pe;
     }
     return 'auto';
+  };
+  const MODAL_SEMANTIC_TOKEN = /(?:^|[^a-z])(modal|drawer|dialog|offcanvas|lightbox|quickview|quick-view)(?:[^a-z]|$)/i;
+  const hasExplicitModalSemantics = (trigger, panel) => {
+    if (panel && panel.nodeType === 1) {
+      const role = (panel.getAttribute('role') || '').trim().toLowerCase();
+      if (panel.tagName === 'DIALOG' || panel.getAttribute('aria-modal') === 'true' || role === 'dialog' || role === 'alertdialog') return true;
+      if (panel.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog')) return true;
+      const pSig = (panel.getAttribute('id') || '') + ' ' + (typeof panel.className === 'string' ? panel.className : '');
+      if (MODAL_SEMANTIC_TOKEN.test(pSig)) return true;
+    }
+    if (trigger && trigger.nodeType === 1) {
+      const hp = (trigger.getAttribute('aria-haspopup') || '').trim().toLowerCase();
+      if (hp === 'dialog') return true;
+      if (trigger.hasAttribute('data-modal-target') || trigger.hasAttribute('data-drawer-target') || trigger.hasAttribute('data-open-modal')) return true;
+      const bsToggle = (trigger.getAttribute('data-toggle') || trigger.getAttribute('data-bs-toggle') || '').trim().toLowerCase();
+      if (bsToggle === 'modal' || bsToggle === 'offcanvas') return true;
+    }
+    return false;
   };
   const displayed = (el) => {
     if (!el || !el.isConnected) return false;
@@ -857,7 +882,7 @@ export function buildMeasureOpenScript(index: number, kind: StateMatrixKind, clo
     outermost.sort((a, b) => score(b) - score(a));
     panel = outermost.length ? outermost[0] : null;
   }
-  if (!panel) return { opened: false, rect: null, effectiveOpacity: 0, visibility: 'hidden', pointerEvents: 'none', withinViewport: false, clippedByAncestor: false, occluded: false, overflowingChildren: [], scrollLocked: scrollLocked(), focusInside: false, closeControl: null, backdropPoint: null, panelSelector: null };
+  if (!panel) return { opened: false, rect: null, effectiveOpacity: 0, visibility: 'hidden', pointerEvents: 'none', withinViewport: false, clippedByAncestor: false, occluded: false, overflowingChildren: [], scrollLocked: scrollLocked(), focusInside: false, closeControl: null, backdropPoint: null, panelSelector: null, nonModalDisclosure: false, triggerAccessibleWhenOpen: false };
   // One tag per trigger: a stale tag on a wrapper would make the close check read the wrong node.
   document.querySelectorAll('${smPanelSelector(index)}').forEach((n) => { if (n !== panel) n.removeAttribute('${SM_PANEL}'); });
   panel.setAttribute('${SM_PANEL}', '${index}');
@@ -970,21 +995,58 @@ export function buildMeasureOpenScript(index: number, kind: StateMatrixKind, clo
   ].filter((s) => s.w >= 24).sort((a, b) => b.w - a.w);
   if (strips.length) backdrop = { x: Math.round(strips[0].x), y: Math.round(strips[0].y) };
   const active = document.activeElement;
+  const lockedNow = scrollLocked();
+  const hitTarget = (el) => {
+    const er = el.getBoundingClientRect();
+    if (er.width <= 0 || er.height <= 0) return { tested: false, hitSelf: false, passedThrough: false };
+    const hx = Math.floor(er.left + er.width / 2);
+    const hy = Math.floor(er.top + Math.min(er.height / 2, 120));
+    if (hx < 0 || hx >= vw || hy < 0 || hy >= vh) return { tested: false, hitSelf: false, passedThrough: false };
+    const elHit = document.elementFromPoint(hx, hy);
+    if (!elHit) return { tested: false, hitSelf: false, passedThrough: false };
+    if (elHit === el || el.contains(elHit)) return { tested: true, hitSelf: true, passedThrough: false };
+    if (elHit.contains(el)) return { tested: true, hitSelf: false, passedThrough: true };
+    return { tested: true, hitSelf: false, passedThrough: false };
+  };
+  let pointerEvents = effectivePointerEvents(box);
+  if (pointerEvents !== 'none') {
+    const boxHit = hitTarget(box);
+    if (boxHit.passedThrough) {
+      const interactiveChild = Array.from(box.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [tabindex]'))
+        .find((c) => displayed(c) && effectiveOpacity(c) >= 0.05);
+      const childHit = interactiveChild ? hitTarget(interactiveChild) : null;
+      if (!childHit || !childHit.hitSelf) pointerEvents = 'none';
+    }
+  }
+  let triggerAccessibleWhenOpen = false;
+  if (trigger && trigger !== panel && !panel.contains(trigger) && displayed(trigger) && effectiveOpacity(trigger) >= 0.05 && effectivePointerEvents(trigger) !== 'none') {
+    const tr = trigger.getBoundingClientRect();
+    const tcx = Math.floor(tr.left + tr.width / 2);
+    const tcy = Math.floor(tr.top + tr.height / 2);
+    if (tr.width > 0 && tr.height > 0 && tcx >= 0 && tcx < vw && tcy >= 0 && tcy < vh) {
+      const thit = document.elementFromPoint(tcx, tcy);
+      if (thit && (thit === trigger || trigger.contains(thit))) triggerAccessibleWhenOpen = true;
+    }
+  }
+  const isAriaDisclosureToggle = Boolean(trigger && trigger.hasAttribute('aria-expanded') && trigger.hasAttribute('aria-controls'));
+  const nonModalDisclosure = !hasExplicitModalSemantics(trigger, panel) && isAriaDisclosureToggle && !lockedNow && !coversViewport(panel) && triggerAccessibleWhenOpen;
   return {
     opened,
     rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
     effectiveOpacity: Math.round(op * 1000) / 1000,
     visibility: cs.visibility,
-    pointerEvents: effectivePointerEvents(panel),
+    pointerEvents,
     withinViewport: within,
     clippedByAncestor: clipped,
     occluded,
     overflowingChildren: spill,
-    scrollLocked: scrollLocked(),
+    scrollLocked: lockedNow,
     focusInside: !!(active && active !== document.body && panel.contains(active)),
     closeControl: close ? selectorOf(close) : null,
     backdropPoint: backdrop,
     panelSelector: selectorOf(panel),
+    nonModalDisclosure,
+    triggerAccessibleWhenOpen,
     tooSmall: r.width < ${minSize.w} || r.height < ${minSize.h},
   };
 })()`;
@@ -1463,7 +1525,8 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       if (m.pointerEvents === 'none') fail('OVERLAY_POINTER_EVENTS_NONE', `${t.kind} panel ignores pointer input (pointer-events: none)`);
       if (m.occluded) fail('OVERLAY_OCCLUDED', `another layer paints over the ${t.kind} panel centre`);
       if (m.overflowingChildren.length) fail('CONTENT_OVERFLOWS_PANEL', `content spills out of the panel: ${m.overflowingChildren.slice(0, 3).join('; ')}`);
-      const dialogLike = t.kind === 'modal' || t.kind === 'drawer';
+      const nonModalDisclosure = m.nonModalDisclosure === true;
+      const dialogLike = (t.kind === 'modal' || t.kind === 'drawer') && !nonModalDisclosure;
       if (dialogLike && !m.scrollLocked) fail('SCROLL_NOT_LOCKED', 'the page behind the open panel still scrolls');
       if (dialogLike && !m.focusInside) fail('FOCUS_NOT_MOVED', 'keyboard focus stayed outside the open panel');
       if (dialogLike && !m.closeControl) fail('CLOSE_CONTROL_MISSING', 'no visible close control inside the open panel');
@@ -1518,8 +1581,9 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         const neutral = m.backdropPoint || { x: 4, y: Math.max(4, viewport.height - 4) };
         type MenuAttempt = [StateMatrixCloseAttemptMethod, () => Promise<{ skipped?: string }>];
         const menuAttempts: MenuAttempt[] = [];
+        const isMenuKind = t.kind === 'dropdown' || t.kind === 'megamenu';
         if (closeMethods.includes('escape')) menuAttempts.push(['escape', async () => { await pressEscape(); return {}; }]);
-        menuAttempts.push(['pointer-leave', async () => { await deps.hoverAt(neutral.x, neutral.y); return {}; }]);
+        if (isMenuKind) menuAttempts.push(['pointer-leave', async () => { await deps.hoverAt(neutral.x, neutral.y); return {}; }]);
         if (closeMethods.includes('backdrop')) {
           menuAttempts.push(['backdrop', async () => {
             const clicked = await safeClickAt(neutral.x, neutral.y);

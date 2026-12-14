@@ -4073,6 +4073,11 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
     } catch (err) {
       recordLifecycleEvent('project-remove.affiliation-failed', { projectId: validatedId, detail: String(err) });
     }
+    try {
+      LeaderRegistry.getInstance().clearMinted(record.capsuleId);
+    } catch {
+      // Best-effort cleanup of stale minted placement tracking when a project is removed.
+    }
   }
   recordLifecycleEvent('project-removed', { projectId: validatedId });
   broadcastProjectInventoryChanged();
@@ -4131,6 +4136,15 @@ export async function removeLeaderMintedProject(capsuleId: string, mintedProject
     // A project known only through its capsule has no registry record, so nothing was customised on it.
   }
   if (chosenAppearance) return { status: 'REFUSED', reason: 'PROJECT_CUSTOMIZED', projectId };
+  if ((capsule.shopBindings?.length ?? 0) > 0) return { status: 'REFUSED', reason: 'PROJECT_HAS_SHOP_BINDINGS', projectId };
+  let shopBindingsCount = 0;
+  try {
+    shopBindingsCount = projectRegistry.getShopBindings(projectId).length;
+  } catch (err) {
+    recordLifecycleEvent('project-remove.minted-refused', { projectId, reason: 'SHOP_BINDINGS_UNREADABLE', detail: String(err) });
+    return { status: 'REFUSED', reason: 'SHOP_BINDINGS_UNREADABLE', projectId };
+  }
+  if (shopBindingsCount > 0) return { status: 'REFUSED', reason: 'PROJECT_HAS_SHOP_BINDINGS', projectId };
   const savedTabs = savedTabsFilePath();
   const savedDocument = readSavedTabsDocument(savedTabs);
   if (!savedDocument && fs.existsSync(savedTabs)) return { status: 'REFUSED', reason: 'SAVED_TABS_UNREADABLE', projectId };
@@ -4179,6 +4193,8 @@ export async function removeLeaderMintedCapsule(request: { capsuleId: string; mi
     recordLifecycleEvent('capsule-remove.minted-refused', { capsuleId, reason });
     return { status: 'REFUSED', reason, capsuleId };
   };
+  if (capsule.migrationMarker === 'explicit') return refuse('CAPSULE_WAS_EXPLICIT_PROJECT');
+  if ((capsule.shopBindings?.length ?? 0) > 0) return refuse('CAPSULE_HAS_SHOP_BINDINGS');
   if (request.mintedBy === 'other') return refuse('MINTED_BY_ANOTHER_LEADER');
   if (request.mintedBy === 'unknown') return refuse('MINT_OWNER_UNKNOWN');
   if (capsuleManager.getActive()?.id === capsuleId) return refuse('CAPSULE_IS_ACTIVE');

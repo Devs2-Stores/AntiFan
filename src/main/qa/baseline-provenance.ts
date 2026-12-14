@@ -1,4 +1,7 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { CapabilityError } from '../../shared/control-plane-contracts';
+import { StorageLocations } from '../config/storage-locations';
 import { COMPARE_DEFAULT_TOLERANCE_PERCENT, readCompareReceipt, type CompareReceiptRecord } from './compare-receipt-store';
 
 /**
@@ -155,9 +158,111 @@ function checkReceipt(
   return null;
 }
 
+const SAFE_BASELINE_ID_REGEX = /^vbase_[a-zA-Z0-9_-]{1,128}$/;
+
+/** Canonical comparison key for a workspace/theme root path (case-insensitive on Windows). */
+export function normalizeWorkspaceRootKey(value: string | null | undefined): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const resolved = path.resolve(value.trim());
+  const parsed = path.parse(resolved);
+  const trimmed = resolved === parsed.root ? resolved : resolved.replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+/** True iff `workspaceRoot` is a distinct directory strictly contained inside `boundWorkspaceRoot`. */
+export function isChildWorkspaceRoot(
+  workspaceRoot: string | null | undefined,
+  boundWorkspaceRoot: string | null | undefined
+): boolean {
+  const child = normalizeWorkspaceRootKey(workspaceRoot);
+  const parent = normalizeWorkspaceRootKey(boundWorkspaceRoot);
+  if (!child || !parent || child === parent) return false;
+  const prefix = parent.endsWith(path.sep) ? parent : parent + path.sep;
+  return child.startsWith(prefix);
+}
+
+function originOfObservedUrl(url: unknown): string | null {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function checkBaselineManifestScopeForChildRoot(
+  name: BaselineViewportName,
+  record: CompareReceiptRecord,
+  ctx: {
+    workspaceId: string;
+    origin: string | null;
+    root?: string;
+    workspaceRoot?: string | null;
+    boundWorkspaceRoot?: string | null;
+  }
+): BaselineProvenanceRejection | null {
+  if (!isChildWorkspaceRoot(ctx.workspaceRoot, ctx.boundWorkspaceRoot)) return null;
+  if (!record.baselineRef || !SAFE_BASELINE_ID_REGEX.test(record.baselineRef)) return null;
+  const baseRoot = ctx.root ? path.resolve(ctx.root) : path.join(StorageLocations.getDataRoot(), 'baselines');
+  const workspaceDir = path.join(baseRoot, ctx.workspaceId);
+  const manifestPath = path.join(workspaceDir, `${record.baselineRef}.json`);
+  const wsPrefix = workspaceDir.endsWith(path.sep) ? workspaceDir : workspaceDir + path.sep;
+  if (!path.resolve(manifestPath).startsWith(wsPrefix)) {
+    return { viewport: name, code: 'ORIGIN_UNKNOWN', detail: `baseline ${record.baselineRef} path escaped workspace baseline directory` };
+  }
+  let manifest: { workspaceRoot?: unknown; captureStateMini?: { observedUrl?: unknown } };
+  try {
+    if (fs.lstatSync(manifestPath).isSymbolicLink()) {
+      return { viewport: name, code: 'ORIGIN_UNKNOWN', detail: `baseline ${record.baselineRef} manifest is a symbolic link` };
+    }
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { workspaceRoot?: unknown; captureStateMini?: { observedUrl?: unknown } };
+  } catch {
+    return {
+      viewport: name,
+      code: 'ORIGIN_UNKNOWN',
+      detail: `baseline ${record.baselineRef} manifest could not be read, so its theme-root provenance cannot be proven`,
+    };
+  }
+  const callerRootKey = normalizeWorkspaceRootKey(ctx.workspaceRoot);
+  const manifestRootKey = typeof manifest.workspaceRoot === 'string' ? normalizeWorkspaceRootKey(manifest.workspaceRoot) : null;
+  const manifestOrigin = originOfObservedUrl(manifest.captureStateMini?.observedUrl);
+  if (manifestRootKey && callerRootKey && manifestRootKey !== callerRootKey) {
+    return {
+      viewport: name,
+      code: 'ORIGIN_MISMATCH',
+      detail: `baseline ${record.baselineRef} belongs to another theme root (${String(manifest.workspaceRoot)}), not ${String(ctx.workspaceRoot)}`,
+    };
+  }
+  if (!manifestRootKey && !manifestOrigin) {
+    return {
+      viewport: name,
+      code: 'ORIGIN_UNKNOWN',
+      detail: `legacy baseline ${record.baselineRef} recorded no origin or theme root and cannot certify child theme root ${String(ctx.workspaceRoot)}`,
+    };
+  }
+  if (manifestOrigin && ctx.origin && manifestOrigin !== ctx.origin) {
+    return {
+      viewport: name,
+      code: 'ORIGIN_MISMATCH',
+      detail: `baseline ${record.baselineRef} was captured on ${manifestOrigin}, not ${ctx.origin}`,
+    };
+  }
+  return null;
+}
+
 export function resolveBaselineViewports(
   input: BaselineViewportsInput | undefined,
-  ctx: { workspaceId: string; origin: string | null; pathname: string | null; now?: number; ttlMs?: number; root?: string }
+  ctx: {
+    workspaceId: string;
+    origin: string | null;
+    pathname: string | null;
+    now?: number;
+    ttlMs?: number;
+    root?: string;
+    workspaceRoot?: string | null;
+    boundWorkspaceRoot?: string | null;
+  }
 ): ResolvedBaselineViewports {
   const provenance: Record<string, BaselineProvenanceKind> = {};
   const rejections: BaselineProvenanceRejection[] = [];
@@ -174,7 +279,8 @@ export function resolveBaselineViewports(
         rejections.push({ viewport: name, code: 'RECEIPT_NOT_FOUND', detail: `no valid compare receipt ${entry.compareReceiptId} exists for this workspace` });
         continue;
       }
-      const rejection = checkReceipt(name, record, { origin: ctx.origin, pathname: ctx.pathname, nowMs, ttlMs });
+      const rejection = checkReceipt(name, record, { origin: ctx.origin, pathname: ctx.pathname, nowMs, ttlMs })
+        ?? checkBaselineManifestScopeForChildRoot(name, record, ctx);
       if (rejection) {
         rejections.push(rejection);
         continue;

@@ -34,7 +34,7 @@ import { STOREFRONT_PASSWORD_RECOVERY, isStorefrontPasswordUrl } from '../qa/the
 import { dispositionFor, isRebindableStale, type RefusalDisposition } from '../qa/qa-state';
 import { boundQaReportResponse } from '../qa/qa-response-bounds';
 import { acquireQaRunLockWithWait, DEFAULT_QA_BUSY_WAIT_MS, MAX_QA_BUSY_WAIT_MS, type QaRunLockHandle } from '../qa/qa-run-lock';
-import { parseBaselineViewportsInput, resolveBaselineViewports, viewportNameForWidth, type BaselineViewportsInput, type ResolvedBaselineViewports } from '../qa/baseline-provenance';
+import { isChildWorkspaceRoot, normalizeWorkspaceRootKey, parseBaselineViewportsInput, resolveBaselineViewports, viewportNameForWidth, type BaselineViewportsInput, type ResolvedBaselineViewports } from '../qa/baseline-provenance';
 import { COMPARE_DEFAULT_TOLERANCE_PERCENT, mintCompareReceipt, type CompareReceiptRecord } from '../qa/compare-receipt-store';
 import { ThemeQaRepairCoordinator } from '../qa/theme-qa-repair-coordinator';
 import type { CockpitPort } from './cockpit-port';
@@ -612,15 +612,28 @@ export function summarizeBaselineIds(ids: readonly string[]): { baselineIds: str
 
 /**
  * Ids of the promoted visual baselines that stand in the way of a greenfield run for the caller's
- * workspace. A workspace belongs to one platform, so the remaining scope is the page origin:
- * when `context.origin` is known, a baseline whose manifest records a different origin is not a
- * baseline for this storefront and is skipped. A baseline with no recorded origin could be for
- * any origin, so it keeps blocking. A store that cannot be read refuses the run instead of
- * reading as "no baselines".
+ * workspace / theme root.
+ *
+ * Scoping order:
+ *   1. Workspace + project must match.
+ *   2. When a baseline manifest records an explicit `workspaceRoot` and the caller names a
+ *      `workspaceRoot`, only baselines belonging to that theme root count (and origin still narrows).
+ *   3. When a baseline manifest records an `observedUrl` origin, another storefront origin is skipped.
+ *   4. A legacy baseline with neither `workspaceRoot` nor `origin` still blocks the primary/bound
+ *      workspace root (or any call whose origin/root is unknown), but does NOT block a distinct
+ *      child theme root inside a multi-theme project once the child's storefront origin is known
+ *      (and `resolveBaselineViewports` refuses to certify a child root with such a legacy baseline).
+ *   5. An unreadable store or corrupt manifest fails closed.
  */
 export function listPromotedBaselineIds(
   browser: BrowserControlPort,
-  context: { workspaceId?: string; projectId?: string; origin?: string | null }
+  context: {
+    workspaceId?: string;
+    projectId?: string;
+    origin?: string | null;
+    workspaceRoot?: string | null;
+    boundWorkspaceRoot?: string | null;
+  }
 ): string[] {
   const authority = browser.baselineAuthority;
   if (!authority || typeof authority.getBaselineDir !== 'function') {
@@ -640,16 +653,35 @@ export function listPromotedBaselineIds(
       recovery: 'repair the baseline store, or run theme.qa_validate without greenfield',
     });
   }
+  const callerRootKey = normalizeWorkspaceRootKey(context.workspaceRoot);
+  const isChildRoot = isChildWorkspaceRoot(context.workspaceRoot, context.boundWorkspaceRoot);
   const found: string[] = [];
   for (const name of names) {
     const id = name.slice(0, -'.json'.length);
     try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as { workspaceId?: unknown; projectId?: unknown; captureStateMini?: unknown };
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as {
+        workspaceId?: unknown;
+        projectId?: unknown;
+        workspaceRoot?: unknown;
+        captureStateMini?: unknown;
+      };
       const sameWorkspace = manifest.workspaceId === undefined || manifest.workspaceId === context.workspaceId;
       const sameProject = typeof manifest.projectId !== 'string' || !context.projectId || manifest.projectId === context.projectId;
       if (!sameWorkspace || !sameProject) continue;
       const recordedOrigin = baselineManifestOrigin(manifest);
-      if (context.origin && recordedOrigin && recordedOrigin !== context.origin) continue;
+      const recordedRootKey = typeof manifest.workspaceRoot === 'string' ? normalizeWorkspaceRootKey(manifest.workspaceRoot) : null;
+      if (recordedRootKey && callerRootKey) {
+        if (recordedRootKey !== callerRootKey) continue;
+        if (context.origin && recordedOrigin && recordedOrigin !== context.origin) continue;
+        found.push(id);
+        continue;
+      }
+      if (recordedOrigin) {
+        if (context.origin && recordedOrigin !== context.origin) continue;
+        found.push(id);
+        continue;
+      }
+      if (isChildRoot && context.origin) continue;
       found.push(id);
     } catch {
       // An unreadable manifest still names a baseline that was promoted here: never read it as absence.
@@ -3374,7 +3406,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       // Refuse a root outside the bound workspace before anything runs: silently
       // substituting the default root would write receipts a caller believes
       // describe a different theme.
-      const strictRoot = confineWorkspaceRootStrict(params.workspaceRoot, resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot));
+      const boundWorkspaceRoot = resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot);
+      const strictRoot = confineWorkspaceRootStrict(params.workspaceRoot, boundWorkspaceRoot);
       if (strictRoot.redirected) {
         throw new CapabilityError('WORKSPACE_MISMATCH', `Requested workspaceRoot '${strictRoot.requested}' is outside the bound workspace '${strictRoot.root}'; no QA ran and no receipt was written`, { requested: strictRoot.requested, bound: strictRoot.root });
       }
@@ -3657,18 +3690,33 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
             workspaceId: context.workspaceId ?? effectiveTarget.workspaceId,
             origin: originOfUrl(baselineUrl),
             pathname: pathnameOfUrl(baselineUrl),
+            root: browser.baselineAuthority?.getStorageRoot?.(),
+            workspaceRoot: confinedRoot,
+            boundWorkspaceRoot,
           });
         }
         if (qaOptions.greenfield) {
           const greenfieldOrigin = originOfUrl(preQaUrl || await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => ''));
-          const existingBaselines = listPromotedBaselineIds(browser, { workspaceId: context?.workspaceId, projectId: context?.projectId, origin: greenfieldOrigin });
+          const existingBaselines = listPromotedBaselineIds(browser, {
+            workspaceId: context?.workspaceId,
+            projectId: context?.projectId,
+            origin: greenfieldOrigin,
+            workspaceRoot: confinedRoot,
+            boundWorkspaceRoot,
+          });
           if (existingBaselines.length > 0) {
             const summary = summarizeBaselineIds(existingBaselines);
-            const scopeText = greenfieldOrigin ? `for ${greenfieldOrigin} (or recorded without an origin)` : 'for this workspace';
+            const childRootScoped = isChildWorkspaceRoot(confinedRoot, boundWorkspaceRoot);
+            const scopeText = childRootScoped
+              ? `for theme root '${confinedRoot}'${greenfieldOrigin ? ` (${greenfieldOrigin})` : ''}`
+              : greenfieldOrigin
+                ? `for ${greenfieldOrigin} (or recorded without an origin)`
+                : 'for this workspace';
             throw new CapabilityError('GREENFIELD_BASELINE_EXISTS', `A promoted visual baseline already exists ${scopeText} (${summary.listed}; ${summary.total} total); a greenfield run cannot replace it`, {
               baselineIds: summary.baselineIds,
               total: summary.total,
               ...(greenfieldOrigin ? { origin: greenfieldOrigin } : {}),
+              ...(childRootScoped ? { workspaceRoot: confinedRoot } : {}),
               recovery: 'compare against the promoted baseline with anti.visual.compare and pass the results as baselineViewports, or delete the old baseline deliberately',
             });
           }

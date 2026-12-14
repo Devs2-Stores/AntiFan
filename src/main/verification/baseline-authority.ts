@@ -45,6 +45,8 @@ export interface VisualBaselineRef {
   promotedAt: number;
   workspaceId: string;
   projectId?: string;
+  /** Optional confined theme/workspace root this baseline belongs to (for multi-theme workspaces). */
+  workspaceRoot?: string;
   path: string;
 }
 
@@ -145,6 +147,7 @@ export class BaselineAuthority {
       captureReceipt: VerificationCaptureReceipt;
       projectId?: string;
       observedUrl?: string;
+      workspaceRoot?: string;
       artifactStore?: ArtifactStore;
     }
   ): VisualBaselineRef {
@@ -243,6 +246,7 @@ export class BaselineAuthority {
       promotedAt: Date.now(),
       workspaceId,
       projectId: meta.projectId || context.projectId || sourceRef.projectId,
+      ...(typeof meta.workspaceRoot === 'string' && meta.workspaceRoot.trim() ? { workspaceRoot: path.resolve(meta.workspaceRoot) } : {}),
       path: imagePath,
     };
 
