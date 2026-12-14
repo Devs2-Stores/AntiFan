@@ -406,6 +406,49 @@ describe('close live-use evidence', () => {
     assert.equal(report.state, 'busy');
   });
 
+  it('exempts only a daemon-backed Leader’s tab ownership during restart', () => {
+    const leader = idlePort({
+      affinities: () => [{ terminalId: 'leader', status: 'alive', tabIds: ['tab-1'] }],
+      isDaemonLeader: (id) => id === 'leader',
+    });
+    const restart = { ...APPLICATION, restart: true };
+    assert.deepEqual(categories(collectCloseLiveUse(APPLICATION, leader)), ['agent-affinity']);
+    assert.deepEqual(categories(collectCloseLiveUse(SHELL_A, leader)), ['agent-affinity']);
+    assert.equal(collectCloseLiveUse(restart, leader).state, 'idle');
+    assert.equal(collectCloseLiveUse(restart, { ...leader, isDaemonLeader: undefined }).state, 'busy');
+
+    const mixed = collectCloseLiveUse(restart, {
+      ...leader,
+      affinities: () => [...leader.affinities(), { terminalId: 'worker', status: 'alive', tabIds: ['tab-2'] }],
+    });
+    assert.equal(mixed.state, 'busy');
+    assert.deepEqual(mixed.reasons?.map((reason) => reason.tabId), ['tab-2']);
+  });
+
+  it('keeps activity and unavailable evidence blocking even for a restarting Leader', () => {
+    const restart = { ...APPLICATION, restart: true };
+    const leader = idlePort({
+      affinities: () => [{ terminalId: 'leader', status: 'alive', tabIds: ['tab-1'] }],
+      isDaemonLeader: () => true,
+    });
+    const working = collectCloseLiveUse(restart, {
+      ...leader,
+      admission: () => admissionTable({ inFlightOperations: 1 }),
+      attachments: () => [{ attachmentId: 'attachment-mcp-1', runId: 'run-mcp-1', tabId: 'tab-1', backendId: 'mcp' }],
+      runs: () => [{ runId: 'run-mcp-1', state: 'streaming' }],
+    });
+    assert.equal(working.state, 'busy');
+    assert.deepEqual(categories(working), ['in-flight-operation', 'attachment-authority', 'run-active']);
+    assert.equal(collectCloseLiveUse(restart, {
+      ...leader,
+      affinities: () => { throw new Error('unreadable'); },
+    }).state, 'unknown');
+    assert.equal(collectCloseLiveUse(restart, {
+      ...leader,
+      terminalState: () => ({ available: false, detail: 'daemon disconnected' }),
+    }).state, 'unknown');
+  });
+
   it('answers unknown, not idle, when the terminal session state cannot be established', () => {
     const unavailable = collectCloseLiveUse(
       APPLICATION,

@@ -19,6 +19,9 @@ export function singleInstanceLockExitCode(
  */
 export const QUIT_REQUEST_ARGUMENT = '--antifan-quit-request';
 
+/** A relaunch follows this graceful quit. The modifier alone must never request a quit. */
+export const QUIT_RESTART_ARGUMENT = '--antifan-quit-restart';
+
 /**
  * The explicit force-quit launch flag for restart/operator tooling when a graceful quit
  * is blocked by stale live-use or unload vetoes and the caller intentionally overrides
@@ -41,6 +44,10 @@ export function quitRequestMode(argv: readonly string[] | undefined): 'graceful'
   if (argv.some((arg) => arg === FORCE_QUIT_REQUEST_ARGUMENT)) return 'force';
   if (argv.some((arg) => arg === QUIT_REQUEST_ARGUMENT)) return 'graceful';
   return null;
+}
+
+export function quitRequestRestart(argv: readonly string[] | undefined): boolean {
+  return quitRequestMode(argv) === 'graceful' && argv?.includes(QUIT_RESTART_ARGUMENT) === true;
 }
 
 /** Launch flag prefix a graceful quit request uses to carry the idle-session window: `--antifan-quit-idle-minutes=<N>`. */

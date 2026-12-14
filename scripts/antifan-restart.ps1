@@ -10,11 +10,12 @@
      It also stops (ENGAGE_SESSION_ACTIVE) while a core Gác Studio Page engagement session holds the shared
      Facebook login (identity.lock held or identity.json present in -EngageDir), even with -Force,
      unless -IgnoreEngageSession is passed.
-  3. Asks it to quit by launching the Electron executable with --antifan-quit-request through
+  3. Asks it to quit by launching Electron with --antifan-quit-request and --antifan-quit-restart through
      CIM Win32_Process.Create (WmiPrvSE.exe), so the helper runs on the interactive WinSta0\Default
      desktop without inheriting caller ANTIFAN_* / ELECTRON_* overrides and can reach the running
      instance's single-instance handoff (quit.requested -> shutdown.clean in main.log), with no
-     credential needed.
+     credential needed. A daemon-backed Leader merely owning a tab does not block this restart.
+     Active work and page unload vetoes still block it.
   4. Waits for the old main PID to exit. A process that does not exit in time is left alone
      unless -Force is passed: a refused quit usually means work the user must decide on, so the
      script prints the quit.outcome row (haltedBy, shell counts) and the close-refusal.presented
@@ -62,7 +63,6 @@ $repo = Split-Path -Parent $PSScriptRoot
 $electronExe = Join-Path $repo 'node_modules\electron\dist\electron.exe'
 $launcher = Join-Path $repo 'run-antifan.vbs'
 $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$quitFlag = '--antifan-quit-request'
 
 # Data root the app persists under, resolved the way StorageLocations does: an explicit -DataRoot,
 # then ANTIFAN_DATA_ROOT, then the installer default, then %APPDATA%.
@@ -80,6 +80,7 @@ if ([double]::IsNaN($IdleAttachmentMinutes) -or [double]::IsInfinity($IdleAttach
   exit 2
 }
 $idleQuitArg = if ($IdleAttachmentMinutes -gt 0) { ' --antifan-quit-idle-minutes=' + $IdleAttachmentMinutes.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture) } else { '' }
+$quitFlags = "--antifan-quit-request --antifan-quit-restart$idleQuitArg"
 
 # Capability calls a quit would cut. The control plane persists one JSON line per dispatch under
 # control-plane-v2\invocations\<attachment>.jsonl before the call runs and one terminal line when
@@ -229,6 +230,7 @@ Write-InFlightMcpLine $inFlight
 $earlyListen = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
 $earlyOwner = if ($earlyListen.Count -gt 0) { $earlyListen[0].OwningProcess } else { $null }
 Write-IdleAttachmentReport (Get-IdleAttachmentReport $DataRoot $IdleAttachmentMinutes $earlyOwner)
+if ($DryRun) { Write-Output "graceful quit flags: $quitFlags" }
 
 # 0. The build the app will load must not be older than the source it was built from.
 $idx = Join-Path $repo '.compiled\src\main\index.js'
@@ -389,8 +391,8 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'ANTIFAN_*' -or $_.Name -like 
 try {
   $stopAt = Get-Date
   $sinceMs = [DateTimeOffset]::new($stopAt.ToUniversalTime()).ToUnixTimeMilliseconds()
-  Write-Output "sending $quitFlag to main $mainPid at $($stopAt.ToUniversalTime().ToString('HH:mm:ss.fff'))Z"
-  $quitCmd = "`"$electronExe`" `"$repo`" --allow-eval $quitFlag$idleQuitArg"
+  Write-Output "sending $quitFlags to main $mainPid at $($stopAt.ToUniversalTime().ToString('HH:mm:ss.fff'))Z"
+  $quitCmd = "`"$electronExe`" `"$repo`" --allow-eval $quitFlags"
   [void](Start-DetachedProcess -CommandLine $quitCmd -WorkingDirectory $repo -ShowWindow 0)
 
   # 3. Wait for the old main PID and its listener to go.

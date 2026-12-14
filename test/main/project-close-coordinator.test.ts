@@ -13,6 +13,7 @@
 
 import { describe, it, mock } from 'node:test';
 import * as assert from 'node:assert/strict';
+import { collectCloseLiveUse, type CloseLiveUsePort } from '../../src/main/browser/close-live-use';
 import {
   PageCloseReservations,
   ProjectCloseCoordinator,
@@ -846,6 +847,37 @@ describe('ProjectCloseCoordinator — application quit', () => {
     // Application scope covers the browser pages and the auxiliary keys.
     assert.deepEqual(harness.liveUseRequests[0]?.pageIds, ['t1']);
     assert.deepEqual(harness.liveUseRequests[0]?.auxiliaryKeys, ['aux:terminal']);
+  });
+
+  it('restarts with Leader-owned tabs across windows without forcing their close', async () => {
+    const harness = buildHarness({
+      surfaces: [new FakeSurface('project:A', 'browser', ['t1']), new FakeSurface('project:B', 'browser', ['t2'])],
+      liveUse: (request) => collectCloseLiveUse(request, port),
+    });
+    const port: CloseLiveUsePort = {
+      admission: () => harness.reservations,
+      operationCounters: () => ({}),
+      ledgerInFlight: () => 0,
+      attachments: () => [],
+      runs: () => [],
+      affinities: () => [{ terminalId: 'leader', status: 'alive', tabIds: ['t1', 't2'] }],
+      isDaemonLeader: (id) => id === 'leader',
+      terminalState: () => ({ available: true, sessions: [{ id: 'leader', state: 'running' }] }),
+    };
+    assert.equal((await harness.coordinator.attemptQuit()).haltedBy, 'busy');
+    assert.deepEqual(harness.pageCloseCalls, []);
+    const report = await harness.coordinator.attemptQuit({ restart: true });
+    assert.equal(report.shutdown, 'committed');
+    assert.deepEqual(report.closedShells, ['project:A', 'project:B']);
+    assert.deepEqual(harness.forcedPageCloseCalls, []);
+  });
+
+  it('honours an unload veto during restart and reopens admission', async () => {
+    const harness = buildHarness({ pageOutcomes: { t1: 'vetoed' } });
+    const report = await harness.coordinator.attemptQuit({ restart: true });
+    assert.equal(report.haltedBy, 'unload-veto');
+    assert.equal(harness.commitCount(), 0);
+    assert.equal(harness.reservations.isApplicationAdmissionReserved(), false);
   });
 
   it('coalesces repeated Quit and preserves service access after a late shell veto', async () => {

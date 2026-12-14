@@ -137,6 +137,8 @@ export interface CloseLiveUsePort {
   attachments(): readonly CloseLiveUseAttachment[];
   /** Every agent affinity entry, verified against a live terminal session. */
   affinities(): readonly CloseLiveUseAffinity[];
+  /** Only a Leader hosted outside the GUI can keep its terminal across a restart. */
+  isDaemonLeader?(terminalId: string): boolean;
   /** Terminal session state, or why it cannot be read. */
   terminalState(): CloseLiveUseTerminalState;
 }
@@ -603,6 +605,9 @@ export function collectCloseLiveUse(request: LiveUseRequest, port: CloseLiveUseP
         continue;
       }
       if (affinity.status !== 'alive') continue;
+      // A Leader can hold its tab indefinitely without doing work. Its daemon session
+      // survives a relaunch; attachments, runs, operations and terminal health still gate it.
+      if (request.restart === true && port.isDaemonLeader?.(affinity.terminalId) === true) continue;
       const tabIds = (Array.isArray(affinity.tabIds) ? affinity.tabIds : []).filter(
         (tabId): tabId is string => typeof tabId === 'string' && tabId.length > 0
       );

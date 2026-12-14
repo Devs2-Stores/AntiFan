@@ -62,7 +62,7 @@ import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, mig
 import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
 import { LeaderRegistry } from './leader/leader-registry';
 import { createLeaderTabAuthority } from './leader/leader-tab-authority';
-import { isQuitRequestArgv, quitIdleMinutes, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
+import { isQuitRequestArgv, quitIdleMinutes, quitRequestMode, quitRequestRestart, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { idleThresholdMs } from './run/idle-attachment-release';
 import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
@@ -1326,7 +1326,10 @@ if (!gotTheLock) {
     }
     if (isQuitRequestArgv(commandLine)) {
       recordLifecycleEvent('second-instance.quit-request', { mode: 'graceful', liveShells: liveProjectShells().length });
-      requestApplicationQuit('second-instance-quit', { idleReleaseMinutes: quitIdleMinutes(commandLine) });
+      requestApplicationQuit('second-instance-quit', {
+        idleReleaseMinutes: quitIdleMinutes(commandLine),
+        restart: quitRequestRestart(commandLine),
+      });
       return;
     }
     const shells = liveProjectShells();
@@ -2121,6 +2124,8 @@ const closeLiveUsePort: CloseLiveUsePort = {
     }
     return affinities;
   },
+  isDaemonLeader: (terminalId) =>
+    TerminalManager.getInstance() instanceof DaemonTerminalProxy && LeaderRegistry.getInstance().isLeader(terminalId),
   terminalState: (): CloseLiveUseTerminalState => {
     if (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0' && !terminalDaemonInitialized) {
       return { available: false, detail: 'the terminal host daemon connection has not settled' };
@@ -2391,13 +2396,14 @@ function requestShellClose(shell: ProjectWindowShell): void {
  * after every native closure succeeded; a refusal or a late veto keeps them and releases
  * its reservations, which is what makes a retry work.
  */
-function requestApplicationQuit(origin: string, options?: { force?: boolean; idleReleaseMinutes?: number | null }): void {
+function requestApplicationQuit(origin: string, options?: { force?: boolean; restart?: boolean; idleReleaseMinutes?: number | null }): void {
   if (closeCoordinator.hasCommittedShutdown()) return;
   const force = options?.force === true;
-  recordLifecycleEvent('quit.requested', { origin, force, applicationPhase: closeCoordinator.applicationPhase() });
+  const restart = !force && options?.restart === true;
+  recordLifecycleEvent('quit.requested', { origin, force, restart, applicationPhase: closeCoordinator.applicationPhase() });
   const idleMs = force ? null : idleThresholdMs(options?.idleReleaseMinutes);
   const idleRelease = idleMs === null ? Promise.resolve() : releaseIdleMcpAttachments(idleMs);
-  idleRelease.then(() => closeCoordinator.attemptQuit(force ? { force: true } : undefined)).then(
+  idleRelease.then(() => closeCoordinator.attemptQuit({ force, restart })).then(
     (report) => {
       lastQuitReport = report;
       recordLifecycleEvent('quit.outcome', {

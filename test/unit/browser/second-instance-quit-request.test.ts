@@ -10,8 +10,10 @@ import * as path from 'node:path';
 import {
   FORCE_QUIT_REQUEST_ARGUMENT,
   QUIT_REQUEST_ARGUMENT,
+  QUIT_RESTART_ARGUMENT,
   isQuitRequestArgv,
   quitRequestMode,
+  quitRequestRestart,
 } from '../../../src/main/browser/single-instance-lock';
 
 const root = fs.existsSync(path.join(process.cwd(), 'src')) ? process.cwd() : path.resolve(__dirname, '..', '..', '..');
@@ -40,6 +42,17 @@ describe('isQuitRequestArgv', () => {
     assert.equal(quitRequestMode(['electron.exe', '--allow-eval']), null);
     assert.equal(quitRequestMode(undefined), null);
   });
+
+  it('reads the restart flag only on a graceful quit request', () => {
+    assert.equal(quitRequestRestart(['electron.exe', QUIT_REQUEST_ARGUMENT, QUIT_RESTART_ARGUMENT]), true);
+    assert.equal(quitRequestRestart(['electron.exe', QUIT_REQUEST_ARGUMENT]), false);
+    assert.equal(quitRequestMode([QUIT_RESTART_ARGUMENT]), null);
+    assert.equal(quitRequestRestart(['electron.exe', QUIT_RESTART_ARGUMENT]), false, 'the flag alone is no quit');
+    assert.equal(quitRequestRestart(['electron.exe', FORCE_QUIT_REQUEST_ARGUMENT, QUIT_RESTART_ARGUMENT]), false);
+    assert.equal(quitRequestRestart([QUIT_REQUEST_ARGUMENT, QUIT_RESTART_ARGUMENT, FORCE_QUIT_REQUEST_ARGUMENT]), false);
+    assert.equal(quitRequestRestart(['electron.exe', QUIT_REQUEST_ARGUMENT, `${QUIT_RESTART_ARGUMENT}=1`]), false);
+    assert.equal(quitRequestRestart(undefined), false);
+  });
 });
 
 describe('second-instance quit request wiring', () => {
@@ -61,7 +74,10 @@ describe('second-instance quit request wiring', () => {
   });
 
   it('quits through the shared quit path with its own origin', () => {
-    assert.match(handler, /requestApplicationQuit\('second-instance-quit', \{ idleReleaseMinutes: quitIdleMinutes\(commandLine\) \}\)/);
+    assert.match(
+      handler,
+      /requestApplicationQuit\('second-instance-quit', \{\s*idleReleaseMinutes: quitIdleMinutes\(commandLine\),\s*restart: quitRequestRestart\(commandLine\),?\s*\}\)/
+    );
     assert.match(handler, /requestApplicationQuit\('second-instance-force-quit',\s*\{\s*force:\s*true\s*\}\)/);
   });
 

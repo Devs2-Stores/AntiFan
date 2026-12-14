@@ -127,6 +127,7 @@ describe('antifan-restart idle MCP session report', () => {
     const { out } = run(['-DryRun', '-AllowStale', '-IgnoreEngageSession', '-DataRoot', root]);
     assert.match(out, /idle MCP sessions to release \(idle >= 10 min, no call in flight\): 1; kept: 2/);
     assert.match(out, /RELEASE attachmentId=attachment-idle/);
+    assert.match(out, /^graceful quit flags: --antifan-quit-request --antifan-quit-restart --antifan-quit-idle-minutes=10$/m);
     assert.doesNotMatch(out, /quit request sent|QUIT_REQUESTED/i);
     assert.equal(fs.readFileSync(journal, 'utf8'), before);
   });
@@ -211,9 +212,8 @@ describe('antifan-restart guard structure is unchanged', () => {
     assert.match(gateBlock, /exit 1/);
   });
 
-  it('sends only the graceful quit flag, with the idle window on it', () => {
-    assert.match(text, /\$quitFlag = '--antifan-quit-request'/);
-    assert.match(text, /\$quitCmd = .*\$quitFlag\$idleQuitArg"/);
+  it('sends the previewed graceful restart flags, never a force request', () => {
+    assert.match(text, /\$quitCmd = .*\$quitFlags"/);
     assert.doesNotMatch(text, /--antifan-force-quit-request/);
     assert.match(text, /\$idleQuitArg = if \(\$IdleAttachmentMinutes -gt 0\)/);
   });
