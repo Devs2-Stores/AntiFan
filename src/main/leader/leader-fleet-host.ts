@@ -380,6 +380,9 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
 
   const watchers = new Map<string, Child>();
   const releasing = new Set<string>();
+  /** When each Leader last started a reap pass (a counter, not a clock); the longest-waiting goes first. */
+  const lastReapPass = new Map<string, number>();
+  let reapPassSeq = 0;
   const failedAt = new Map<string, number>();
   const emptyReapState = new Map<string, { at: number; jobsSig: string; streak: number }>();
   const jobFileCache = new Map<string, { mtimeMs: number; size: number; row: FleetHostJob | null }>();
@@ -582,14 +585,32 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     return false;
   };
 
+  /**
+   * A Leader whose last `reap --list` found nothing, with an unchanged job set, waits out a growing backoff.
+   * It is checked before a slot is taken: a waiting Leader used to hold a slot for its no-op pass, so the
+   * first two Leaders in the registry filled both slots on every tick and a third never got a pass.
+   */
+  const reapBackoffActive = (leader: string, jobs: readonly FleetHostJob[]): boolean => {
+    const prevEmpty = emptyReapState.get(leader);
+    if (!prevEmpty || (reapRoot.get(leader)?.size ?? 0) > 0 || prevEmpty.jobsSig !== leaderJobsSignature(leader, jobs)) {
+      return false;
+    }
+    const backoffMs = Math.min(
+      tickMs * MAX_EMPTY_REAP_BACKOFF_MULTIPLIER,
+      tickMs * Math.pow(2, Math.min(prevEmpty.streak, 4)),
+    );
+    return now() - prevEmpty.at < backoffMs;
+  };
+
   const autoRelease = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
     // `reap` can sit on a bridge call for minutes; without this guard every 60 s tick started another one
     // (main 19568, 03/12/2026: five `leader-job.mjs reap` for terminal-1232, one per minute, all alive).
-    if (releasing.has(leader) || !hasReapScope(leader)) return;
+    if (releasing.has(leader) || !hasReapScope(leader) || reapBackoffActive(leader, jobs)) return;
     // The departed-Leader sweep can name a dozen Leaders at once; each pass is a ~140 MB child, so the
     // rest wait for a later tick rather than starting together.
     if (releasing.size >= MAX_CONCURRENT_REAPS) return;
     releasing.add(leader);
+    lastReapPass.set(leader, ++reapPassSeq);
     try {
       await releaseOnce(leader, jobs);
     } finally {
@@ -610,13 +631,6 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     const root = reapRootFor(leader);
     const jobsSig = leaderJobsSignature(leader, jobs);
     const prevEmpty = emptyReapState.get(leader);
-    if (root.size === 0 && prevEmpty && prevEmpty.jobsSig === jobsSig) {
-      const backoffMs = Math.min(
-        tickMs * MAX_EMPTY_REAP_BACKOFF_MULTIPLIER,
-        tickMs * Math.pow(2, Math.min(prevEmpty.streak, 4)),
-      );
-      if (now() - prevEmpty.at < backoffMs) return;
-    }
     const out = await runOnce(reap, ['reap', '--list', '--leader', leader, ...baseArgs()], leader);
     if (!hasReapScope(leader)) return;
     const validReceipt = hasReapReceipt(out);
@@ -730,7 +744,9 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       for (const job of jobs) {
         if (job.leader && !leaderSet.has(job.leader) && paneStateOf(job.leader) === 'absent') departed.add(job.leader);
       }
-      for (const leader of [...leaders, ...departed]) void autoRelease(leader, jobs).catch(() => {
+      // Longest-waiting Leader first: in registry order the same two Leaders took both slots on every tick.
+      const queue = [...leaders, ...departed].sort((a, b) => (lastReapPass.get(a) ?? 0) - (lastReapPass.get(b) ?? 0));
+      for (const leader of queue) void autoRelease(leader, jobs).catch(() => {
         // A failed reap pass is retried on the next tick; the ledger is the authority, not this host.
       });
     }
@@ -768,6 +784,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       for (const leader of [...watchers.keys()]) stopWatcher(leader);
       reapRoot.clear();
       emptyReapState.clear();
+      lastReapPass.clear();
       jobFileCache.clear();
     },
     tick,

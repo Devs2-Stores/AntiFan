@@ -66,6 +66,9 @@ function fakeSpawner(outputs: (args: string[]) => string = () => '') {
 /** One event-loop turn: lets the injected child's setImmediate emissions run. */
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+/** The Leader a one-shot script was started for. */
+const leaderArg = (args: readonly string[]) => args[args.indexOf('--leader') + 1];
+
 function job(name: string, state: string, leader?: string): FleetHostJob {
   return { job: name, state, leader };
 }
@@ -685,6 +688,67 @@ describe('release reaping', () => {
     });
     host.tick();
     assert.equal(spawned.filter((argv) => argv[0] === 'reap').length, 2, 'the third Leader waits for a later tick');
+  });
+
+  it('leaves both reap slots to Leaders with work while another waits out its empty-scan backoff', async () => {
+    const dir = scratch();
+    // terminal-1 has nothing to close; the other two each hold a dead worker inside its grace period.
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) => JSON.stringify({
+      cmd: 'reap',
+      ok: true,
+      candidates: leaderArg(args) === 'terminal-1' ? [] : [{ terminal: `worker-of-${leaderArg(args)}`, why: 'run state ended' }],
+    }));
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1', 'terminal-2', 'terminal-3'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      keepWorkers: () => false,
+      now: () => clock,
+      spawnFn, spawnWatcher, log: () => {},
+    });
+    host.tick();
+    await flush();
+    const firstTick = calls.length;
+    clock += 1_000;
+    host.tick();
+    await flush();
+    assert.deepEqual(calls.slice(firstTick).map((c) => leaderArg(c.args)).sort(), ['terminal-2', 'terminal-3']);
+    host.stop();
+  });
+
+  it('gives every Leader a reap pass in turn when more Leaders than slots need one on each tick', async () => {
+    const dir = scratch();
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) => JSON.stringify({
+      cmd: 'reap',
+      ok: true,
+      candidates: [{ terminal: `worker-of-${leaderArg(args)}`, why: 'run state ended' }],
+    }));
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1', 'terminal-2', 'terminal-3'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      keepWorkers: () => false,
+      now: () => clock,
+      spawnFn, spawnWatcher, log: () => {},
+    });
+    for (let pass = 0; pass < 3; pass += 1) {
+      host.tick();
+      await flush();
+      clock += 1_000;
+    }
+    const served: Record<string, number> = {};
+    for (const call of calls) {
+      const leader = leaderArg(call.args) ?? '?';
+      served[leader] = (served[leader] ?? 0) + 1;
+    }
+    assert.deepEqual(served, { 'terminal-1': 2, 'terminal-2': 2, 'terminal-3': 2 });
+    host.stop();
   });
 
   it('kills a one-shot script that never answers, so the next tick starts a clean pass', async () => {
