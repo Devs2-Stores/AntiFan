@@ -446,35 +446,88 @@ export function inboxReader() {
   };
 }
 
+// Windows reports a lockfile that another process is still deleting (an open handle keeps it
+// delete-pending) as EPERM/EACCES/EBUSY instead of EEXIST; every one of them means "held, retry".
+const INBOX_LOCK_BUSY = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
+
+function acquireInboxLock(inboxFile, timeoutMs = 5_000) {
+  const lockFile = `${inboxFile}.lock`;
+  fs.mkdirSync(path.dirname(inboxFile), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  let stolen = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return lockFile;
+    } catch (e) {
+      if (!INBOX_LOCK_BUSY.has(e?.code)) throw e;
+      try {
+        const st = fs.statSync(lockFile);
+        if (Date.now() - st.mtimeMs > 5_000) {
+          fs.rmSync(lockFile, { force: true });
+          continue;
+        }
+      } catch {}
+      if (Date.now() >= deadline) {
+        // Steal once; if the lock is still unavailable, append unlocked (readers tolerate a repeated
+        // seq) rather than fail the emitter and lose its events.
+        if (stolen) return null;
+        stolen = true;
+        try {
+          fs.rmSync(lockFile, { force: true });
+        } catch {}
+        continue;
+      }
+      const waitMs = Math.min(25, 5 + (attempt % 5) * 4);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+    }
+  }
+}
+
 /**
  * Append normalized fleet events to `<leaderDir>/inbox.jsonl` with monotonic `seq` and `key` dedupe.
- * Returns the newly appended records (each with its assigned `seq`).
+ * Serialized by an exclusive lockfile so concurrent emitters do not collide on `seq`; when the lock stays
+ * unavailable past its timeout, the events are appended unlocked instead of being dropped.
  */
 export function appendInboxEvents(inboxFile, rawEvents, ctx = {}) {
   if (!inboxFile || !Array.isArray(rawEvents) || !rawEvents.length) return [];
-  const existing = (ctx.readInbox ?? readInbox)(inboxFile);
-  let lastSeq = 0;
-  const seenKeys = new Set();
-  for (const rec of existing) {
-    if (Number.isInteger(rec.seq) && rec.seq > lastSeq) lastSeq = rec.seq;
-    if (typeof rec.key === "string" && rec.key) seenKeys.add(rec.key);
-  }
-  const appended = [];
-  for (const raw of rawEvents) {
-    const norm = normalizeInboxEvent(raw, ctx);
-    if (!norm) continue;
-    if (norm.key) {
-      if (seenKeys.has(norm.key)) continue;
-      seenKeys.add(norm.key);
+  const lockFile = acquireInboxLock(inboxFile);
+  try {
+    const existing = (ctx.readInbox ?? readInbox)(inboxFile);
+    let lastSeq = 0;
+    const seenKeys = new Set();
+    for (const rec of existing) {
+      if (Number.isInteger(rec.seq) && rec.seq > lastSeq) lastSeq = rec.seq;
+      if (typeof rec.key === "string" && rec.key) seenKeys.add(rec.key);
     }
-    lastSeq += 1;
-    appended.push({ seq: lastSeq, ...norm });
+    const appended = [];
+    for (const raw of rawEvents) {
+      const norm = normalizeInboxEvent(raw, ctx);
+      if (!norm) continue;
+      if (norm.key) {
+        if (seenKeys.has(norm.key)) continue;
+        seenKeys.add(norm.key);
+      }
+      lastSeq += 1;
+      appended.push({ seq: lastSeq, ...norm });
+    }
+    if (!appended.length) return [];
+    fs.mkdirSync(path.dirname(inboxFile), { recursive: true });
+    const lines = appended.map((r) => JSON.stringify(r));
+    fs.appendFileSync(inboxFile, `${endsMidLine(inboxFile) ? "\n" : ""}${lines.join("\n")}\n`);
+    return appended;
+  } finally {
+    if (lockFile) {
+      try {
+        fs.rmSync(lockFile, { force: true });
+      } catch {}
+    }
   }
-  if (!appended.length) return [];
-  fs.mkdirSync(path.dirname(inboxFile), { recursive: true });
-  const lines = appended.map((r) => JSON.stringify(r));
-  fs.appendFileSync(inboxFile, `${endsMidLine(inboxFile) ? "\n" : ""}${lines.join("\n")}\n`);
-  return appended;
 }
 
 // ----------------------------------------------------------------------------------------- report files
