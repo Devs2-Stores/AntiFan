@@ -140,6 +140,77 @@ describe('Terminal smoothness, FIFO delta replay & RAM optimizations', () => {
 });
 
 describe('Wave 2 Leader Board Needs-You 1-click cards', () => {
+  it('polls only the count when closed and ignores replies from an older board or badge request', async () => {
+    const harness = await loadManager();
+    const delayed = Promise.withResolvers<unknown>();
+    const oldList = Promise.withResolvers<unknown>();
+    harness.api.countLeaderNeedsYou = () => delayed.promise;
+    harness.api.listLeaderNeedsYou = () => oldList.promise;
+    harness.apiCalls.length = 0;
+    await harness.refreshBridgeStatus();
+    assert.ok(harness.apiCalls.includes('countLeaderNeedsYou'));
+    assert.ok(!harness.apiCalls.includes('listLeaderNeedsYou'));
+    harness.leaderBoardButton.dispatch('click');
+    await flush();
+    assert.ok(harness.apiCalls.includes('listLeaderNeedsYou'));
+    harness.read<() => void>('closeLeaderBoard')();
+    harness.api.countLeaderNeedsYou = async () => ({ ok: true, count: 3 });
+    await harness.refreshBridgeStatus();
+    await flush();
+    const badge = harness.elements.get('leaderBoardNeedsBadge');
+    assert.equal(badge?.textContent, '3');
+    harness.api.listLeaderNeedsYou = async () => ({ ok: true, items: [{ id: 'q-1', jobId: 'fresh', question: 'Mới' }] });
+    harness.leaderBoardButton.dispatch('click');
+    await flush();
+    delayed.resolve({ ok: true, count: 9 });
+    oldList.resolve({ ok: true, items: [] });
+    await flush();
+    await wait(0);
+    assert.equal(badge?.textContent, '1');
+    assert.equal(harness.leaderBoardDialog.querySelector('.needs-you-question')?.textContent, 'Mới');
+  });
+
+  it('keeps the live input and thumbnail through pushes and isolates two jobs with the same question id', async () => {
+    const harness = await loadManager();
+    const jobs = ['a', 'b'];
+    harness.api.listLeaderNeedsYou = async () => ({
+      ok: true,
+      items: jobs.map((jobId) => ({ jobId, id: 'q-1', question: jobId, images: [{ dataUrl: 'data:image/png;base64,AA==' }] })),
+    });
+    const sent: unknown[] = [];
+    harness.api.answerLeaderNeedsYou = async (payload: unknown) => {
+      sent.push(JSON.parse(JSON.stringify(payload)));
+      jobs.shift();
+      return { ok: true };
+    };
+    harness.leaderBoardButton.dispatch('click');
+    await flush();
+    await wait(0);
+    const dialog = harness.leaderBoardDialog;
+    const inputs = () => dialog.querySelectorAll('.needs-you-input');
+    const second = inputs()[1]!;
+    const thumbnail = dialog.querySelectorAll('.needs-you-thumb-img')[1];
+    second.focus();
+    second.value = 'đang gõ';
+    second.dispatch('input');
+    harness.emitRunCardState({ runs: [] });
+    await harness.refreshBridgeStatus();
+    await flush();
+    await wait(0);
+    assert.equal(inputs()[1], second);
+    assert.equal(harness.read('document.activeElement'), second);
+    assert.equal(dialog.querySelectorAll('.needs-you-thumb-img')[1], thumbnail);
+    assert.equal(inputs()[0]!.value, '');
+    inputs()[0]!.value = 'xong';
+    dialog.querySelector('.needs-you-send-btn')!.dispatch('click');
+    await flush();
+    await wait(0);
+    assert.deepEqual(sent, [{ id: 'q-1', source: 'leader-question', jobId: 'a', answer: 'xong' }]);
+    assert.equal(inputs().length, 1);
+    assert.equal(inputs()[0], second);
+    assert.equal(second.value, 'đang gõ');
+  });
+
   it('renders Leader Needs-You cards with badge and 1-click recommended option approval', async () => {
     const harness = await loadManager();
 
@@ -189,6 +260,7 @@ describe('Wave 2 Leader Board Needs-You 1-click cards', () => {
     assert.ok(recBtn, 'recommended option button is highlighted');
     recBtn.dispatch('click');
     await flush();
+    await wait(0);
 
     assert.deepStrictEqual(answered, [
       { id: 'q-1', source: 'leader-question', answer: 'blue', jobId: 'job-theme-1' },

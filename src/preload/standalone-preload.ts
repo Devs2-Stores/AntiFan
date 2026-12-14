@@ -258,6 +258,8 @@ const api = {
   removeGitWorktree: (repoPath: string, worktreePath: string, force?: boolean): Promise<{ ok: boolean; removed?: boolean; code?: string; error?: string }> =>
     ipcRenderer.invoke(GIT_WORKTREE_CHANNELS.REMOVE_WORKTREE, { repoPath, worktreePath, force: force === true }),
   // Leader Needs-You 1-Click Approval Cards
+  countLeaderNeedsYou: (): Promise<{ ok: boolean; count: number }> =>
+    ipcRenderer.invoke(LEADER_NEEDS_YOU_CHANNELS.LIST, 'count'),
   listLeaderNeedsYou: (): Promise<{ ok: boolean; items: LeaderNeedsYouItem[] }> =>
     ipcRenderer.invoke(LEADER_NEEDS_YOU_CHANNELS.LIST),
   answerLeaderNeedsYou: (payload: LeaderNeedsYouAnswerRequest): Promise<{ ok: boolean; delivered?: boolean; error?: string }> =>

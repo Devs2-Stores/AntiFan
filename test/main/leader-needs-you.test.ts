@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import test from 'node:test';
 import {
   answerLeaderNeedsYou,
+  countLeaderNeedsYou,
   extractOptionsFromNote,
   listLeaderNeedsYou,
 } from '../../src/main/leader/leader-needs-you';
@@ -24,6 +25,32 @@ test('returns empty list when leader directory does not exist', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('badge counts unanswered files across jobs without returning questions or images, including after a replaced answer', (t) => {
+  const root = makeTempWorkspace();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const first = path.join(root, 'one', 'questions');
+  const second = path.join(root, 'two', 'questions');
+  for (const dir of [first, second]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'q-1.json'), '{"text":"Giữ ảnh?","images":["preview.png"]}');
+    fs.writeFileSync(path.join(path.dirname(dir), 'preview.png'), 'photo');
+  }
+  const opts = { leaderDirs: [root, path.dirname(first)] };
+  const answer = path.join(first, 'q-1.answer.json');
+  fs.writeFileSync(answer, '{"id":"q-2","text":"OK"}');
+  fs.writeFileSync(path.join(first, 'q-2.json'), '{"text":" "}');
+  fs.writeFileSync(path.join(second, 'q-3.json'), '{');
+  assert.deepEqual(countLeaderNeedsYou(opts), { ok: true, count: 2 });
+  fs.writeFileSync(`${answer}.tmp`, '{"id":"q-1","text":"OK"}');
+  fs.renameSync(`${answer}.tmp`, answer);
+  assert.deepEqual(countLeaderNeedsYou(opts), { ok: true, count: 1 });
+  fs.writeFileSync(path.join(second, 'q-3.json'), '{"text":"Thêm?"}');
+  assert.deepEqual(countLeaderNeedsYou(opts), { ok: true, count: 2 });
+  assert.equal(listLeaderNeedsYou(opts).items.find((item) => item.id === 'q-1')?.images.length, 1);
+  fs.unlinkSync(answer);
+  assert.equal(countLeaderNeedsYou(opts).count, 3);
 });
 
 test('lists pending ask-leader questions, skips answered ones, and writes atomic answer file matching ask-leader.mjs contract', () => {

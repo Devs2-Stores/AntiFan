@@ -384,17 +384,44 @@ describe('Worker board', () => {
     assert.strictEqual(stateOf(harness, 'W1'), 'đang chạy');
 
     harness.emitRunCardState({ runs: [card('W1', { state: 'waiting_user' }), ...fleetCards().slice(1)] });
+    await wait(0);
     assert.strictEqual(stateOf(harness, 'W1'), 'chờ bạn');
 
     harness.emitSession({
       sessions: [...fleet(), row({ id: 'W7', name: 'Worker 7', workerOf: 'L1', workerTitle: 'Việc mới' })],
       activeSessionId: 'S9',
     });
+    await wait(0);
     assert.strictEqual(boardRows(harness).length, 6);
     assert.strictEqual(nameOf(harness, 'W7'), 'Việc mới');
 
     harness.emitSession({ sessions: fleet().filter((entry) => (entry as { id: string }).id !== 'W3'), activeSessionId: 'S9' });
+    await wait(0);
     assert.strictEqual(boardRows(harness).some((r) => r.getAttribute('data-session-id') === 'W3'), false);
+  });
+
+  it('coalesces a burst into the last state without replacing unrelated rows or losing a focused button', async () => {
+    const harness = await load();
+    seed(harness, fleet(), 'S9');
+    harness.emitRunCardState({ runs: fleetCards() });
+    const dialog = await openBoard(harness);
+    const untouched = rowFor(harness, 'W2');
+    const focused = openButton(harness, 'W1');
+    focused.focus();
+    for (const state of ['ended', 'idle', 'waiting_user']) {
+      harness.emitRunCardState({ runs: [card('W1', { state, promptHead: state }), ...fleetCards().slice(1)] });
+    }
+    assert.equal(stateOf(harness, 'W1'), 'đang chạy', 'no intermediate repaint before the frame');
+    await wait(0);
+    assert.equal(stateOf(harness, 'W1'), 'chờ bạn');
+    assert.equal(rowFor(harness, 'W1').querySelector('.leader-board-cell-prompt')?.textContent, 'waiting_user');
+    assert.match(summaryOf(dialog), /chờ bạn 2/);
+    assert.equal(rowFor(harness, 'W2'), untouched);
+    assert.equal(activeElement(harness), focused);
+    harness.emitRunCardState({ runs: [] });
+    harness.read<() => void>('closeLeaderBoard')();
+    await wait(0);
+    assert.equal(boardRows(harness).length, 0, 'a pending frame cannot repopulate the closed board');
   });
 
   it('explains how to mark a Leader when there is none, and closes on Escape', async () => {
@@ -562,11 +589,13 @@ describe('Worker board keyboard and focus', () => {
     assert.strictEqual(activeElement(harness), before);
 
     harness.emitSession({ sessions: [...fleet(), row({ id: 'W7', name: 'Worker 7', workerOf: 'L1' })], activeSessionId: 'S9' });
+    await wait(0);
     const after = openButton(harness, 'W2');
-    assert.notStrictEqual(after, before, 'the repaint rebuilt the row');
-    assert.strictEqual(activeElement(harness), after, 'focus follows the row to its rebuilt button');
+    assert.strictEqual(after, before, 'adding another worker must not detach the focused button');
+    assert.strictEqual(activeElement(harness), after);
 
     harness.emitRunCardState({ runs: [card('W2', { state: 'running' }), ...fleetCards().slice(2)] });
+    await wait(0);
     assert.strictEqual(activeElement(harness), openButton(harness, 'W2'), 'a run-card push keeps it too');
   });
 
@@ -578,13 +607,14 @@ describe('Worker board keyboard and focus', () => {
     const leader = harness.leaderBoardDialog.querySelector('.leader-board-leader')!;
     leader.focus();
     harness.emitSession({ sessions: fleet(), activeSessionId: 'S9' });
-    const rebuilt = harness.leaderBoardDialog.querySelector('.leader-board-leader')!;
-    assert.notStrictEqual(rebuilt, leader);
-    assert.strictEqual(activeElement(harness), rebuilt);
+    await wait(0);
+    assert.strictEqual(harness.leaderBoardDialog.querySelector('.leader-board-leader'), leader);
+    assert.strictEqual(activeElement(harness), leader);
 
     const closeButton = harness.elements.get('leaderBoardClose')!;
     closeButton.focus();
     harness.emitSession({ sessions: fleet(), activeSessionId: 'S9' });
+    await wait(0);
     assert.strictEqual(activeElement(harness), closeButton, 'a repaint never moves focus that was not in the body');
   });
 
@@ -595,6 +625,7 @@ describe('Worker board keyboard and focus', () => {
     openButton(harness, 'W3').focus();
 
     harness.emitSession({ sessions: fleet().filter((entry) => (entry as { id: string }).id !== 'W3'), activeSessionId: 'S9' });
+    await wait(0);
     assert.strictEqual(boardRows(harness).some((r) => r.getAttribute('data-session-id') === 'W3'), false);
     assert.notStrictEqual(activeElement(harness).getAttribute('data-session-id'), 'W3');
   });

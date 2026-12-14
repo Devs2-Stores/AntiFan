@@ -4,17 +4,15 @@
  * status. Verifies ordering, blank (not NaN/undefined) cells for absent data, markup rendered as
  * text, a click that focuses the job's worker terminal, and that a failed read keeps the last rows.
  */
+import { setImmediate as nextTurn, setTimeout as nextFrame } from 'node:timers/promises';
 import { afterEach, describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { loadStandalone, type FakeElement, type StandaloneHarness } from './standalone-harness';
-/** Lets the board's pending `getLeaderJobs` promise settle and repaint. */
-const wait = async (_ms: number): Promise<void> => {
-  for (let i = 0; i < 3; i += 1) {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setImmediate(resolve);
-    await promise;
-  }
-};
+/** The VM adopts the preload promise across realms before it schedules a frame. */
+async function wait() {
+  await nextTurn();
+  await nextFrame(0);
+}
 
 
 const MANAGER_STATE = {
@@ -49,7 +47,7 @@ async function openWith(jobs: unknown, sessions: unknown[] = [
   harness.setActiveId('L1');
   harness.renderTabs();
   harness.leaderBoardButton.dispatch('click');
-  await wait(20);
+  await wait();
   return harness;
 }
 
@@ -119,12 +117,28 @@ describe('Worker board job rows', () => {
     assert.strictEqual(jobRows(harness).length, 1);
     harness.api.getLeaderJobs = async () => { throw new Error('ipc down'); };
     harness.read<() => Promise<void>>('fetchLeaderJobs')();
-    await wait(20);
+    await wait();
     assert.deepStrictEqual(jobRows(harness).map((r) => r.getAttribute('data-job')), ['keep']);
     harness.api.getLeaderJobs = async () => 'garbage';
     harness.read<() => Promise<void>>('fetchLeaderJobs')();
-    await wait(20);
+    await wait();
     assert.deepStrictEqual(jobRows(harness).map((r) => r.getAttribute('data-job')), ['keep']);
+  });
+
+  it('keeps the unchanged job when another moves first and removes a dead terminal link', async () => {
+    const jobs = [{ job: 'keep', state: 'open' }, { job: 'ask', state: 'open', worker: 'W1', needsMe: false }];
+    const harness = await openWith({ L1: jobs });
+    const keep = jobRows(harness)[0];
+    assert.ok(jobRows(harness)[1]?.querySelector('.leader-job-open'));
+    harness.api.getLeaderJobs = async () => ({ L1: [jobs[0], { ...jobs[1], needsMe: true }] });
+    await harness.read<() => Promise<void>>('fetchLeaderJobs')();
+    await wait();
+    assert.deepEqual(jobRows(harness).map((row) => row.getAttribute('data-job')), ['ask', 'keep']);
+    assert.equal(jobRows(harness)[1], keep);
+    harness.emitSession({ sessions: [session({ id: 'L1', name: 'Leader', leader: true })], activeSessionId: 'L1' });
+    await wait();
+    assert.equal(jobRows(harness)[0]?.querySelector('.leader-job-open'), null);
+    assert.equal(jobRows(harness)[1], keep);
   });
 
   it('shows how many wake events a busy Leader has deferred, and why', async () => {

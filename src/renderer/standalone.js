@@ -8539,7 +8539,7 @@ let leaderBoardAttentionOnly = false;
 /** Last good Leader-job rows from Main, `{ [leaderTerminalId]: row[] }`; kept when a later read fails. */
 let leaderJobsByLeader = {};
 let leaderBacklogByLeader = {};
-let leaderJobsFetchInFlight = false;
+let leaderJobsRequest = null;
 
 /** Refusal every agent-owned row answers, verbatim from the context-menu gate. */
 const AGENT_ROW_VIEW_TITLE = 'Terminal do agent sở hữu chỉ được xem, không chuyển được';
@@ -9108,16 +9108,18 @@ function leaderBoardAgeText(timestamp) {
  * skipped, so a slow ledger read never stacks up behind the 20 s tick.
  */
 async function fetchLeaderJobs() {
-  if (typeof api?.getLeaderJobs !== 'function' || leaderJobsFetchInFlight) return;
-  leaderJobsFetchInFlight = true;
+  const board = activeLeaderBoardClose;
+  if (!board || typeof api?.getLeaderJobs !== 'function' || leaderJobsRequest === board) return;
+  leaderJobsRequest = board;
   let reply;
   try {
     reply = await api.getLeaderJobs();
   } catch {
     return;
   } finally {
-    leaderJobsFetchInFlight = false;
+    if (leaderJobsRequest === board) leaderJobsRequest = null;
   }
+  if (board !== activeLeaderBoardClose) return;
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return;
   // Main answers `{ jobs, backlog }`; a bare map is still accepted so a stale Main keeps the rows.
   const envelope = !Array.isArray(reply.jobs) && reply.jobs && typeof reply.jobs === 'object' ? reply.jobs : reply;
@@ -9148,8 +9150,59 @@ function leaderJobRowsOf(leaderId) {
   return [...needs, ...rest];
 }
 
-function buildLeaderJobRow(job) {
+// Keep mounted controls in place. In particular, detaching an input on an unrelated
+// push cancels Vietnamese composition even if focus is restored afterwards.
+function syncBoardChildren(parent, nodes) {
+  if (parent.children.length === nodes.length && nodes.every((node, i) => parent.children[i] === node)) return;
+  if (parent.children.length) {
+    const keep = new Set(nodes);
+    for (let i = parent.children.length - 1; i >= 0; i--) {
+      if (!keep.has(parent.children[i])) parent.removeChild(parent.children[i]);
+    }
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const at = parent.children[i] || null;
+    if (node === at) continue;
+    if (node.parentNode === parent) parent.moveBefore(node, at);
+    else parent.insertBefore(node, at);
+  }
+}
+
+function boardTable(labels, tableClass) {
+  const table = document.createElement('table');
+  table.className = `leader-board-table ${tableClass}`;
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const label of labels) {
+    const th = document.createElement('th');
+    th.textContent = label;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.append(thead, document.createElement('tbody'));
+  return table;
+}
+
+function boardRowsBy(parent, attribute) {
+  const previous = new Map();
+  for (const row of parent.children) previous.set(row.getAttribute(attribute), row);
+  return previous;
+}
+
+function setBoardText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+const JOB_DISPLAY_FIELDS = ['needsMe', 'round', 'kind', 'state', 'stale', 'blocking', 'silentMin', 'lastTool', 'reportStatus'];
+
+function buildLeaderJobRow(job, previous, sessionIds) {
+  const terminalId = job.worker && sessionIds.has(job.worker) ? job.worker : null;
+  if (previous && previous._terminalId === terminalId &&
+      JOB_DISPLAY_FIELDS.every((key) => previous._job[key] === job[key])) return previous;
   const row = document.createElement('tr');
+  row._job = job;
+  row._terminalId = terminalId;
   row.className = `leader-job-row${job.needsMe === true ? ' is-attention' : ''}`;
   row.setAttribute('data-job', job.job);
   const hasRound = typeof job.round === 'number' && Number.isFinite(job.round);
@@ -9170,7 +9223,6 @@ function buildLeaderJobRow(job) {
   const report = typeof job.reportStatus === 'string' ? job.reportStatus : '';
 
   const nameCell = buildLeaderBoardCell('', 'leader-board-cell-name', job.job);
-  const terminalId = typeof job.worker === 'string' && job.worker && findSession(job.worker) ? job.worker : null;
   if (terminalId) {
     const open = document.createElement('button');
     open.type = 'button';
@@ -9197,39 +9249,39 @@ function buildLeaderJobRow(job) {
 }
 
 /** The jobs table of one Leader, or null when it has nothing to show. */
-function buildLeaderJobsBlock(leaderId) {
+function buildLeaderJobsBlock(leaderId, block, sessionIds) {
   let jobs = leaderJobRowsOf(leaderId);
   if (leaderBoardAttentionOnly) jobs = jobs.filter((r) => r.needsMe === true);
   const backlogRow = leaderBacklogByLeader && leaderBacklogByLeader[leaderId];
   const backlog = backlogRow && typeof backlogRow === 'object' && Number.isFinite(backlogRow.pending) ? backlogRow : null;
-  if (jobs.length === 0 && !backlog) return null;
-  const block = document.createElement('div');
-  block.className = 'leader-job-block';
+  if (jobs.length === 0 && !(backlog?.pending > 0)) return null;
+  if (!block) {
+    block = document.createElement('div');
+    block.className = 'leader-job-block';
+  }
+  const children = [];
   if (backlog && backlog.pending > 0) {
     // The wake watcher deferred these because the pane is busy or absent; the count and reason say
     // why a Leader that owns open jobs looks quiet, instead of leaving that to main.log.
-    const note = document.createElement('div');
-    note.className = 'leader-job-backlog';
-    note.textContent = `${backlog.pending} lượt đánh thức đang chờ`;
-    if (typeof backlog.reason === 'string' && backlog.reason) note.textContent += ` · ${backlog.reason}`;
-    if (Number.isFinite(backlog.at) && backlog.at > 0) note.title = `Lần chờ gần nhất: ${new Date(backlog.at).toLocaleString('vi-VN')}`;
-    block.appendChild(note);
+    const note = block.querySelector('.leader-job-backlog') || document.createElement('div');
+    if (!note.className) note.className = 'leader-job-backlog';
+    const reason = typeof backlog.reason === 'string' && backlog.reason ? ` · ${backlog.reason}` : '';
+    setBoardText(note, `${backlog.pending} lượt đánh thức đang chờ${reason}`);
+    if (note._at !== backlog.at) {
+      note._at = backlog.at;
+      note.title = Number.isFinite(backlog.at) && backlog.at > 0 ? `Lần chờ gần nhất: ${new Date(backlog.at).toLocaleString('vi-VN')}` : '';
+    }
+    children.push(note);
   }
-  if (jobs.length === 0) return block;
-  const table = document.createElement('table');
-  table.className = 'leader-board-table leader-job-table';
-  const thead = document.createElement('thead');
-  const headRow = document.createElement('tr');
-  for (const label of ['Job', 'Vòng', 'Trạng thái', 'Im lặng', 'Báo cáo', '']) {
-    const th = document.createElement('th');
-    th.textContent = label;
-    headRow.appendChild(th);
+  if (jobs.length) {
+    const table = block.querySelector('.leader-job-table') ||
+      boardTable(['Job', 'Vòng', 'Trạng thái', 'Im lặng', 'Báo cáo', ''], 'leader-job-table');
+    const tbody = table.lastChild;
+    const previous = boardRowsBy(tbody, 'data-job');
+    syncBoardChildren(tbody, jobs.map((job) => buildLeaderJobRow(job, previous.get(job.job), sessionIds)));
+    children.push(table);
   }
-  thead.appendChild(headRow);
-  const tbody = document.createElement('tbody');
-  for (const job of jobs) tbody.appendChild(buildLeaderJobRow(job));
-  table.append(thead, tbody);
-  block.appendChild(table);
+  syncBoardChildren(block, children);
   return block;
 }
 
@@ -9267,41 +9319,49 @@ function buildLeaderBoardCell(text, className, title) {
   return cell;
 }
 
-function buildLeaderBoardRow(worker) {
-  const status = leaderBoardStatusOf(worker);
+function buildLeaderBoardRow(worker, status, row) {
   const card = runCards.get(worker.id);
-  const row = document.createElement('tr');
-  row.className = `leader-board-row${status.attention ? ' is-attention' : ''}`;
-  row.setAttribute('data-session-id', worker.id);
+  if (!row) {
+    row = document.createElement('tr');
+    row.setAttribute('data-session-id', worker.id);
+    const id = worker.id;
+    const name = buildLeaderBoardCell('', 'leader-board-cell-name', '');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'leader-board-row-open';
+    open.onclick = (e) => {
+      e.stopPropagation();
+      focusTerminalFromBoard(id);
+    };
+    name.appendChild(open);
+    const state = document.createElement('td');
+    const chip = document.createElement('span');
+    state.appendChild(chip);
+    const project = buildLeaderBoardCell('', 'leader-board-cell-project', '');
+    const prompt = buildLeaderBoardCell('', 'leader-board-cell-prompt', '');
+    const age = buildLeaderBoardCell('', 'leader-board-cell-age', '');
+    row.append(name, project, state, prompt, age);
+    row.onclick = () => focusTerminalFromBoard(id);
+    row._cells = { name, open, project, chip, prompt, age };
+  }
+  const cells = row._cells;
   const taskTitle = worker.workerTitle || worker.name || worker.id;
   const project = leaderBoardProjectOf(worker);
   const prompt = card && card.promptHead ? card.promptHead : '';
-  // The name is a real button: it is the keyboard and screen-reader way into the terminal.
-  // The row stays clickable for the mouse; the button stops the click so it opens once.
-  const nameCell = buildLeaderBoardCell('', 'leader-board-cell-name', worker.name || '');
-  const open = document.createElement('button');
-  open.type = 'button';
-  open.className = 'leader-board-row-open';
-  open.textContent = taskTitle;
-  open.onclick = (e) => {
-    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-    focusTerminalFromBoard(worker.id);
-  };
-  nameCell.appendChild(open);
-  const stateCell = document.createElement('td');
-  const chip = document.createElement('span');
-  chip.className = `leader-board-state run-${status.key}`;
-  chip.textContent = status.label;
-  if (status.hint) chip.title = status.hint;
-  stateCell.appendChild(chip);
-  row.append(
-    nameCell,
-    buildLeaderBoardCell(project, 'leader-board-cell-project', worker.folderPath || worker.cwd || ''),
-    stateCell,
-    buildLeaderBoardCell(prompt, 'leader-board-cell-prompt', prompt),
-    buildLeaderBoardCell(leaderBoardAgeText(card && card.lastEventAt), 'leader-board-cell-age', ''),
-  );
-  row.onclick = () => focusTerminalFromBoard(worker.id);
+  const rowClass = `leader-board-row${status.attention ? ' is-attention' : ''}`;
+  const chipClass = `leader-board-state run-${status.key}`;
+  if (row.className !== rowClass) row.className = rowClass;
+  if (cells.chip.className !== chipClass) cells.chip.className = chipClass;
+  setBoardText(cells.open, taskTitle);
+  setBoardText(cells.project, project);
+  setBoardText(cells.chip, status.label);
+  setBoardText(cells.prompt, prompt);
+  setBoardText(cells.age, leaderBoardAgeText(card && card.lastEventAt));
+  const folder = worker.folderPath || worker.cwd || '';
+  if (cells.name.title !== (worker.name || '')) cells.name.title = worker.name || '';
+  if (cells.project.title !== folder) cells.project.title = folder;
+  if (cells.chip.title !== (status.hint || '')) cells.chip.title = status.hint || '';
+  if (cells.prompt.title !== prompt) cells.prompt.title = prompt;
   return row;
 }
 
@@ -9309,7 +9369,7 @@ function buildLeaderBoardRow(worker) {
  * One board section. `leader` is the Leader terminal that drives `workers`; `null` builds the
  * orphan section, whose workers name a terminal that is no longer a Leader.
  */
-function buildLeaderBoardSection(leader, workers) {
+function createLeaderBoardSection(leader) {
   const section = document.createElement('section');
   section.className = leader ? 'leader-board-section' : 'leader-board-section is-orphan';
   if (leader) section.setAttribute('data-leader-id', leader.id);
@@ -9330,13 +9390,9 @@ function buildLeaderBoardSection(leader, workers) {
     name.className = 'leader-board-orphan-title';
     name.textContent = 'Worker mồ côi';
   }
-  const tally = { running: 0, waiting_user: 0, done: 0, idle: 0, ended: 0, stale: 0 };
-  for (const worker of workers) tally[leaderBoardStatusOf(worker).bucket] += 1;
   const summary = document.createElement('span');
   summary.className = 'leader-board-summary';
-  let summaryText = `${workers.length} worker · đang chạy ${tally.running} · chờ bạn ${tally.waiting_user} · xong lượt ${tally.done} · nghỉ ${tally.idle} · kết thúc ${tally.ended}`;
-  if (tally.stale > 0) summaryText += ` · không phản hồi ${tally.stale}`;
-  summary.textContent = summaryText;
+  section._heading = { name, summary };
   head.append(name, summary);
   section.appendChild(head);
 
@@ -9347,46 +9403,51 @@ function buildLeaderBoardSection(leader, workers) {
     section.appendChild(hint);
   }
 
-  if (leader) {
-    const jobsBlock = buildLeaderJobsBlock(leader.id);
-    if (jobsBlock) section.appendChild(jobsBlock);
-  }
-
-  const shown = leaderBoardAttentionOnly
-    ? workers.filter((worker) => leaderBoardStatusOf(worker).attention)
-    : workers;
-  if (shown.length === 0) {
-    const none = document.createElement('div');
-    none.className = 'leader-board-none';
-    none.textContent = workers.length === 0
-      ? 'Nhờ OMP trong terminal Leader giao việc để worker xuất hiện ở đây.'
-      : 'Không có dòng nào cần chú ý.';
-    section.appendChild(none);
-    return section;
-  }
-
-  const table = document.createElement('table');
-  table.className = 'leader-board-table';
-  const thead = document.createElement('thead');
-  const headRow = document.createElement('tr');
-  for (const label of ['Tên / việc', 'Project', 'Trạng thái', 'Prompt', 'Cập nhật']) {
-    const th = document.createElement('th');
-    th.textContent = label;
-    headRow.appendChild(th);
-  }
-  thead.appendChild(headRow);
-  const tbody = document.createElement('tbody');
-  for (const worker of shown) tbody.appendChild(buildLeaderBoardRow(worker));
-  table.append(thead, tbody);
-  section.appendChild(table);
   return section;
 }
 
-/**
- * Which board control holds focus, so a repaint can give it back. The board repaints on every
- * session push, every run-card push and the refresh tick, and rebuilding the body drops focus
- * to the page.
- */
+function updateLeaderBoardSection(section, leader, workers, sessionIds) {
+  const { name, summary } = section._heading;
+  if (leader) setBoardText(name, `\u{1F451} ${leaderDisplayName(leader)}`);
+  const children = [section.firstChild];
+  if (leader) {
+    const jobs = buildLeaderJobsBlock(leader.id, section.querySelector('.leader-job-block'), sessionIds);
+    if (jobs) children.push(jobs);
+  } else {
+    children.push(section.querySelector('.leader-board-orphan-hint'));
+  }
+
+  const tally = { running: 0, waiting_user: 0, done: 0, idle: 0, ended: 0, stale: 0 };
+  let table = section.querySelector('.leader-worker-table');
+  const previous = table ? boardRowsBy(table.lastChild, 'data-session-id') : null;
+  const shown = [];
+  for (const worker of workers) {
+    const status = leaderBoardStatusOf(worker);
+    tally[status.bucket]++;
+    if (!leaderBoardAttentionOnly || status.attention) {
+      shown.push(buildLeaderBoardRow(worker, status, previous?.get(worker.id)));
+    }
+  }
+  let summaryText = `${workers.length} worker · đang chạy ${tally.running} · chờ bạn ${tally.waiting_user} · xong lượt ${tally.done} · nghỉ ${tally.idle} · kết thúc ${tally.ended}`;
+  if (tally.stale > 0) summaryText += ` · không phản hồi ${tally.stale}`;
+  setBoardText(summary, summaryText);
+  if (shown.length) {
+    table ??= boardTable(['Tên / việc', 'Project', 'Trạng thái', 'Prompt', 'Cập nhật'], 'leader-worker-table');
+    syncBoardChildren(table.lastChild, shown);
+    children.push(table);
+  } else {
+    const none = section.querySelector('.leader-board-none') || document.createElement('div');
+    if (!none.className) none.className = 'leader-board-none';
+    setBoardText(none, workers.length === 0
+      ? 'Nhờ OMP trong terminal Leader giao việc để worker xuất hiện ở đây.'
+      : 'Không có dòng nào cần chú ý.');
+    children.push(none);
+  }
+  syncBoardChildren(section, children);
+  return section;
+}
+
+/** A worker may migrate between Leader sections and a changed job or question may replace its controls. */
 function leaderBoardFocusTarget(body) {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   if (!active || active === body || typeof active.closest !== 'function' || !body.contains(active)) return null;
@@ -9396,6 +9457,8 @@ function leaderBoardFocusTarget(body) {
   if (row) return { kind: 'row', id: row.getAttribute('data-session-id') };
   const section = active.closest('.leader-board-section');
   const leaderId = section ? section.getAttribute('data-leader-id') : null;
+  const job = active.closest('.leader-job-row');
+  if (job && leaderId) return { kind: 'job', id: leaderId, job: job.getAttribute('data-job') };
   return leaderId ? { kind: 'leader', id: leaderId } : null;
 }
 
@@ -9412,21 +9475,27 @@ function restoreLeaderBoardFocus(body, target) {
   } else {
     const section = Array.from(body.querySelectorAll('.leader-board-section'))
       .find((candidate) => candidate.getAttribute('data-leader-id') === target.id);
-    el = section ? section.querySelector('.leader-board-leader') : null;
+    if (section && target.kind === 'job') {
+      const job = Array.from(section.querySelectorAll('.leader-job-row')).find((row) => row.getAttribute('data-job') === target.job);
+      el = job?.querySelector('.leader-job-open');
+    } else if (section) el = section.querySelector('.leader-board-leader');
   }
   try { if (el) el.focus({ preventScroll: true }); } catch {}
 }
 
 let leaderNeedsYouItems = [];
-let leaderNeedsYouFetchInFlight = false;
+let leaderNeedsYouRequest = null;
 const leaderNeedsYouSubmittingIds = new Set();
 const leaderNeedsYouDrafts = new Map();
 const leaderNeedsYouErrors = new Map();
 
-function updateLeaderNeedsYouBadge() {
+function needsYouKey(item) {
+  return `${item.jobId || ''}/${item.id}`;
+}
+
+function updateLeaderNeedsYouBadge(count) {
   const btn = document.getElementById('btnLeaderBoard');
   if (!btn) return;
-  const count = Array.isArray(leaderNeedsYouItems) ? leaderNeedsYouItems.length : 0;
   let badge = document.getElementById('leaderBoardNeedsBadge');
   if (!badge && count > 0) {
     badge = document.createElement('span');
@@ -9435,8 +9504,8 @@ function updateLeaderNeedsYouBadge() {
     btn.appendChild(badge);
   }
   if (badge) {
-    badge.textContent = count > 99 ? '99+' : String(count);
-    badge.hidden = count === 0;
+    setBoardText(badge, count > 99 ? '99+' : String(count));
+    if (badge.hidden !== (count === 0)) badge.hidden = count === 0;
   }
   btn.classList.toggle('has-needs-you', count > 0);
   btn.title = count > 0
@@ -9445,20 +9514,40 @@ function updateLeaderNeedsYouBadge() {
 }
 
 async function fetchLeaderNeedsYou() {
-  if (typeof api?.listLeaderNeedsYou !== 'function' || leaderNeedsYouFetchInFlight) return;
-  leaderNeedsYouFetchInFlight = true;
-  let reply;
+  const board = activeLeaderBoardClose;
+  const read = board ? api?.listLeaderNeedsYou : api?.countLeaderNeedsYou;
+  if (typeof read !== 'function' || leaderNeedsYouRequest?.board === board) return;
+  // Opening the board supersedes an in-flight count; closing discards its image response.
+  const request = { board };
+  leaderNeedsYouRequest = request;
   try {
-    reply = await api.listLeaderNeedsYou();
+    const reply = await read();
+    if (leaderNeedsYouRequest !== request || board !== activeLeaderBoardClose || reply?.ok !== true) return;
+    if (!board) {
+      if (Number.isSafeInteger(reply.count) && reply.count >= 0) updateLeaderNeedsYouBadge(reply.count);
+      return;
+    }
+    if (!Array.isArray(reply.items)) return;
+    const items = reply.items.filter((item) => item && typeof item.id === 'string');
+    updateLeaderNeedsYouBadge(items.length);
+    // Keep the original item (and its image strings) for unchanged cards. Only
+    // compare IPC clones on arrival, never on the much hotter terminal push path.
+    const previous = new Map();
+    for (const item of leaderNeedsYouItems) previous.set(needsYouKey(item), item);
+    let changed = items.length !== leaderNeedsYouItems.length;
+    for (let i = 0; i < items.length; i++) {
+      const old = previous.get(needsYouKey(items[i]));
+      if (old && sameBoardData(old, items[i])) items[i] = old;
+      if (items[i] !== leaderNeedsYouItems[i]) changed = true;
+    }
+    if (!changed) return;
+    leaderNeedsYouItems = items;
+    refreshLeaderBoard();
   } catch {
     return;
   } finally {
-    leaderNeedsYouFetchInFlight = false;
+    if (leaderNeedsYouRequest === request) leaderNeedsYouRequest = null;
   }
-  if (!reply || typeof reply !== 'object' || reply.ok !== true || !Array.isArray(reply.items)) return;
-  leaderNeedsYouItems = reply.items.filter((item) => item && typeof item === 'object' && typeof item.id === 'string');
-  updateLeaderNeedsYouBadge();
-  refreshLeaderBoard();
 }
 
 let needsYouLightboxOpen = false;
@@ -9491,18 +9580,20 @@ document.getElementById('needsYouLightbox')?.addEventListener('click', (e) => {
 async function submitLeaderNeedsYouAnswer(item, rawAnswer) {
   const answer = typeof rawAnswer === 'string' ? rawAnswer.trim() : '';
   if (!item || !item.id) return;
+  const key = needsYouKey(item);
+  if (leaderNeedsYouSubmittingIds.has(key)) return;
   if (!answer) {
-    leaderNeedsYouErrors.set(item.id, 'Vui lòng chọn phương án hoặc nhập câu trả lời.');
+    leaderNeedsYouErrors.set(key, 'Vui lòng chọn phương án hoặc nhập câu trả lời.');
     refreshLeaderBoard();
     return;
   }
   if (typeof api?.answerLeaderNeedsYou !== 'function') {
-    leaderNeedsYouErrors.set(item.id, 'Preload chưa hỗ trợ answerLeaderNeedsYou.');
+    leaderNeedsYouErrors.set(key, 'Preload chưa hỗ trợ answerLeaderNeedsYou.');
     refreshLeaderBoard();
     return;
   }
-  leaderNeedsYouSubmittingIds.add(item.id);
-  leaderNeedsYouErrors.delete(item.id);
+  leaderNeedsYouSubmittingIds.add(key);
+  leaderNeedsYouErrors.delete(key);
   refreshLeaderBoard();
   try {
     const payload = {
@@ -9513,19 +9604,22 @@ async function submitLeaderNeedsYouAnswer(item, rawAnswer) {
     };
     const res = await api.answerLeaderNeedsYou(payload);
     if (!res || res.ok !== true) {
-      leaderNeedsYouErrors.set(item.id, res?.error || 'Không gửi được câu trả lời.');
+      leaderNeedsYouErrors.set(key, res?.error || 'Không gửi được câu trả lời.');
     } else {
-      leaderNeedsYouItems = leaderNeedsYouItems.filter((x) => x.id !== item.id);
-      leaderNeedsYouDrafts.delete(item.id);
-      leaderNeedsYouErrors.delete(item.id);
-      updateLeaderNeedsYouBadge();
+      leaderNeedsYouRequest = null;
+      leaderNeedsYouDrafts.delete(key);
+      leaderNeedsYouErrors.delete(key);
+      if (activeLeaderBoardClose) {
+        leaderNeedsYouItems = leaderNeedsYouItems.filter((x) => needsYouKey(x) !== key);
+        updateLeaderNeedsYouBadge(leaderNeedsYouItems.length);
+      }
       showTerminalNotice(`Đã duyệt: ${item.title || item.id}`);
       void fetchLeaderNeedsYou();
     }
   } catch (err) {
-    leaderNeedsYouErrors.set(item.id, err?.message || String(err));
+    leaderNeedsYouErrors.set(key, err?.message || String(err));
   } finally {
-    leaderNeedsYouSubmittingIds.delete(item.id);
+    leaderNeedsYouSubmittingIds.delete(key);
     refreshLeaderBoard();
   }
 }
@@ -9547,8 +9641,16 @@ function normalizeNeedsYouOption(opt) {
   return null;
 }
 
-function buildLeaderNeedsYouSection() {
-  if (!Array.isArray(leaderNeedsYouItems) || leaderNeedsYouItems.length === 0) return null;
+// IPC clones arrays and objects. Compare the plain card data without serializing
+// potentially megabytes of data URLs on every terminal event.
+function sameBoardData(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameBoardData(a[k], b[k]));
+}
+
+function createLeaderNeedsYouSection() {
   const section = document.createElement('section');
   section.className = 'leader-needs-you-section';
   section.setAttribute('data-role', 'needs-you-section');
@@ -9560,16 +9662,35 @@ function buildLeaderNeedsYouSection() {
   title.textContent = 'Cần duyệt (Needs You)';
   const countPill = document.createElement('span');
   countPill.className = 'leader-needs-you-count';
-  countPill.textContent = String(leaderNeedsYouItems.length);
   head.append(title, countPill);
   section.appendChild(head);
 
   const list = document.createElement('div');
   list.className = 'leader-needs-you-list';
 
+  section.appendChild(list);
+  return section;
+}
+
+function updateLeaderNeedsYouSection(section) {
+  setBoardText(section.firstChild.lastChild, String(leaderNeedsYouItems.length));
+  const list = section.lastChild;
+  const previous = boardRowsBy(list, 'data-question-key');
+  const cards = [];
   for (const item of leaderNeedsYouItems) {
-    const isSubmitting = leaderNeedsYouSubmittingIds.has(item.id);
+    const key = needsYouKey(item);
+    const isSubmitting = leaderNeedsYouSubmittingIds.has(key);
+    const errText = leaderNeedsYouErrors.get(key);
+    const old = previous.get(key);
+    if (old && old._submitting === isSubmitting && old._error === errText && old._item === item) {
+      cards.push(old);
+      continue;
+    }
     const card = document.createElement('article');
+    card.setAttribute('data-question-key', key);
+    card._item = item;
+    card._submitting = isSubmitting;
+    card._error = errText;
     card.className = `needs-you-card${isSubmitting ? ' is-submitting' : ''}`;
     card.setAttribute('data-needs-id', item.id);
     card.setAttribute('data-needs-source', item.source || 'leader-question');
@@ -9659,12 +9780,12 @@ function buildLeaderNeedsYouSection() {
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'needs-you-input';
-    input.setAttribute('data-needs-input', item.id);
+    input.setAttribute('data-needs-input', key);
     input.placeholder = 'Nhập câu trả lời nhanh…';
-    input.value = leaderNeedsYouDrafts.get(item.id) || '';
+    input.value = leaderNeedsYouDrafts.get(key) || '';
     input.disabled = isSubmitting;
     input.addEventListener('input', () => {
-      leaderNeedsYouDrafts.set(item.id, input.value);
+      leaderNeedsYouDrafts.set(key, input.value);
     });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -9685,7 +9806,6 @@ function buildLeaderNeedsYouSection() {
     replyRow.append(input, sendBtn);
     card.appendChild(replyRow);
 
-    const errText = leaderNeedsYouErrors.get(item.id);
     if (errText) {
       const errEl = document.createElement('div');
       errEl.className = 'needs-you-error';
@@ -9693,41 +9813,54 @@ function buildLeaderNeedsYouSection() {
       card.appendChild(errEl);
     }
 
-    list.appendChild(card);
+    cards.push(card);
   }
-  section.appendChild(list);
+  syncBoardChildren(list, cards);
   return section;
 }
 
-/** Rebuild the board body from the live `sessions` and `runCards`. */
+/** Reconcile each Leader, worker, job and approval by identity, in projection order. */
 function renderLeaderBoardBody(body) {
+  const focused = document.activeElement;
   const focusTarget = leaderBoardFocusTarget(body);
-  body.innerHTML = '';
-  while (body.firstChild) body.removeChild(body.firstChild);
-  const needsYouSection = buildLeaderNeedsYouSection();
-  if (needsYouSection) body.appendChild(needsYouSection);
+  const sections = [];
+  if (leaderNeedsYouItems.length) {
+    const needs = body.querySelector('.leader-needs-you-section') || createLeaderNeedsYouSection();
+    sections.push(updateLeaderNeedsYouSection(needs));
+  }
   const list = Array.isArray(sessions) ? sessions : [];
-  const leaders = list.filter((s) => s.leader === true && !s.splitOf);
-  const leaderIds = new Set(leaders.map((s) => s.id));
-  // A worker keeps its theme-push gate when its Leader is unmarked or closed; it is listed on
-  // its own so it neither vanishes from the board nor reads as a normal terminal.
-  const orphans = list.filter((s) => typeof s.workerOf === 'string' && s.workerOf && !leaderIds.has(s.workerOf) && !s.splitOf);
-  if (leaders.length === 0 && orphans.length === 0) {
-    if (!needsYouSection) {
-      const empty = document.createElement('div');
+  const groups = new Map();
+  const sessionIds = new Set();
+  for (const s of list) {
+    sessionIds.add(s.id);
+    if (s.leader === true && !s.splitOf) groups.set(s.id, { leader: s, workers: [] });
+  }
+  const orphans = [];
+  for (const s of list) {
+    if (typeof s.workerOf !== 'string' || !s.workerOf || s.splitOf) continue;
+    // An unmarked or missing Leader does not release the worker's theme-push gate.
+    (groups.get(s.workerOf)?.workers ?? orphans).push(s);
+  }
+  const previous = new Map();
+  for (const node of body.children) {
+    if (node.classList.contains('leader-board-section')) previous.set(node.getAttribute('data-leader-id'), node);
+  }
+  if (orphans.length) groups.set(null, { leader: null, workers: orphans });
+  for (const [id, { leader, workers }] of groups) {
+    const section = previous.get(id) || createLeaderBoardSection(leader);
+    sections.push(updateLeaderBoardSection(section, leader, workers, sessionIds));
+  }
+  if (sections.length === 0) {
+    let empty = body.querySelector('.leader-board-empty');
+    if (!empty) {
+      empty = document.createElement('div');
       empty.className = 'leader-board-empty';
       empty.textContent = 'Chưa có Leader nào. Bấm chuột phải vào một terminal → “Đặt làm Leader”, rồi chạy OMP trong terminal đó để nó điều phối các terminal khác.';
-      body.appendChild(empty);
     }
-    restoreLeaderBoardFocus(body, focusTarget);
-    return;
+    sections.push(empty);
   }
-  for (const leader of leaders) {
-    const workers = list.filter((s) => s.workerOf === leader.id && !s.splitOf);
-    body.appendChild(buildLeaderBoardSection(leader, workers));
-  }
-  if (orphans.length > 0) body.appendChild(buildLeaderBoardSection(null, orphans));
-  restoreLeaderBoardFocus(body, focusTarget);
+  syncBoardChildren(body, sections);
+  if (focusTarget && document.activeElement !== focused) restoreLeaderBoardFocus(body, focusTarget);
 }
 
 /** Repaint the board if it is open; called from every session and run-card push. */
@@ -9754,6 +9887,7 @@ function openLeaderBoard() {
 
   let closed = false;
   let tick = null;
+  let frame = null;
   // `returnFocus` is set only when the person dismissed the board from the board itself (Escape
   // or the close button); an outside click or a jump into a terminal puts focus elsewhere.
   const close = (returnFocus) => {
@@ -9764,7 +9898,11 @@ function openLeaderBoard() {
     document.removeEventListener('keydown', onDocumentKeydown);
     document.removeEventListener('click', onDocumentClick);
     clearInterval(tick);
-    if (leaderBoardRender === render) leaderBoardRender = null;
+    if (frame !== null) cancelAnimationFrame(frame);
+    if (leaderBoardRender === schedule) leaderBoardRender = null;
+    leaderNeedsYouRequest = null;
+    leaderNeedsYouItems = [];
+    syncBoardChildren(body, []);
     if (activeLeaderBoardClose === close) activeLeaderBoardClose = null;
     if (returnFocus === true) {
       const opener = document.getElementById('btnLeaderBoard');
@@ -9785,7 +9923,14 @@ function openLeaderBoard() {
       close(true);
     }
   };
-  const render = () => renderLeaderBoardBody(body);
+  const render = () => {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    if (!closed) renderLeaderBoardBody(body);
+  };
+  const schedule = () => {
+    if (!closed && frame === null) frame = requestAnimationFrame(render);
+  };
 
   if (attentionBox) {
     attentionBox.checked = leaderBoardAttentionOnly;
@@ -9796,7 +9941,7 @@ function openLeaderBoard() {
   }
   if (closeBtn) closeBtn.onclick = (e) => { e.stopPropagation(); close(true); };
 
-  leaderBoardRender = render;
+  leaderBoardRender = schedule;
   activeLeaderBoardClose = close;
   render();
   fetchLeaderJobs();
@@ -9810,7 +9955,7 @@ function openLeaderBoard() {
     document.addEventListener('keydown', onDocumentKeydown);
   }, 10);
   // "5 giây trước" goes stale between pushes, so the ages are re-read while the board is open.
-  tick = setInterval(() => { if (!document.hidden) { fetchLeaderJobs(); void fetchLeaderNeedsYou(); render(); } }, LEADER_BOARD_TICK_MS);
+  tick = setInterval(() => { if (!document.hidden) { fetchLeaderJobs(); void fetchLeaderNeedsYou(); schedule(); } }, LEADER_BOARD_TICK_MS);
   try { if (closeBtn) closeBtn.focus(); } catch {}
 }
 

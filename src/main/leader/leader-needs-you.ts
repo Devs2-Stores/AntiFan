@@ -298,19 +298,19 @@ interface DiscoveredQuestionDir {
   jobTitle?: string;
 }
 
-function discoverQuestionDirs(leaderDirs: readonly string[]): DiscoveredQuestionDir[] {
+function discoverQuestionDirs(leaderDirs: readonly string[], withJobDetails = true): DiscoveredQuestionDir[] {
   const found: DiscoveredQuestionDir[] = [];
   const seenQuestionsDirs = new Set<string>();
 
   const registerDir = (jobDir: string, fallbackJobId: string) => {
     const questionsDir = path.join(jobDir, 'questions');
-    let qStat: fs.Stats;
+    let qStat: fs.Stats | undefined;
     try {
-      qStat = fs.statSync(questionsDir);
+      qStat = fs.statSync(questionsDir, { throwIfNoEntry: false });
     } catch {
       return;
     }
-    if (!qStat.isDirectory()) return;
+    if (!qStat?.isDirectory()) return;
 
     let canonicalQDir: string;
     try {
@@ -321,6 +321,10 @@ function discoverQuestionDirs(leaderDirs: readonly string[]): DiscoveredQuestion
     const key = process.platform === 'win32' ? canonicalQDir.toLowerCase() : canonicalQDir;
     if (seenQuestionsDirs.has(key)) return;
     seenQuestionsDirs.add(key);
+    if (!withJobDetails) {
+      found.push({ jobId: fallbackJobId, jobDir, questionsDir });
+      return;
+    }
 
     const jobMeta = safeReadJson<Record<string, unknown>>(path.join(jobDir, 'job.json'));
     const jobId =
@@ -365,6 +369,55 @@ function discoverQuestionDirs(leaderDirs: readonly string[]): DiscoveredQuestion
   return found;
 }
 
+function readQuestion(file: string) {
+  const raw = safeReadJson<RawWorkerQuestion & { text: string }>(file);
+  return raw && typeof raw.text === 'string' && raw.text.trim() ? raw : null;
+}
+
+// Only retain validity, never the text or images. A malformed answer must not hide
+// a question, so counting file names alone is not equivalent to the open board.
+type Validity = { ino: number; size: number; mtimeMs: number; ctimeMs: number; valid: boolean };
+let badgeFiles = new Map<string, Validity>();
+
+export function countLeaderNeedsYou(options: LeaderNeedsYouOptions = {}) {
+  const next = new Map<string, Validity>();
+  const valid = (file: string, answerId?: string) => {
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.statSync(file, { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+    if (!stat?.isFile()) return false;
+    const { ino, size, mtimeMs, ctimeMs } = stat;
+    let hit = badgeFiles.get(file);
+    if (!hit || hit.ino !== ino || hit.size !== size || hit.mtimeMs !== mtimeMs || hit.ctimeMs !== ctimeMs) {
+      hit = { ino, size, mtimeMs, ctimeMs, valid: answerId ? isValidAnswerFile(file, answerId) : !!readQuestion(file) };
+    }
+    next.set(file, hit);
+    return hit.valid;
+  };
+
+  let count = 0;
+  for (const { questionsDir } of discoverQuestionDirs(options.leaderDirs ?? defaultLeaderDirs(options.env), false)) {
+    let names: Set<string>;
+    try {
+      names = new Set(fs.readdirSync(questionsDir));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!QUESTION_FILE_RE.test(name)) continue;
+      const id = name.slice(0, -5);
+      const answer = `${id}.answer.json`;
+      if (names.has(answer) && valid(path.join(questionsDir, answer), id)) continue;
+      if (valid(path.join(questionsDir, name))) count++;
+    }
+  }
+  badgeFiles = next;
+  return { ok: true, count };
+}
+
 function readPendingLeaderQuestions(
   leaderDirs: readonly string[],
   maxImageBytes: number,
@@ -392,10 +445,8 @@ function readPendingLeaderQuestions(
       if (isValidAnswerFile(answerPath, id)) continue;
 
       const questionPath = path.join(dir.questionsDir, name);
-      const raw = safeReadJson<RawWorkerQuestion>(questionPath);
-      if (!raw || typeof raw !== 'object' || typeof raw.text !== 'string' || !raw.text.trim()) {
-        continue;
-      }
+      const raw = readQuestion(questionPath);
+      if (!raw) continue;
 
       const qId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : id;
       const text = raw.text.trim();

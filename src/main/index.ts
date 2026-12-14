@@ -220,7 +220,7 @@ import { configureAutomationAdapters, getAutomationScheduler, getAutomationStore
 import type { DeliverTerminalPromptRequest, DeliverTerminalPromptResult } from './automation/types';
 import { automationSchedulerDisableReason } from './automation/scheduler';
 import { startLeaderFleetHost, stopLeaderFleetHost } from './leader/leader-fleet-host';
-import { answerLeaderNeedsYou, listLeaderNeedsYou } from './leader/leader-needs-you';
+import { answerLeaderNeedsYou, countLeaderNeedsYou, listLeaderNeedsYou } from './leader/leader-needs-you';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
 import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
 import { NotificationEventBridge } from './notifications/wiring';
@@ -5706,7 +5706,7 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
     channel: LEADER_NEEDS_YOU_CHANNELS.LIST,
     surface: PROJECT_OPEN_ROUTE_SURFACES,
     kind: 'handle',
-    run: () => listLeaderNeedsYou(),
+    run: (_target, _event, args) => args[0] === 'count' ? countLeaderNeedsYou() : listLeaderNeedsYou(),
   },
   {
     channel: LEADER_NEEDS_YOU_CHANNELS.ANSWER,
