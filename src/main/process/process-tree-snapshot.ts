@@ -26,6 +26,7 @@ interface Kernel32ProcessApi {
   entrySize: number;
   pidOffset: number;
   ppidOffset: number;
+  exeOffset: number;
   CreateToolhelp32Snapshot: KoffiFunction;
   Process32FirstW: KoffiFunction;
   Process32NextW: KoffiFunction;
@@ -60,6 +61,7 @@ function loadKernel32ProcessApi(): Kernel32ProcessApi | null {
       entrySize: koffi.sizeof(processEntry32W),
       pidOffset: koffi.offsetof(processEntry32W, 'th32ProcessID'),
       ppidOffset: koffi.offsetof(processEntry32W, 'th32ParentProcessID'),
+      exeOffset: koffi.offsetof(processEntry32W, 'szExeFile'),
       CreateToolhelp32Snapshot: kernel32.func(
         'intptr __stdcall CreateToolhelp32Snapshot(uint32 dwFlags, uint32 th32ProcessID)'
       ),
@@ -110,7 +112,7 @@ export function parsePosixPsOutput(output: string): ProcessPidPair[] {
   return rows;
 }
 
-function snapshotWindowsToolhelp(): ProcessPidPair[] | null {
+function snapshotWindowsToolhelp(imageName?: string): ProcessPidPair[] | null {
   const api = loadKernel32ProcessApi();
   if (!api) return null;
   const snap = api.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) as number | bigint;
@@ -120,10 +122,12 @@ function snapshotWindowsToolhelp(): ProcessPidPair[] | null {
 
   const entryBuf = Buffer.alloc(api.entrySize);
   const rows: ProcessPidPair[] = [];
+  const match = imageName && `${imageName.toLowerCase()}\0`;
   try {
     entryBuf.writeUInt32LE(api.entrySize, 0);
     if (!api.Process32FirstW(snap, entryBuf)) return null;
     do {
+      if (match && entryBuf.toString('utf16le', api.exeOffset, api.exeOffset + match.length * 2).toLowerCase() !== match) continue;
       rows.push({
         pid: entryBuf.readUInt32LE(api.pidOffset),
         ppid: entryBuf.readUInt32LE(api.ppidOffset),
@@ -137,6 +141,11 @@ function snapshotWindowsToolhelp(): ProcessPidPair[] | null {
     }
   }
   return rows.length > 0 ? rows : null;
+}
+
+/** Exact basename candidates only. Callers must verify the full image on the handle they use. */
+export function snapshotWindowsImage(imageName: string): ProcessPidPair[] {
+  return imageName ? snapshotWindowsToolhelp(imageName) ?? [] : [];
 }
 
 function snapshotLinuxProc(): ProcessPidPair[] | null {

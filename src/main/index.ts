@@ -67,6 +67,7 @@ import { idleThresholdMs } from './run/idle-attachment-release';
 import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
 import { ProcessRegistry } from './process/process-registry';
+import { applyOwnedPriority, applyServicePriorities, applyTerminalHostPriority } from './process/startup-priority';
 import { markWindowClosed, markWindowOpen, openWindowLedgerPath, readOpenWindowLedger, retainOpenWindows } from './browser/open-window-ledger';
 import { closeAuxiliaryWindow } from './browser/auxiliary-close';
 import { ProjectWindowManager, type OpenIntent } from './browser/project-window-manager';
@@ -5892,6 +5893,7 @@ async function createWindow(): Promise<void> {
         });
         await proxy.connect();
         TerminalManager.setInstance(proxy as unknown as TerminalManager);
+        void applyTerminalHostPriority(proxy, spawnResult.handle.pid);
         console.log(`[index] Terminal Host Daemon connected (mode=${spawnResult.mode}, pid=${spawnResult.handle.pid}, port=${spawnResult.handle.port})`);
       } else {
         recordLifecycleEvent('terminal-daemon.fallback', { reason: spawnResult.reason || 'unknown' });
@@ -6278,6 +6280,7 @@ async function createWindow(): Promise<void> {
   startLifecycleHeartbeat();
   startMainHangWatchdog();
   startHotProcessReporting();
+  applyServicePriorities(() => app.getAppMetrics());
   if (httpCacheTrimTimer) clearInterval(httpCacheTrimTimer);
   httpCacheTrimTimer = setInterval(() => {
     const trimOptions = os.freemem() < 3072 * 1024 * 1024
@@ -7023,6 +7026,7 @@ app.whenReady().then(async () => {
     app.exit(0);
     return;
   }
+  applyOwnedPriority('main', process.pid);
   // Configure default session policies cleanly without global header tampering
   configureBrowserSessionPartition('', 'clean');
   // Colour/star are durable per-project state the registry owns: attach before the first

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import { StorageLocations } from '../config/storage-locations';
 import { spawnOwned } from '../process/spawn-owned';
+import { applyOwnedPriority } from '../process/startup-priority';
 import { leaderJobsRoot } from './leader-jobs-board';
 import { LeaderRegistry } from './leader-registry';
 import { leaderRunsDir } from './leader-runtime';
@@ -560,6 +561,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       failedAt.set(leader, now());
       return;
     }
+    applyOwnedPriority('leader-watcher', child.proc.pid);
     watchers.set(leader, child);
     child.proc.on?.('close', (code: number | null) => {
       if (watchers.get(leader)?.proc !== child.proc) return;

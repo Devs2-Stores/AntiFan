@@ -28,6 +28,7 @@ node scripts/run-electron.cjs scripts/smoke-media-freeze.cjs
 ## Install, Pairing, Upgrade & Logs
 
 - User data lives in `<ANTIFAN_DATA_ROOT>` (default workstation live root: `E:\Work\.antifan-data`; profile partition under `Profile/`). Pre-upgrade schemas, profiles, and handoffs are preserved immutably.
+- **Windows CPU priority:** on normal startup, AntiFan raises its main process, connected Terminal Host and Chromium Network Service to `AboveNormal`. Leader wake watchers (including late starts) and the Antigravity desktop language server present at startup run at `BelowNormal`. Only processes at `Normal` are changed; Worker sessions and manual overrides are left alone. Set `ANTIFAN_STARTUP_PRIORITY=0` before launch to skip this policy. This does not reset priorities of processes that survived a restart.
 - External OMP/MCP child proxies (`scripts/antifan-omp-mcp.cjs`) do not hot-reload mid-process; relaunch the owning agent session/MCP server after proxy edits. Pairing exchanges verify `proxyBuild` (`sha256[:16]`) and emit `proxyStale` warnings on drift.
 - Single-flight auto-heal re-measures terminal project/workspace before replacing stale anchors. Caller-explicit tab targets never silently retarget; non-read calls interrupted during transport recovery report `EXECUTION_UNCERTAIN` rather than replaying blindly. Attachment reuse re-adopts the host's live `authorityRevision` via `antifan.cli.renewSession`.
 - Diagnostics export redacts secrets, cookies, authorization headers, and raw HTML/response bodies by default (`redactStringValues`).

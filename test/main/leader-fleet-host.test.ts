@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
-import type { spawn as spawnProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { spawn as spawnProcess } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -185,6 +185,37 @@ describe('createLeaderFleetHost', () => {
     host.tick();
     assert.equal(wake.child.killed, true, 'the watcher is stopped once no job is open');
     host.stop();
+  });
+
+  it('lowers the watcher even when the first job appears after startup', { skip: process.platform !== 'win32' }, async () => {
+    const dir = scratch();
+    const watcher = spawnProcess(process.execPath, ['-e', 'process.stdin.resume()'], {
+      windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    await once(watcher, 'spawn');
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      runsDir: () => path.join(dir, 'runs'),
+      ledgerDir: () => path.join(dir, 'ledger'),
+      configDir: () => dir,
+      spawnWatcher: () => watcher,
+      keepWorkers: () => true,
+    });
+    try {
+      assert.ok(watcher.pid);
+      os.setPriority(watcher.pid, os.constants.priority.PRIORITY_NORMAL);
+      host.tick();
+      assert.equal(os.getPriority(watcher.pid), os.constants.priority.PRIORITY_NORMAL);
+      writeJob(dir, 'late', 'open', 'terminal-1');
+      host.tick();
+      assert.equal(os.getPriority(watcher.pid), os.constants.priority.PRIORITY_BELOW_NORMAL);
+    } finally {
+      const closed = once(watcher, 'close');
+      watcher.stdin.end();
+      await closed;
+      host.stop();
+    }
   });
 
   it('spawns nothing when the jobs root has no rows', () => {
