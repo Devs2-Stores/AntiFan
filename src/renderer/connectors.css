@@ -55,6 +55,7 @@
 }
 
 #connectorsStatus .connector-conflict { margin: 6px 0 0; color: #fcd28a; }
+#connectorsDialog .connector-binding > .connector-conflict { flex: 1; min-width: 0; margin: 0; }
 #connectorsMcpNote, #connectorsStatus, #connectorsMessage { color: var(--connector-muted); }
 #connectorsStatus { padding-block: 8px; border-block: 1px solid var(--connector-line); }
 #connectorsStatus strong { font-weight: 600; }
@@ -96,6 +97,15 @@
 #connectorsTools label:has(:checked) { background: rgba(56, 189, 248, 0.12); }
 #connectorsTools input { flex: none; width: 15px; height: 15px; margin: 2px 0 0; cursor: pointer; }
 #connectorsTools span { min-width: 0; }
+#connectorsTools .connector-tool-write {
+  margin-inline-start: 6px;
+  padding: 0 5px;
+  border: 1px solid rgba(252, 210, 138, 0.5);
+  border-radius: 4px;
+  color: #fcd28a;
+  font-size: 11px;
+  font-style: normal;
+}
 #connectorsTools bdi { display: block; color: #cbd5e1; }
 
 #connectorsDialog .automations-form-actions { align-items: center; flex-wrap: wrap; gap: 8px; }

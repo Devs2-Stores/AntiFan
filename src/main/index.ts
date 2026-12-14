@@ -5732,14 +5732,7 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
 let appConnectors: AppConnectors | undefined;
 function connectorManager(): AppConnectors {
   const configDir = StorageLocations.getConfigDir();
-  return appConnectors ??= new AppConnectors(
-    configDir,
-    electronConnectors(() => {
-      const host = sharedServiceHost();
-      if (!host) throw new Error('GOOGLE_PROFILE_UNAVAILABLE');
-      return host.getSharedProfileSession();
-    }, projectNameForHub, { configDir }),
-  );
+  return appConnectors ??= new AppConnectors(configDir, electronConnectors(projectNameForHub, { configDir }));
 }
 
 /**

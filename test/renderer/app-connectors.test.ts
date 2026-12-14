@@ -43,7 +43,7 @@ test('the manager can grant and revoke a tool before a project exists', async t 
   await click('#connectorsSave');
   assert.equal(await service.call('another-project', {provider:'google',tool:'read'}), 'owner');
   assert.match(doc.querySelector('#connectorsStatus')!.textContent, /owner/);
-  await click('[data-disconnect="google"]');
+  await click('[data-disconnect="google:s1"]');
   await assert.rejects(service.call('another-project', {provider:'google',tool:'read'}), /DENIED/);
   assert.match(doc.querySelector('#connectorsStatus')!.textContent, /Chưa có quyền/);
 });

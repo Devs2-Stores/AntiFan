@@ -330,9 +330,9 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
   assert.equal(meta.configured, true);
   assert.equal(JSON.stringify(meta).includes('fixture-client-secret'), false, 'never expose client_secret in meta');
 
-  // Legacy Google Drive slot connected first
+  // Google Drive slot connected first
   const driveDraft = await manager.discover('google');
-  await manager.save('google', driveDraft.ticket, ['drive.list']);
+  await manager.save('google', driveDraft.ticket, ['drive.list'], { slot: driveDraft.slot });
 
   // Stale consent check: discover Gmail but cancel without save -> NOTHING persisted
   activeAuthUser = 'acct1@example.test';
@@ -372,7 +372,7 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
 
   // List exposes Drive + both isolated Gmail slots
   const listed = restarted.list();
-  assert.ok(listed.some(t => t.provider === 'google' && t.name === 'drive.list'));
+  assert.ok(listed.some(t => t.provider === 'google:s1' && t.name === 'drive.list'));
   assert.ok(listed.some(t => t.provider === 'gmail:s1' && t.name === 'gmail.get_profile'));
   assert.ok(listed.some(t => t.provider === 'gmail:s2' && t.name === 'gmail.get_profile'));
 

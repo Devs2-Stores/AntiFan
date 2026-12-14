@@ -2,15 +2,18 @@
   'use strict';
 
   const services = {
-    google: 'Google Drive / Sheets',
+    google: 'Google Drive / Sheets / Docs (nhiều tài khoản)',
     gmail: 'Gmail (nhiều tài khoản)',
     cloudflare: 'Cloudflare (nhiều tài khoản)',
     context7: 'Context7 (tài liệu)',
     github: 'GitHub (gh)',
     mcp: 'MCP cục bộ',
   };
-  const multiSlotServices = new Set(['gmail', 'cloudflare']);
-  const oauthServices = new Set(['gmail', 'cloudflare']);
+  const accessNotes = { google: 'đọc + ghi', gmail: 'chỉ đọc', cloudflare: 'chỉ đọc', context7: 'chỉ đọc', github: 'chỉ đọc' };
+  const multiSlotServices = new Set(['google', 'gmail', 'cloudflare']);
+  const oauthServices = new Set(['google', 'gmail', 'cloudflare']);
+  // Google signs in with the same Desktop OAuth client file as Gmail.
+  const desktopClientServices = new Set(['google', 'gmail']);
 
   const ERROR_MESSAGES = {
     GMAIL_CLIENT_REQUIRED: 'Cần chọn tệp Google Desktop OAuth (.json) trước khi đăng nhập Gmail.',
@@ -20,6 +23,16 @@
     GMAIL_TOKEN_EXCHANGE_FAILED: 'Không đổi được mã xác thực Gmail. Hãy thử đăng nhập lại.',
     GMAIL_ACCOUNT_CHANGED: 'Tài khoản Gmail đã thay đổi. Hãy kết nối lại khe này.',
     GMAIL_REAUTH_REQUIRED: 'Phiên đăng nhập Gmail đã hết hạn hoặc bị thu hồi. Hãy kết nối lại.',
+    GOOGLE_CLIENT_REQUIRED: 'Cần chọn tệp Google Desktop OAuth (.json) trước khi đăng nhập Google.',
+    GOOGLE_REFRESH_TOKEN_MISSING: 'Google không cấp refresh token. Hãy đăng nhập lại và chấp thuận quyền truy cập.',
+    GOOGLE_SCOPE_MISSING: 'Chưa cấp quyền Google Drive. Hãy đăng nhập lại và tích ô quyền Drive.',
+    GOOGLE_TOKEN_EXCHANGE_FAILED: 'Không đổi được mã xác thực Google. Hãy thử đăng nhập lại.',
+    GOOGLE_API_DISABLED: 'Dự án Google Cloud của tệp OAuth chưa bật Google Drive API (hoặc Sheets/Docs API). Bật API rồi thử lại.',
+    GOOGLE_IDENTITY_INVALID: 'Google không trả về email tài khoản hợp lệ.',
+    GOOGLE_ACCOUNT_CHANGED: 'Tài khoản Google đã thay đổi. Hãy kết nối lại khe này.',
+    GOOGLE_REAUTH_REQUIRED: 'Phiên đăng nhập Google đã hết hạn hoặc bị thu hồi. Hãy kết nối lại.',
+    GOOGLE_TIMEOUT: 'Google phản hồi quá lâu. Hãy thử lại.',
+    GOOGLE_REQUEST_FAILED: 'Không kết nối được tới Google. Kiểm tra mạng rồi thử lại.',
     CLOUDFLARE_AUTH_FAILED: 'Không xác thực được với Cloudflare MCP. Hãy thử lại.',
     CLOUDFLARE_TOKEN_INVALID: 'Tệp token Cloudflare không hợp lệ hoặc không còn hiệu lực.',
     CLOUDFLARE_ACCOUNT_UNAVAILABLE: 'Không đọc được danh sách tài khoản Cloudflare.',
@@ -91,7 +104,7 @@
     const close = el('button', { id: 'connectorsClose', class: 'automations-btn' }, 'Đóng');
     const provider = el('select', { id: 'connectorsProvider', class: 'automations-input', disabled: '' });
     for (const [value, label] of Object.entries(services)) {
-      provider.append(el('option', { value }, value === 'mcp' ? label : `${label} · chỉ đọc`));
+      provider.append(el('option', { value }, accessNotes[value] ? `${label} · ${accessNotes[value]}` : label));
     }
 
     const slotSelect = el('select', { id: 'connectorsSlot', class: 'automations-input', disabled: '' });
@@ -101,8 +114,11 @@
     const gmailClientInfo = el('span', { id: 'connectorsGmailClientInfo', class: 'connector-meta-text' }, 'Chưa nạp tệp Google Desktop OAuth (.json).');
     const gmailImportBtn = el('button', { id: 'connectorsImportGmailClient', class: 'automations-btn', type: 'button' }, 'Chọn tệp OAuth (.json)');
     const gmailClearBtn = el('button', { id: 'connectorsClearGmailClient', class: 'automations-btn is-danger', type: 'button', hidden: '' }, 'Xóa tệp OAuth');
+    const googleNote = el('span', { id: 'connectorsGoogleNote', class: 'connector-meta-text', hidden: '' },
+      'Dự án Google Cloud của tệp OAuth phải bật Google Drive API, Google Sheets API và Google Docs API. Công cụ có nhãn "ghi" chạy ngay khi đã được cấp, không hỏi lại từng lần; mỗi lần ghi được lưu vào nhật ký.');
     const gmailPanel = el('div', { id: 'connectorsGmailPanel', class: 'connector-subpanel', hidden: '' },
       gmailClientInfo,
+      googleNote,
       el('div', { class: 'connector-inline-actions' }, gmailImportBtn, gmailClearBtn));
 
     const cfTokenBtn = el('button', { id: 'connectorsImportCfToken', class: 'automations-btn', type: 'button' }, 'Nhập token chỉ đọc (.json)');
@@ -152,7 +168,8 @@
     }
 
     function updateDiscoverLabel() {
-      if (provider.value === 'gmail') discover.textContent = 'Đăng nhập Gmail';
+      if (provider.value === 'google') discover.textContent = 'Đăng nhập Google (Drive/Sheets/Docs)';
+      else if (provider.value === 'gmail') discover.textContent = 'Đăng nhập Gmail';
       else if (provider.value === 'cloudflare') discover.textContent = 'Đăng nhập Cloudflare (OAuth)';
       else discover.textContent = 'Tìm công cụ';
     }
@@ -166,7 +183,8 @@
       slotSelect.append(el('option', { value: '' }, 'Thêm tài khoản mới'));
       for (const row of currentRows) {
         if (row.provider !== p || !row.slot) continue;
-        const label = row.needsReconnect ? `${row.slot} (cần kết nối lại)` : `${row.slot} · ${row.account}`;
+        const account = row.account ? ` · ${row.account}` : '';
+        const label = row.needsReconnect ? `${row.slot}${account} (cần kết nối lại)` : `${row.slot}${account}`;
         slotSelect.append(el('option', { value: row.slot }, `Kết nối lại: ${label}`));
       }
       if (selectedSlot && Array.from(slotSelect.options).some(o => o.value === selectedSlot)) {
@@ -179,7 +197,8 @@
     function syncProviderPanels(selectedSlot = '') {
       const p = provider.value;
       mcp.hidden = p !== 'mcp';
-      gmailPanel.hidden = p !== 'gmail';
+      gmailPanel.hidden = !desktopClientServices.has(p);
+      googleNote.hidden = p !== 'google';
       cfPanel.hidden = p !== 'cloudflare';
       syncSlotOptions(selectedSlot);
       updateDiscoverLabel();
@@ -189,7 +208,7 @@
         gmailClientInfo.textContent = `Đã nạp Google Desktop OAuth${hint}.`;
         gmailClearBtn.hidden = false;
       } else {
-        gmailClientInfo.textContent = 'Chưa nạp tệp Google Desktop OAuth (.json). Chọn tệp 1 lần để đăng nhập các hộp Gmail.';
+        gmailClientInfo.textContent = 'Chưa nạp tệp Google Desktop OAuth (.json). Chọn tệp 1 lần để đăng nhập Gmail và Google Drive/Sheets/Docs.';
         gmailClearBtn.hidden = true;
       }
     }
@@ -235,14 +254,15 @@
         status.append(el('strong', {}, currentRows.length ? 'Kết nối hiện tại' : 'Chưa có quyền nào được cấp.'));
         for (const row of currentRows) {
           const name = services[row.provider] || row.provider;
-          const slotBadge = multiSlotServices.has(row.provider) && row.slot ? ` [${row.slot}]` : '';
+          const isSlot = multiSlotServices.has(row.provider) && Boolean(row.slot);
+          const slotBadge = isSlot ? ` [${row.slot}]` : '';
           const key = targetKeyOf(row);
-          if (row.needsReconnect) {
-            status.append(el('p', { class: 'connector-conflict' }, `${name}${slotBadge}: các dự án cũ có quyền khác nhau. Hãy chọn lại công cụ để dùng chung.`));
+          if (row.needsReconnect && !isSlot) {
+            status.append(el('p', { class: 'connector-conflict' }, `${name}: các dự án cũ có quyền khác nhau. Hãy chọn lại công cụ để dùng chung.`));
             continue;
           }
           const actions = [];
-          if (multiSlotServices.has(row.provider) && row.slot) {
+          if (isSlot) {
             const reconnect = el('button', {
               class: 'automations-btn', 'data-reconnect': key, 'aria-label': `Kết nối lại ${name}${slotBadge}`,
             }, 'Kết nối lại');
@@ -263,11 +283,16 @@
           }));
           actions.push(disconnect);
 
-          status.append(el('div', { class: 'connector-binding' },
-            el('details', {},
+          const hint = row.provider === 'google'
+            ? 'Google Drive/Sheets/Docs nay đăng nhập bằng OAuth riêng (đọc + ghi). Bấm Kết nối lại để đăng nhập.'
+            : 'Bấm Kết nối lại để đăng nhập lại.';
+          const summary = row.needsReconnect
+            ? el('p', { class: 'connector-conflict', 'data-needs-reconnect': key },
+              `${name}${slotBadge}`, ...(row.account ? [' · ', el('bdi', {}, row.account)] : []), `: cần kết nối lại. ${hint}`)
+            : el('details', {},
               el('summary', {}, `${name}${slotBadge} · ${row.tools.length} công cụ`, el('bdi', {}, row.account)),
-              el('code', {}, row.tools.map(tool => tool.name).join(', '))),
-            el('div', { class: 'connector-row-actions' }, ...actions)));
+              el('code', {}, row.tools.map(tool => (tool.write ? `${tool.name} (ghi)` : tool.name)).join(', ')));
+          status.append(el('div', { class: 'connector-binding' }, summary, el('div', { class: 'connector-row-actions' }, ...actions)));
         }
         discover.disabled = provider.disabled = endpoint.disabled = slotSelect.disabled = false;
         syncProviderPanels(slotSelect.value);
@@ -318,6 +343,7 @@
           const checkbox = el('input', { type: 'checkbox', name: 'allowed', value: tool.name });
           if (previouslyChecked.has(tool.name)) checkbox.checked = true;
           toolsList.append(el('label', {}, checkbox, el('span', {}, el('code', {}, tool.name),
+            ...(tool.write ? [el('em', { class: 'connector-tool-write' }, 'ghi')] : []),
             el('bdi', {}, tool.description))));
         }
       }

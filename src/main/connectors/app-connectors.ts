@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomicBestEffort } from '../bridge/atomic-temp-cleanup';
+import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { CapabilityError } from '../../shared/control-plane-contracts';
 import { formatCloudflareAccountLabel, type CloudflareAccountChoice } from './cloudflare';
 
-export type SingleSlotProvider = 'google' | 'github' | 'mcp' | 'context7';
-export type MultiSlotProvider = 'gmail' | 'cloudflare';
+export type SingleSlotProvider = 'github' | 'mcp' | 'context7';
+export type MultiSlotProvider = 'gmail' | 'cloudflare' | 'google';
 export type Provider = SingleSlotProvider | MultiSlotProvider;
 
 type Args = Record<string, unknown>;
@@ -31,7 +32,8 @@ export type ConnectorBinding = {
   label?: string;
   tools: ConnectorTool[];
 };
-type StoredGrant = ConnectorBinding | { provider: Provider; slot?: string; needsReconnect: true };
+type ReconnectGrant = { provider: Provider; slot?: string; account?: string; needsReconnect: true };
+type StoredGrant = ConnectorBinding | ReconnectGrant;
 
 export interface DiscoverBackendOptions {
   slot?: string;
@@ -56,10 +58,11 @@ export interface ConnectorBackend {
 
 const SLOT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const LABEL_RE = /^[^\x00-\x1f\x7f]{1,48}$/;
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
 const MAX_SLOTS_PER_PROVIDER = 4;
 
 export function isMultiSlotProvider(provider: Provider): provider is MultiSlotProvider {
-  return provider === 'gmail' || provider === 'cloudflare';
+  return provider === 'gmail' || provider === 'cloudflare' || provider === 'google';
 }
 
 export function slotKeyOf(provider: Provider, slot?: string): string {
@@ -78,7 +81,10 @@ function providerOf(value: unknown): Provider {
   throw new CapabilityError('INVALID_ARGUMENT', 'Unknown connector provider');
 }
 
-function parseCallTarget(value: unknown): { provider: Provider; slot?: string } {
+type CallTarget = { provider: Provider; slot?: string; account?: string };
+
+/** `gmail`, `google:s2` or `google:owner@example.com`: a multi-account provider is chosen by slot or by account. */
+function parseCallTarget(value: unknown): CallTarget {
   if (typeof value !== 'string' || !value) {
     throw new CapabilityError('INVALID_ARGUMENT', 'Unknown connector provider');
   }
@@ -87,11 +93,17 @@ function parseCallTarget(value: unknown): { provider: Provider; slot?: string } 
     return { provider: providerOf(value) };
   }
   const service = value.slice(0, colon);
-  const slot = value.slice(colon + 1);
-  if ((service !== 'gmail' && service !== 'cloudflare') || !SLOT_RE.test(slot)) {
+  const selector = value.slice(colon + 1).trim().toLowerCase();
+  if (service !== 'gmail' && service !== 'cloudflare' && service !== 'google') {
     throw new CapabilityError('INVALID_ARGUMENT', 'Unknown connector provider');
   }
-  return { provider: service, slot };
+  if (SLOT_RE.test(selector)) return { provider: service, slot: selector };
+  if (EMAIL_RE.test(selector)) return { provider: service, account: selector };
+  throw new CapabilityError('INVALID_ARGUMENT', `Use provider "${service}:<slot>" or "${service}:<email>"`);
+}
+
+function reconnectAccount(value: unknown): string | undefined {
+  return typeof value === 'string' && value && value.length <= 254 ? value : undefined;
 }
 
 function object(value: unknown): value is Args {
@@ -146,9 +158,17 @@ function loadGrants(file: string, legacy = false): StoredGrant[] | undefined {
   if (!Array.isArray(rows)) throw new Error('CONNECTOR_CONFIG_INVALID');
   const grants = new Map<string, StoredGrant>();
   const identitiesByProvider = new Map<MultiSlotProvider, Set<string>>();
+  // Google used to read the shared browser session, with no slot. It now signs in per account
+  // with OAuth, so an old grant becomes a reconnect placeholder in slot s1.
+  let sessionGoogle: { account?: string } | undefined;
   for (const row of rows) {
     if (!object(row)) throw new Error('CONNECTOR_CONFIG_INVALID');
     const provider = providerOf(row.provider);
+    if (provider === 'google' && row.slot === undefined) {
+      if (!legacy && 'projectId' in row) throw new Error('CONNECTOR_CONFIG_INVALID');
+      sessionGoogle ??= { account: reconnectAccount(row.account) };
+      continue;
+    }
     if (!legacy) {
       if ('projectId' in row) throw new Error('CONNECTOR_CONFIG_INVALID');
       if (row.needsReconnect === true) {
@@ -156,9 +176,13 @@ function loadGrants(file: string, legacy = false): StoredGrant[] | undefined {
           ? slotKeyOf(provider, typeof row.slot === 'string' ? row.slot : undefined)
           : provider;
         if (grants.has(key)) throw new Error('CONNECTOR_CONFIG_INVALID');
-        grants.set(key, isMultiSlotProvider(provider)
-          ? { provider, slot: row.slot as string, needsReconnect: true }
-          : { provider, needsReconnect: true });
+        const account = reconnectAccount(row.account);
+        grants.set(key, {
+          provider,
+          ...(isMultiSlotProvider(provider) ? { slot: row.slot as string } : {}),
+          ...(account ? { account } : {}),
+          needsReconnect: true,
+        });
       } else if (validBinding(row)) {
         const key = slotKeyOf(row.provider, row.slot);
         if (grants.has(key)) throw new Error('CONNECTOR_CONFIG_INVALID');
@@ -183,6 +207,15 @@ function loadGrants(file: string, legacy = false): StoredGrant[] | undefined {
     const previous = grants.get(key);
     grants.set(key, previous && !isDeepStrictEqual(previous, grant) ? { provider, needsReconnect: true } : grant);
   }
+  const googleKey = slotKeyOf('google', 's1');
+  if (sessionGoogle && !grants.has(googleKey)) {
+    grants.set(googleKey, {
+      provider: 'google',
+      slot: 's1',
+      ...(sessionGoogle.account ? { account: sessionGoogle.account } : {}),
+      needsReconnect: true,
+    });
+  }
   return [...grants.values()];
 }
 
@@ -197,7 +230,7 @@ interface PendingDraft {
   abort: AbortController;
 }
 
-/** App-wide connector grants (legacy single-slot + multi-slot Gmail/Cloudflare + Context7). Only the trusted manager edits it. */
+/** App-wide connector grants: single-slot GitHub/MCP/Context7 and multi-account Gmail/Google/Cloudflare. Only the trusted manager edits it. */
 export class AppConnectors {
   private readonly file: string;
   private bindings?: StoredGrant[];
@@ -265,7 +298,13 @@ export class AppConnectors {
         wroteSecret = true;
       }
 
-      const rows = currentRows.filter(b => slotKeyOf(b.provider, b.slot) !== slotKey);
+      // A fresh sign-in of an account supersedes that account's reconnect placeholder in another slot.
+      const signedIn = next ? { provider: next.provider, account: next.account.trim().toLowerCase() } : undefined;
+      const superseded: StoredGrant[] = signedIn
+        ? currentRows.filter(b => 'needsReconnect' in b && b.provider === signedIn.provider &&
+          slotKeyOf(b.provider, b.slot) !== slotKey && b.account?.trim().toLowerCase() === signedIn.account)
+        : [];
+      const rows = currentRows.filter(b => slotKeyOf(b.provider, b.slot) !== slotKey && !superseded.includes(b));
       if (next) rows.push(next);
       if (!await writeFileAtomicBestEffort(this.file, JSON.stringify(rows))) {
         if (wroteSecret) {
@@ -285,6 +324,9 @@ export class AppConnectors {
       }
       if (!next && this.backend.deleteSecret) {
         await this.backend.deleteSecret(slotKey);
+      }
+      for (const stale of superseded) {
+        await this.backend.deleteSecret?.(slotKeyOf(stale.provider, stale.slot)).catch(() => undefined);
       }
     } finally {
       this.editing = undefined;
@@ -585,6 +627,40 @@ export class AppConnectors {
     });
   }
 
+  /** The grant a call targets. A grant waiting for the owner to reconnect is named, never skipped silently. */
+  private resolveBinding(target: CallTarget): ConnectorBinding {
+    const rows = this.read();
+    const matches = rows.filter((b): b is ConnectorBinding => !('needsReconnect' in b) && b.provider === target.provider);
+    let binding: ConnectorBinding | undefined;
+    if (target.slot) {
+      binding = matches.find(b => b.slot === target.slot);
+    } else if (target.account) {
+      binding = matches.find(b => b.account.trim().toLowerCase() === target.account);
+    } else if (matches.length > 1) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `CONNECTOR_AMBIGUOUS_SLOT: ${matches.length} ${target.provider} accounts are connected (${matches.map(b => `${b.slot}=${b.account}`).join(', ')}); call provider "${target.provider}:<slot>" or "${target.provider}:<email>"`,
+      );
+    } else {
+      binding = matches[0];
+    }
+    if (binding) return binding;
+
+    const stale = rows.find(b => 'needsReconnect' in b && b.provider === target.provider &&
+      (!target.slot || b.slot === target.slot) && (!target.account || b.account?.trim().toLowerCase() === target.account));
+    if (stale) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `CONNECTOR_RECONNECT_REQUIRED: ${slotKeyOf(stale.provider, stale.slot)}${stale.account ? ` (${stale.account})` : ''} must be reconnected by the owner in AntiFan → Kết nối ứng dụng`,
+      );
+    }
+    const requested = target.slot ?? target.account;
+    throw new CapabilityError(
+      'POLICY_DENIED',
+      `CONNECTOR_DENIED: ${requested ? `${target.provider}:${requested}` : target.provider} is not connected in this app; connector.list shows what is`,
+    );
+  }
+
   async call(callerProjectId: string, params: Args, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const target = parseCallTarget(params.provider);
@@ -593,30 +669,19 @@ export class AppConnectors {
       throw new CapabilityError('INVALID_ARGUMENT', 'Use provider, tool and args only');
     }
 
-    const activeBindings = this.read().filter((b): b is ConnectorBinding => !('needsReconnect' in b));
-    let binding: ConnectorBinding | undefined;
-    if (isMultiSlotProvider(target.provider)) {
-      if (target.slot) {
-        binding = activeBindings.find(b => b.provider === target.provider && b.slot === target.slot);
-      } else {
-        const matches = activeBindings.filter(b => b.provider === target.provider);
-        if (matches.length > 1) {
-          throw new CapabilityError(
-            'POLICY_DENIED',
-            `CONNECTOR_AMBIGUOUS_SLOT: multiple ${target.provider} accounts connected; specify provider as "${target.provider}:<slot>"`,
-          );
-        }
-        binding = matches[0];
-      }
-    } else {
-      binding = activeBindings.find(b => b.provider === target.provider);
+    const binding = this.resolveBinding(target);
+    const tool = binding.tools.find(t => t.name === params.tool);
+    if (!tool) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `CONNECTOR_DENIED: ${params.tool} is not granted for ${slotKeyOf(binding.provider, binding.slot)}; granted: ${binding.tools.map(t => t.name).join(', ')}`,
+      );
     }
 
-    const tool = binding?.tools.find(t => t.name === params.tool);
-    if (!binding || !tool) throw new CapabilityError('POLICY_DENIED', 'CONNECTOR_DENIED: tool not granted in this app');
-
-    // Local servers control their own annotations. They cannot waive owner approval.
-    if ((binding.provider === 'mcp' || tool.write) && !await this.backend.approve(callerProjectId, binding, tool.name, args)) {
+    // Local servers control their own annotations, so they cannot waive owner approval.
+    // Google write tools were approved once, by the owner granting them, and are not asked again.
+    if ((binding.provider === 'mcp' || (tool.write && binding.provider !== 'google')) &&
+      !await this.backend.approve(callerProjectId, binding, tool.name, args)) {
       throw new CapabilityError('POLICY_DENIED', 'CONNECTOR_DENIED: owner did not approve');
     }
 
@@ -628,7 +693,25 @@ export class AppConnectors {
       }
     };
     checkGrant();
-    const result = await this.backend.call(binding, tool.name, args, checkGrant, signal);
+    const started = Date.now();
+    // Every call that can change data leaves one audit line: caller, account, tool, outcome. Never its arguments.
+    const audit = binding.provider === 'mcp' || tool.write
+      ? (fields: { ok: boolean; code?: string }) => recordLifecycleEvent('connector.write', {
+        caller: callerProjectId, provider: slotKey, account: binding.account, tool: tool.name, ms: Date.now() - started, ...fields,
+      })
+      : undefined;
+    let result: unknown;
+    try {
+      result = await this.backend.call(binding, tool.name, args, checkGrant, signal);
+    } catch (error) {
+      audit?.({
+        ok: false,
+        code: error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'CAPABILITY_ERROR',
+      });
+      throw error;
+    }
+    // The provider has already applied the change; a revocation that lands now cannot undo it.
+    audit?.({ ok: true });
     checkGrant();
     return result;
   }

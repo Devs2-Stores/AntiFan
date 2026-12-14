@@ -22,7 +22,7 @@ const reader: ConnectorBackend = {
 test('an old grant works across authenticated projects including a new one, but cannot return after disconnect', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'connector-import-'));
   t.after(() => rm(dir, {recursive:true,force:true}));
-  const grant = {provider:'google', account:'owner', tools:[readTool]};
+  const grant = {provider:'github', account:'owner', tools:[readTool]};
   await writeFile(join(dir, 'project-connectors.json'), JSON.stringify([{...grant,projectId:a}, {...grant,projectId:b}]));
   const manager = new AppConnectors(dir, reader);
   assert.deepEqual(await manager.admin({op:'status'}), [grant]);
@@ -30,28 +30,28 @@ test('an old grant works across authenticated projects including a new one, but 
   registerConnectorCapabilities(catalogue, manager);
   for (const projectId of [a, b, makeControlPlaneId('project')]) {
     const context = {projectId, attachmentId:makeControlPlaneId('attachment')} as unknown as CapabilityRequestContext;
-    assert.deepEqual(await catalogue.get('connector.list')!.execute({}, context), [{provider:'google',...readTool}]);
-    assert.deepEqual(await catalogue.get('connector.call')!.execute({provider:'google',tool:'read'}, context), ['owner','read']);
+    assert.deepEqual(await catalogue.get('connector.list')!.execute({}, context), [{provider:'github',...readTool}]);
+    assert.deepEqual(await catalogue.get('connector.call')!.execute({provider:'github',tool:'read'}, context), ['owner','read']);
   }
-  await manager.admin({op:'disconnect', provider:'google'});
+  await manager.admin({op:'disconnect', provider:'github'});
   assert.deepEqual(new AppConnectors(dir, reader).list(), []);
 });
 
 test('conflicting legacy accounts stay unavailable until the owner chooses an app grant', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'connector-conflict-'));
   t.after(() => rm(dir, {recursive:true,force:true}));
-  const grant = {provider:'google', account:'owner', tools:[readTool]};
+  const grant = {provider:'github', account:'owner', tools:[readTool]};
   await writeFile(join(dir, 'project-connectors.json'), JSON.stringify([
     {...grant,projectId:a}, {...grant,projectId:b,account:'other'}, {...grant,projectId:'third'},
   ]));
   const manager = new AppConnectors(dir, reader);
-  assert.deepEqual(await manager.admin({op:'status'}), [{provider:'google',needsReconnect:true}]);
+  assert.deepEqual(await manager.admin({op:'status'}), [{provider:'github',needsReconnect:true}]);
   assert.deepEqual(manager.list(), []);
-  await assert.rejects(manager.call(a, {provider:'google',tool:'read'}), /DENIED/);
-  const draft = await manager.discover('google');
-  await manager.save('google', draft.ticket, ['read']);
+  await assert.rejects(manager.call(a, {provider:'github',tool:'read'}), /CONNECTOR_RECONNECT_REQUIRED/);
+  const draft = await manager.discover('github');
+  await manager.save('github', draft.ticket, ['read']);
   assert.deepEqual(JSON.parse(await readFile(join(dir,'app-connectors.json'),'utf8')), [grant]);
-  assert.deepEqual(await new AppConnectors(dir, reader).call(b, {provider:'google',tool:'read'}), ['owner','read']);
+  assert.deepEqual(await new AppConnectors(dir, reader).call(b, {provider:'github',tool:'read'}), ['owner','read']);
 });
 
 for (const scenario of ['refusal', 'disconnect', 'single approval']) {
@@ -143,4 +143,80 @@ test('connector.call marks the effect as sent before the provider is invoked', a
   assert.deepEqual(await call.execute({provider:'mcp', tool:'change', args:{id:7}}, context), {changed:1});
   // A timeout after this point is 'unknown', not 'interrupted' (which invites a retry of a write).
   assert.deepEqual(order, ['effect-started', 'provider']);
+});
+
+test('a Google grant from the old browser-session connector waits for an OAuth sign-in, which replaces it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'connector-google-legacy-'));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  await writeFile(join(dir, 'app-connectors.json'), JSON.stringify([{provider:'google', account:'Owner@Example.test', tools:[readTool]}]));
+  const savedSecrets: string[] = [];
+  const deletedSecrets: string[] = [];
+  const backend: ConnectorBackend = {
+    discover: async () => ({account:'owner@example.test', tools:[readTool], secretPayload:{refreshToken:'fixture'}}),
+    call: async (binding, tool) => [binding.slot, binding.account, tool],
+    approve: async () => false,
+    saveSecret: async key => { savedSecrets.push(key); },
+    deleteSecret: async key => { deletedSecrets.push(key); },
+  };
+  const manager = new AppConnectors(dir, backend);
+  assert.deepEqual(await manager.admin({op:'status'}), [{provider:'google', slot:'s1', account:'Owner@Example.test', needsReconnect:true}]);
+  assert.deepEqual(manager.list(), []);
+  for (const provider of ['google', 'google:s1', 'google:OWNER@example.test']) {
+    await assert.rejects(manager.call(a, {provider, tool:'read'}), /CONNECTOR_RECONNECT_REQUIRED: google:s1/);
+  }
+  await assert.rejects(manager.call(a, {provider:'google:other@example.test', tool:'read'}), /CONNECTOR_DENIED/);
+
+  // Signing the same account in as a new account supersedes the placeholder and its stale secret.
+  const draft = await manager.discover('google');
+  assert.equal(draft.slot, 's2');
+  await manager.save('google', draft.ticket, ['read'], {slot: draft.slot});
+  assert.deepEqual(savedSecrets, ['google:s2']);
+  assert.deepEqual(deletedSecrets, ['google:s1']);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'app-connectors.json'), 'utf8')), [
+    {provider:'google', slot:'s2', account:'owner@example.test', tools:[readTool]},
+  ]);
+  assert.deepEqual(await new AppConnectors(dir, backend).call(a, {provider:'google', tool:'read'}), ['s2', 'owner@example.test', 'read']);
+});
+
+test('with two Google accounts connected a call names the slot or the account', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'connector-google-slots-'));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  const accounts = ['a@example.test', 'B@Example.test'];
+  const manager = new AppConnectors(dir, {
+    discover: async () => ({account:accounts.shift()!, tools:[readTool]}),
+    call: async (binding, tool) => [binding.slot, binding.account, tool],
+    approve: async () => false,
+  });
+  for (let i = 0; i < 2; i++) {
+    const draft = await manager.discover('google');
+    await manager.save('google', draft.ticket, ['read'], {slot: draft.slot});
+  }
+  assert.deepEqual(
+    manager.list().map(tool => ('account' in tool ? [tool.provider, tool.account] : [tool.provider])),
+    [['google:s1', 'a@example.test'], ['google:s2', 'B@Example.test']],
+  );
+  await assert.rejects(manager.call(a, {provider:'google', tool:'read'}), /CONNECTOR_AMBIGUOUS_SLOT/);
+  assert.deepEqual(await manager.call(a, {provider:'google:b@EXAMPLE.test', tool:'read'}), ['s2', 'B@Example.test', 'read']);
+  assert.deepEqual(await manager.call(a, {provider:'google:s1', tool:'read'}), ['s1', 'a@example.test', 'read']);
+  await assert.rejects(manager.call(a, {provider:'google:s3', tool:'read'}), /CONNECTOR_DENIED/);
+});
+
+test('a granted Google write runs without a per-call prompt while other write tools still ask the owner', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'connector-google-write-'));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  const approvals: string[] = [];
+  const calls: unknown[] = [];
+  const manager = new AppConnectors(dir, {
+    discover: async () => ({account:'owner@example.test', tools}),
+    call: async (binding, tool, args) => { calls.push([binding.provider, tool, args]); return {changed:args.id}; },
+    approve: async (_caller, binding) => { approvals.push(binding.provider); return false; },
+  });
+  for (const provider of ['google', 'github'] as const) {
+    const draft = await manager.discover(provider);
+    await manager.save(provider, draft.ticket, ['change'], {slot: draft.slot});
+  }
+  assert.deepEqual(await manager.call(a, {provider:'google', tool:'change', args:{id:1}}), {changed:1});
+  await assert.rejects(manager.call(a, {provider:'github', tool:'change', args:{id:2}}), /owner did not approve/);
+  assert.deepEqual(approvals, ['github']);
+  assert.deepEqual(calls, [['google', 'change', {id:1}]]);
 });

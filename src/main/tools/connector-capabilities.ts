@@ -26,7 +26,7 @@ export function registerConnectorCapabilities(catalogue: CapabilityCatalogue, se
     },
   });
   catalogue.register({
-    name: 'connector.call', description: 'Invoke one approved tool. Custom servers require owner confirmation.', risk: 'eval',
+    name: 'connector.call', description: 'Invoke one granted connector tool, e.g. {provider:"google:s1", tool:"sheets.write", args:{…}}. Multi-account providers take "<service>:<slot>" or "<service>:<email>"; custom MCP servers ask the owner on every call.', risk: 'eval',
     // A replay returns only the settled state: provider data is never served again after the
     // grant that produced it is revoked or the attachment is re-paired.
     policy: { ...makeBrowserPolicy({effect:'destructive-mutation', risk:'eval', timeoutMs:60_000, ownerCancellationBehavior:'abort-immediate'}), retentionPolicy:'ephemeral', recordedVisibility:'redacted' },

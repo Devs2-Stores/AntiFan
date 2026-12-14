@@ -42,7 +42,6 @@ export interface ElectronConnectorsOptions {
 }
 
 export function electronConnectors(
-  session: () => Electron.Session,
   projectName: (id: string) => string,
   options: ElectronConnectorsOptions = {},
 ): ConnectorBackend {
@@ -62,7 +61,7 @@ export function electronConnectors(
   return {
     discover(provider, endpoint, discoverOptions) {
       switch (provider) {
-        case 'google': return discoverGoogle(session());
+        case 'google': return discoverGoogle(requireStore(), discoverOptions?.signal);
         case 'github': return discoverGithub();
         case 'mcp': return discoverMcp(endpoint);
         case 'context7': return discoverContext7(discoverOptions?.signal);
@@ -74,7 +73,15 @@ export function electronConnectors(
     },
     call(binding, name, args, checkGrant, signal) {
       switch (binding.provider) {
-        case 'google': return callGoogle(session(), binding.account, name, args);
+        case 'google': return callGoogle(
+          requireStore(),
+          slotKeyOf(binding.provider, binding.slot),
+          binding.account,
+          name,
+          args,
+          checkGrant,
+          signal,
+        );
         case 'github': return callGithub(binding.account, name, args);
         case 'mcp': return callMcp(binding.endpoint!, binding.account, name, args, checkGrant, signal);
         case 'context7': return callContext7(binding.account, name, args, checkGrant, signal);
