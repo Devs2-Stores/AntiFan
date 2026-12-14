@@ -6343,6 +6343,7 @@ async function createWindow(): Promise<void> {
   // after a grace period. Same off-switch as the scheduler: a benchmark boot spawns no children.
   if (!automationDisableReason) {
     startLeaderFleetHost({
+      hasLeaderSession: (id) => terminalManager.getSession(id) !== undefined,
       // A job whose Leader pane is gone cannot be woken and must not be silent (terminal-1852, 03/12/2026):
       // the ledger row stays in main.log so the owner can re-dispatch or close it.
       onOrphanJobs: (jobs) => {

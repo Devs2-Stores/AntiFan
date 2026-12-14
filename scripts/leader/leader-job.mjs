@@ -5798,6 +5798,19 @@ function cmdApprovePush(flags) {
   return EXIT.OK;
 }
 
+// A saved session can outlive its OMP. Only a readable inventory can corroborate a
+// missing run, and even then it can only defer a close, never authorize one.
+function leaderMissingFromSessions(configDir, leader) {
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(configDir, "terminal-sessions.json"), "utf8"));
+  } catch {
+    return false;
+  }
+  const rows = Array.isArray(saved) ? saved : saved?.sessions;
+  return Array.isArray(rows) && rows.every((row) => typeof row?.id === "string" && row.id !== leader);
+}
+
 /**
  * Close the dead worker panes of this Leader: listed from the Manager registry (only workers registered under this Leader,
  * never a Leader or a pane of the user), skipped while a job round is still open on them. --list only prints the plan.
@@ -5812,6 +5825,14 @@ function cmdReap(flags) {
   const jobs = readLeaderJobs(leader);
   for (const { dir, job } of jobs) reconcileSettled(dir, job, runsDir);
   const plan = planReap({ registry: readRegistry(configDir), leader, jobs, readRun: (t) => readRun(runsDir, t), pidAlive });
+  // Recheck on execution as well as --list: the Leader may have closed between
+  // scans. Avoid loading the multi-MB session history for live Leaders or empty plans.
+  if (plan.candidates.length && readRun(runsDir, leader) === null && leaderMissingFromSessions(configDir, leader)) {
+    const why = "Leader has neither a run nor a saved terminal session: close deferred";
+    for (const { terminal } of plan.candidates) plan.kept.push({ terminal, why });
+    emit({ cmd: "reap", ok: true, leader, candidates: [], kept: plan.kept, note: why });
+    return EXIT.OK;
+  }
   let closed = null;
   if (plan.candidates.length && !flags.has("list")) {
     const res = spawnSync(/node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node", [path.join(HERE, "close-worker.mjs"), "--leader", leader, "--config-dir", configDir, "--runs-dir", runsDir, ...plan.candidates.map((c) => c.terminal)], { encoding: "utf8", windowsHide: true });

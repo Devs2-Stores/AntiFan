@@ -341,7 +341,7 @@ describe('createLeaderFleetHost', () => {
     host.stop();
   });
 
-  it('reaps the workers of a Leader whose pane is gone', async () => {
+  it('keeps the departed-Leader sweep when only the run file is known to be missing', async () => {
     const runs = scratch();
     const dir = scratch();
     writeJob(dir, 'j6', 'open', 'terminal-9');
@@ -579,6 +579,64 @@ describe('wake backlog', () => {
 });
 
 describe('release reaping', () => {
+  it('does not spend either reap slot on missing Leader sessions or hide their orphan jobs', async () => {
+    const dir = scratch();
+    writeJob(dir, 'stranded', 'open', 'terminal-2');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner();
+    const orphans: FleetHostJob[][] = [];
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1', 'terminal-2', 'terminal-3'],
+      hasLeaderSession: (id) => id === 'terminal-3',
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => dir,
+      keepWorkers: () => false,
+      onOrphanJobs: (jobs) => orphans.push(jobs),
+      spawnFn, spawnWatcher, log: () => {},
+    });
+    host.tick();
+    await flush();
+    assert.deepEqual(calls.map((c) => c.env.ANTIFAN_TERMINAL_SESSION_ID), ['terminal-3']);
+    assert.deepEqual(orphans, [[job('stranded', 'open', 'terminal-2')]]);
+    host.stop();
+  });
+
+  it('cancels a mature reap if its Leader closes during discovery and restarts grace on return', async () => {
+    const dir = scratch();
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner(() =>
+      JSON.stringify({ cmd: 'reap', candidates: [{ terminal: 'terminal-8', why: 'run state ended' }] }),
+    );
+    let present = true;
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      hasLeaderSession: () => present,
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => dir,
+      keepWorkers: () => false,
+      now: () => clock,
+      spawnFn, spawnWatcher, log: () => {},
+    });
+    host.tick();
+    await flush();
+    clock += RELEASE_GRACE_MS;
+    host.tick();
+    present = false;
+    await flush();
+    host.tick();
+    await flush();
+    assert.deepEqual(calls.map((c) => c.args.includes('--list')), [true, true]);
+    present = true;
+    host.tick();
+    await flush();
+    clock += RELEASE_GRACE_MS;
+    host.tick();
+    await flush();
+    assert.deepEqual(calls.map((c) => c.args.includes('--list')), [true, true, true, true, false]);
+    host.stop();
+  });
+
   it('starts at most one reap pass per Leader while a slow one is still running', () => {
     const dir = scratch();
     writeJob(dir, 'done-1', 'verified', 'terminal-1');

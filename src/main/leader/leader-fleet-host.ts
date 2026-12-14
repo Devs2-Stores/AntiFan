@@ -329,6 +329,8 @@ interface Child { proc: ChildProcess; startedAt: number; }
 export interface LeaderFleetHostOptions {
   /** Override the registry (tests); defaults to the app's singleton. */
   leaders?: () => string[];
+  /** Missing from the Manager means no terminal identity for close-worker. Never prune from this cache. */
+  hasLeaderSession?: (leader: string) => boolean;
   jobsRoot?: () => string;
   configDir?: () => string;
   runsDir?: () => string;
@@ -571,10 +573,19 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     });
   };
 
+  const hasReapScope = (leader: string): boolean => {
+    if (options.hasLeaderSession?.(leader) !== false) return true;
+    // A registry mark can outlive the pane. Its workers remain gated, but a returning
+    // session must earn a fresh grace period, not inherit a pending close.
+    reapRoot.delete(leader);
+    emptyReapState.delete(leader);
+    return false;
+  };
+
   const autoRelease = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
     // `reap` can sit on a bridge call for minutes; without this guard every 60 s tick started another one
     // (main 19568, 03/12/2026: five `leader-job.mjs reap` for terminal-1232, one per minute, all alive).
-    if (releasing.has(leader)) return;
+    if (releasing.has(leader) || !hasReapScope(leader)) return;
     // The departed-Leader sweep can name a dozen Leaders at once; each pass is a ~140 MB child, so the
     // rest wait for a later tick rather than starting together.
     if (releasing.size >= MAX_CONCURRENT_REAPS) return;
@@ -607,6 +618,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       if (now() - prevEmpty.at < backoffMs) return;
     }
     const out = await runOnce(reap, ['reap', '--list', '--leader', leader, ...baseArgs()], leader);
+    if (!hasReapScope(leader)) return;
     const validReceipt = hasReapReceipt(out);
     const wanted = releasableCandidates(parseReapPlan(out), leaderJobsDone);
     const matured = maturedCandidates(root, wanted, now(), graceMs);
@@ -626,7 +638,9 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     // calling `close-worker.mjs` from here would skip the project half and the ledger write.
     const receipt = await runOnce(reap, ['reap', '--leader', leader, ...baseArgs()], leader);
     const exit = reapExitOf(receipt);
-    log(`released ${matured.join(', ')} (idle, every job that ran there is done, grace ${Math.round(graceMs / 1000)}s)${exit === 0 || exit === null ? '' : ` — close exited ${exit}, the plan is retried next tick`}`);
+    if (exit === null) return; // The second plan may have deferred every candidate.
+    if (exit !== 0) log(`close exited ${exit} for ${leader}, the plan is retried next tick`);
+    else log(`released ${matured.join(', ')} (grace ${Math.round(graceMs / 1000)}s)`);
   };
 
   const reapRootFor = (leader: string): Map<string, number> => {
@@ -710,9 +724,8 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       hasPendingReapCandidates ||
       hasOpenJobs;
     if (!keepWorkers()) {
-      // A Leader pane that is gone keeps its workers (the registry row is kept on purpose), and nothing
-      // else would ever close those panes: `watchableLeaders` needs a live pane. Reap them too — `reap`
-      // still refuses a Leader terminal, an unregistered pane and any round that is still open.
+      // A missing OMP run alone does not mean the terminal closed. Keep the departed
+      // sweep, but only the Manager can tell us whether the caller still has a pane.
       const departed = new Set<string>();
       for (const job of jobs) {
         if (job.leader && !leaderSet.has(job.leader) && paneStateOf(job.leader) === 'absent') departed.add(job.leader);

@@ -180,6 +180,38 @@ describe("reap plan", () => {
     assert.equal(r.last.closed, undefined);
   });
 
+  test("reap defers a stale Leader's workers in both discovery and execution without claiming a close", () => {
+    // An accidental handoff to close-worker would fail its scope check before any MCP call.
+    const w = world({ ANTIFAN_TERMINAL_SESSION_ID: "" });
+    const file = path.join(w.config, "leader-terminals.json");
+    const saved = JSON.stringify({ leaders: ["terminal-1"], workers: { "terminal-8": { leaderId: "terminal-1" } } });
+    fs.writeFileSync(file, saved);
+    fs.writeFileSync(path.join(w.config, "terminal-sessions.json"), JSON.stringify({ sessions: [{ id: "terminal-2" }] }));
+    for (const extra of [["--list"], []]) {
+      const r = cli(w, ["reap", "--leader", "terminal-1", "--config-dir", w.config, ...extra]);
+      assert.equal(r.code, 0, r.stderr);
+      assert.deepEqual(r.last.candidates, []);
+      assert.equal(r.last.closed, undefined);
+      assert.deepEqual(r.last.kept.map((row) => row.terminal), ["terminal-8"]);
+      assert.match(r.last.kept[0].why, /Leader.*session/i);
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), saved);
+  });
+
+  test("a saved Leader without an OMP run still gets a plan, and a live worker stays protected", () => {
+    const w = world();
+    fs.writeFileSync(path.join(w.config, "leader-terminals.json"), JSON.stringify(registry));
+    const sessions = path.join(w.config, "terminal-sessions.json");
+    writeRun(w, "terminal-7", { state: "running", pid: process.pid });
+    for (const snapshot of [{ sessions: [{ id: "terminal-1" }] }, [{ id: "terminal-1" }], { invalid: true }]) {
+      fs.writeFileSync(sessions, JSON.stringify(snapshot));
+      const r = cli(w, ["reap", "--list", "--config-dir", w.config]);
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(r.last.candidates.some((c) => c.terminal === "terminal-8"));
+      assert.ok(r.last.kept.some((c) => c.terminal === "terminal-7" && c.why.includes("running")));
+    }
+  });
+
   test("a live idle worker is a candidate only when every job that ran on it is done", () => {
     const reg = {
       leaders: ["terminal-1"],
