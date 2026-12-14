@@ -367,15 +367,7 @@ export function normalizeInboxEvent(ev, ctx = {}) {
   };
 }
 
-/** Read all valid JSONL records from `<leaderDir>/inbox.jsonl` (missing or damaged lines skipped). */
-export function readInbox(inboxFile) {
-  let text;
-  try {
-    text = fs.readFileSync(inboxFile, "utf8");
-  } catch {
-    return [];
-  }
-  const out = [];
+function parseInboxLines(text, out) {
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
@@ -388,13 +380,78 @@ export function readInbox(inboxFile) {
   return out;
 }
 
+/** One-shot callers own the result and can sort it in place. */
+export function readInbox(inboxFile) {
+  try {
+    return parseInboxLines(fs.readFileSync(inboxFile, "utf8"), []);
+  } catch {
+    return [];
+  }
+}
+
+/** One watcher, one append-only inbox. The returned rows are borrowed, not a mutable CLI result. */
+export function inboxReader() {
+  let previous;
+  let rows = [];
+  let committedBytes = 0;
+  let committedRows = 0;
+  let boundary;
+  const sameFile = (file, st) => previous && previous.file === file && previous.stat.dev === st.dev &&
+    previous.stat.ino === st.ino && previous.stat.birthtimeNs === st.birthtimeNs;
+
+  return (file) => {
+    let fd;
+    try {
+      const info = fs.statSync(file, { bigint: true });
+      if (sameFile(file, info) && info.size === previous.stat.size &&
+          info.mtimeNs === previous.stat.mtimeNs && info.ctimeNs === previous.stat.ctimeNs) return rows;
+
+      fd = fs.openSync(file, "r");
+      const stat = fs.fstatSync(fd, { bigint: true });
+      let start = 0;
+      // A truncate + refill can grow the same inode between two polls. Check the
+      // seam before trusting the old prefix. Never retain the whole read buffer.
+      if (sameFile(file, stat) && stat.size > previous.stat.size && committedBytes) {
+        const probe = Buffer.allocUnsafe(boundary.length);
+        if (fs.readSync(fd, probe, 0, probe.length, committedBytes - probe.length) === probe.length &&
+            probe.equals(boundary)) start = committedBytes;
+      }
+      const bytes = Buffer.allocUnsafe(Number(stat.size) - start);
+      if (fs.readSync(fd, bytes, 0, bytes.length, start) !== bytes.length) {
+        previous = undefined;
+        return readInbox(file);
+      }
+      if (start) rows.length = committedRows;
+      else rows = [];
+      // The CLI accepts a complete final object even without LF. Revisit that
+      // provisional line on growth, including a partially written UTF-8 codepoint.
+      const cut = bytes.lastIndexOf(0x0a) + 1;
+      if (cut) {
+        parseInboxLines(bytes.toString("utf8", 0, cut), rows);
+        boundary = Buffer.from(bytes.subarray(Math.max(0, cut - 64), cut));
+      }
+      committedBytes = start + cut;
+      committedRows = rows.length;
+      if (cut < bytes.length) parseInboxLines(bytes.toString("utf8", cut), rows);
+      previous = { file, stat };
+      return rows;
+    } catch (err) {
+      previous = undefined;
+      rows = [];
+      return err.code === "ENOENT" ? rows : readInbox(file);
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  };
+}
+
 /**
  * Append normalized fleet events to `<leaderDir>/inbox.jsonl` with monotonic `seq` and `key` dedupe.
  * Returns the newly appended records (each with its assigned `seq`).
  */
 export function appendInboxEvents(inboxFile, rawEvents, ctx = {}) {
   if (!inboxFile || !Array.isArray(rawEvents) || !rawEvents.length) return [];
-  const existing = readInbox(inboxFile);
+  const existing = (ctx.readInbox ?? readInbox)(inboxFile);
   let lastSeq = 0;
   const seenKeys = new Set();
   for (const rec of existing) {
@@ -789,14 +846,9 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
     return { error: `${opts.leader} is not a marked Leader terminal and drives no worker (pass --leader <terminalId> or run from the Leader's own terminal)` };
   }
   const led = ledger ?? loadLedger(opts.eventsFile);
-  let jobIndex = opts.jobIndex ?? null;
-  if (!jobIndex && opts.jobsRoot) {
-    try {
-      const cache = jobsCache(opts.jobsRoot);
-      cache.refresh();
-      jobIndex = jobIndexOf(cache.of(opts.leader));
-    } catch {}
-  }
+  // The long-running serve already maintains its own index and checks questions separately.
+  const leaderJobs = opts.leaderJobs ?? (opts.serve && opts.jobIndex ? [] : jobsCache(opts.jobsRoot).snapshot(opts.leader).owned);
+  const jobIndex = opts.jobIndex ?? jobIndexOf(leaderJobs);
   const rows = workers.map((w) => {
     try {
       return inspectWorker(w, readRunFile(opts.runsDir, w.terminal), {
@@ -836,7 +888,7 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
   });
   const all = computeEvents(rows, led);
   if (!opts.serve && typeof opts.jobsRoot === "string" && opts.jobsRoot.length > 0) {
-    for (const q of scanPendingQuestions(opts.jobsRoot, opts.leader)) {
+    for (const q of collectPendingQuestions(leaderJobs.filter(({ job }) => job.state !== "closed"))) {
       all.push({
         key: questionKey(q),
         kind: "question",
@@ -859,9 +911,12 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
 /** Scan until something unreported happens; returns { code, rows, events, timedOut, note }. */
 export async function watchFleet(opts) {
   const deadline = opts.timeoutMin == null ? Infinity : Date.now() + opts.timeoutMin * 60_000;
+  const jobs = jobsCache(opts.jobsRoot);
   for (;;) {
     const now = Date.now();
-    const scan = scanFleet(opts, now);
+    const { owned } = jobs.snapshot(opts.leader);
+    const jobIndex = opts.jobIndex ?? jobIndexOf(owned);
+    const scan = scanFleet({ ...opts, leaderJobs: owned, jobIndex }, now);
     if (scan.error) return { code: 2, error: scan.error, rows: [], events: [] };
     if (scan.events.length) {
       // While a --serve owns the ledger a one-shot call only looks: recording would take the events the serve still owes.
@@ -869,14 +924,6 @@ export async function watchFleet(opts) {
       if (!opts.peek && !servedBy) {
         appendEvents(opts.eventsFile, scan.events, now);
         const inboxFile = opts.inboxFile || inboxFileOf(opts.eventsFile, opts.leader);
-        let jobIndex = new Map();
-        if (typeof opts.jobsRoot === "string" && opts.jobsRoot.length > 0) {
-          try {
-            const c = jobsCache(opts.jobsRoot);
-            c.refresh();
-            jobIndex = jobIndexOf(c.of(opts.leader));
-          } catch {}
-        }
         const withStatus = new Set(scan.events.filter((e) => e.kind === "report" && e.status).map((e) => e.terminal));
         const inboxInput = scan.events.map((e) =>
           e.kind === "worker-idle" && withStatus.has(e.terminal) ? { ...e, wake: false } : e,
@@ -1105,32 +1152,7 @@ const questionDetail = (q) => {
   return `${q.id}: "${oneLine(q.text, 140)}"${opts}`;
 };
 
-/** Read unanswered mid-round questions across open jobs of `leader` under `jobsRoot` (fail-open on missing dir). */
-function scanPendingQuestions(jobsRoot, leader) {
-  let names;
-  try {
-    names = fs.readdirSync(jobsRoot);
-  } catch {
-    return [];
-  }
-  const openJobs = [];
-  for (const name of names) {
-    const dir = path.join(jobsRoot, name);
-    let job;
-    try {
-      job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
-    } catch {
-      continue;
-    }
-    if (!job || job.schema !== JOB_SCHEMA) continue;
-    if (leader && job.leader?.terminal !== leader) continue;
-    if (job.state === "closed") continue;
-    openJobs.push({ dir, job });
-  }
-  return collectPendingQuestions(openJobs);
-}
-
-/** job.json of every job dir under jobsRoot, re-read only when its mtime or size changed. */
+/** Per-watcher cache. An atomic replacement can preserve both size and mtime. */
 export function jobsCache(jobsRoot) {
   const cache = new Map();
   return {
@@ -1148,16 +1170,18 @@ export function jobsCache(jobsRoot) {
         let st;
         let text;
         try {
-          st = fs.statSync(file);
+          st = fs.statSync(file, { throwIfNoEntry: false });
+          if (!st) continue;
         } catch {
           continue;
         }
         seen.add(file);
         const hit = cache.get(file);
-        if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) continue;
+        if (hit && hit.ino === st.ino && hit.ctimeMs === st.ctimeMs && hit.mtimeMs === st.mtimeMs && hit.size === st.size) continue;
         try {
           text = fs.readFileSync(file, "utf8");
         } catch {
+          cache.delete(file);
           continue; // busy now: the next refresh reads it
         }
         let job = null;
@@ -1167,12 +1191,32 @@ export function jobsCache(jobsRoot) {
         } catch {
           // a damaged job file is skipped until it changes
         }
-        cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, dir: path.dirname(file).replace(/\\/g, "/"), job });
+        const { ino, ctimeMs, mtimeMs, size } = st;
+        const entry = job && { dir: path.dirname(file).replace(/\\/g, "/"), job };
+        cache.set(file, { ino, ctimeMs, mtimeMs, size, entry });
       }
-      for (const k of [...cache.keys()]) if (!seen.has(k)) cache.delete(k);
+      for (const k of cache.keys()) if (!seen.has(k)) cache.delete(k);
     },
     of(leader) {
-      return [...cache.values()].filter((e) => e.job && e.job.leader?.terminal === leader).map((e) => ({ dir: e.dir, job: e.job }));
+      const owned = [];
+      for (const { entry } of cache.values()) {
+        if (entry && entry.job.leader?.terminal === leader) owned.push(entry);
+      }
+      return owned;
+    },
+    // Wake filters need foreign jobs to reject misdirected events. Fleet work only uses owned jobs.
+    snapshot(leader) {
+      if (typeof jobsRoot !== "string" || !jobsRoot) return { all: [], owned: [] };
+      try {
+        this.refresh();
+      } catch {
+        return { all: [], owned: [] };
+      }
+      const all = [];
+      for (const { entry } of cache.values()) if (entry) all.push(entry);
+      // A directory added between ticks need not sort after the ones already cached.
+      all.sort((a, b) => (a.dir < b.dir ? -1 : a.dir > b.dir ? 1 : 0));
+      return { all, owned: leader ? all.filter(({ job }) => job.leader?.terminal === leader) : all };
     },
   };
 }
@@ -1299,6 +1343,7 @@ export function createServe(opts, io = {}) {
   const confirmMs = opts.staleConfirmMin * 60_000;
   const overlapMs = opts.overlapSec * 1000;
   const follower = ledgerFollower(opts.eventsFile);
+  const readMailbox = inboxReader();
   const ledger = follower.ledger;
   const jobs = jobsCache(opts.jobsRoot);
   const lockRec = { pid: process.pid, token: randomUUID(), leader: opts.leader, eventsFile: opts.eventsFile, startedAt: null, beatAt: null };
@@ -1701,7 +1746,7 @@ export function createServe(opts, io = {}) {
         report: p.ev.report ?? p.entry?.report ?? null,
         detail: p.entry?.detail ?? p.ev.why ?? null,
       }));
-      appendInboxEvents(inboxFile, inboxBatch, { leader: opts.leader, now: t, jobIndex: st.jobIndex });
+      appendInboxEvents(inboxFile, inboxBatch, { leader: opts.leader, now: t, jobIndex: st.jobIndex, readInbox: readMailbox });
     } catch (e) {
       log(t, `inbox append failed (${e?.code ?? e?.message}): wake line still emitted`);
     }
@@ -1883,9 +1928,10 @@ export async function watchTable(opts, io = {}) {
   const write = io.write ?? ((s) => process.stdout.write(s));
   const clear = io.clear ?? Boolean(process.stdout.isTTY);
   const deadline = opts.timeoutMin == null ? Infinity : Date.now() + opts.timeoutMin * 60_000;
+  const jobs = jobsCache(opts.jobsRoot);
   for (;;) {
     const t = Date.now();
-    const scan = scanFleet(opts, t);
+    const scan = scanFleet({ ...opts, leaderJobs: jobs.snapshot(opts.leader).owned }, t);
     const result = scan.error ? { code: 2, error: scan.error, rows: [], events: [] } : { code: 0, rows: scan.rows, events: scan.events };
     const holder = liveServeHolder(serveLockFileOf(opts.eventsFile), t);
     const footer = `${isoOf(t)}  refresh ${opts.intervalSec}s  ${holder ? `--serve pid ${holder.pid} owns the ledger` : "no --serve running"}  (read-only; Ctrl+C stops)`;

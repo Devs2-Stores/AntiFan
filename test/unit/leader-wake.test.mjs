@@ -14,6 +14,8 @@ import {
   appendInboxEvents,
   createServe,
   inboxFileOf,
+  inboxReader,
+  jobsCache,
   readInbox,
   watchFleet,
 } from "../../scripts/leader/fleet-watch.mjs";
@@ -127,6 +129,42 @@ function makeWorld() {
 }
 
 describe("fleet-watch mailbox (inbox.jsonl)", () => {
+  test("follows UTF-8 appends, a partial line, in-place rewrites and atomic replacement without replaying old rows", () => {
+    const { inboxFile: file } = makeWorld();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const read = inboxReader();
+    assert.deepEqual(read(file), []);
+    const line = (seq, key) => JSON.stringify({ seq, key, kind: "settled" });
+    const keys = () => read(file).map((event) => event.key);
+    fs.writeFileSync(file, `${line(1, "first")}\r\nbroken\n`);
+    const first = read(file)[0];
+    const bytes = Buffer.from(line(2, "cần duyệt"));
+    const split = bytes.indexOf("ệ") + 1;
+    fs.appendFileSync(file, bytes.subarray(0, split));
+    assert.deepEqual(keys(), ["first"]);
+    fs.appendFileSync(file, bytes.subarray(split));
+    assert.deepEqual(keys(), ["first", "cần duyệt"]);
+    fs.appendFileSync(file, `\n${line(2, "race")}\n`);
+    assert.deepEqual(keys(), ["first", "cần duyệt", "race"]);
+    assert.equal(read(file)[0], first, "a complete row is not reparsed on append");
+
+    fs.writeFileSync(file, `${line(3, "regrown".repeat(30))}\n`);
+    assert.deepEqual(keys(), ["regrown".repeat(30)]);
+    fs.writeFileSync(file, `${line(4, "short")}\n`);
+    assert.deepEqual(keys(), ["short"]);
+    const stamp = new Date("2025-05-01T12:00:00Z");
+    fs.utimesSync(file, stamp, stamp);
+    assert.deepEqual(keys(), ["short"]);
+    fs.writeFileSync(`${file}.new`, `${line(5, "other")}\n`);
+    fs.utimesSync(`${file}.new`, stamp, stamp);
+    fs.renameSync(`${file}.new`, file);
+    assert.deepEqual(keys(), ["other"]);
+    fs.unlinkSync(file);
+    assert.deepEqual(keys(), []);
+    fs.writeFileSync(file, line(6, "back"));
+    assert.deepEqual(keys(), ["back"]);
+  });
+
   test("appendInboxEvents assigns monotonic seq, dedupes by key, and recovers from a partial trailing line", () => {
     const w = makeWorld();
     fs.mkdirSync(path.dirname(w.inboxFile), { recursive: true });
@@ -604,6 +642,76 @@ describe("leader-wake: wake-once, non-wake filtering, pane readiness, coalescing
 });
 
 describe("leader-wake --watch and CLI", () => {
+  test("watch delivers a duplicate-seq race tail appended during MCP before exiting", async () => {
+    const w = makeWorld();
+    w.appendInbox([{ key: "first", kind: "settled" }]);
+    const deliveries = [];
+    const result = await watchLeaderWake(w.opts({ throttleSec: 0 }), {
+      installSignals: false,
+      out: () => {},
+      pidOf: () => true,
+      writeMessage: async (_payload, { events }) => {
+        deliveries.push(events.map((e) => e.key));
+        if (deliveries.length === 1) {
+          fs.appendFileSync(w.inboxFile, '{"seq":1,"key":"late","kind":"settled","wake":true}\n');
+        }
+        return { written: true };
+      },
+      waitNext: async (_ms, { ticks }) => assert.equal(ticks, 1),
+    });
+    assert.deepEqual(deliveries, [["first"], ["late"]]);
+    assert.equal(result.reason, "no-open-jobs");
+    assert.equal(readCursor(w.cursorFile).wokenSeq, 1);
+  });
+
+  test("an atomic replacement can close a job without changing its size or modification time", () => {
+    const w = makeWorld();
+    const file = path.join(w.writeJob("swap", { state: "active" }), "job.json");
+    const stamp = new Date("2025-05-01T12:00:00Z");
+    fs.utimesSync(file, stamp, stamp);
+    const cache = jobsCache(w.jobsRoot);
+    cache.refresh();
+    assert.equal(cache.of(LEADER)[0].job.state, "active");
+
+    const replacement = fs.readFileSync(file, "utf8").replace('"active"', '"closed"');
+    fs.writeFileSync(`${file}.new`, replacement);
+    fs.utimesSync(`${file}.new`, stamp, stamp);
+    fs.renameSync(`${file}.new`, file);
+    cache.refresh();
+    assert.equal(cache.of(LEADER)[0].job.state, "closed");
+  });
+
+  test("watch sees new questions on unchanged jobs and rechecks closures during delivery", async () => {
+    const w = makeWorld();
+    const dir = w.writeJob("active-job");
+    w.writeJob("other-job", { leader: "terminal-other" });
+    w.appendInbox([{ key: "foreign", kind: "settled", job: "other-job" }]);
+    const delivered = [];
+    const result = await watchLeaderWake(w.opts({ inboxOnly: false, throttleSec: 0 }), {
+      installSignals: false,
+      out: () => {},
+      pidOf: () => true,
+      waitNext: async (_delay, { ticks, res }) => {
+        assert.equal(ticks, 1, "the watcher should exit as soon as the last owned job closes");
+        assert.equal(res.action, "noop");
+        fs.mkdirSync(path.join(dir, "questions"));
+        fs.writeFileSync(path.join(dir, "questions", "q-1.json"), JSON.stringify({ round: 1, text: "Continue?", askedAt: w.t0 }));
+      },
+      writeMessage: async (_payload, { events }) => {
+        delivered.push(...events.map((ev) => [ev.job, ev.questionId]));
+        w.writeJob("active-job", { state: "closed" });
+        w.appendInbox([{ key: "late", kind: "settled", job: "active-job" }]);
+        return { written: true };
+      },
+    });
+    assert.deepEqual(delivered, [["active-job", "q-1"]]);
+    assert.equal(result.reason, "no-open-jobs");
+    assert.equal(result.ticks, 2);
+    const state = JSON.parse(fs.readFileSync(wakeStateFileOf(w.inboxFile), "utf8"));
+    assert.equal(state.pendingWake, 0);
+    assert.equal(state.openJobs, 0);
+  });
+
   test("--watch stays alive while open jobs exist, delivers wake once idle, and exits cleanly when all jobs close", async () => {
     const w = makeWorld();
     const jobDir = w.writeJob("261202-watch-1", { state: "dispatched", worker: "terminal-10" });

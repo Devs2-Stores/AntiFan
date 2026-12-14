@@ -34,6 +34,7 @@ import {
   appendInboxEvents,
   defaultDirs,
   inboxFileOf,
+  inboxReader,
   jobIndexOf,
   jobsCache,
   ledgerFileOf,
@@ -51,7 +52,6 @@ export const DEFAULT_THROTTLE_SEC = 60;
 export const DEFAULT_POLL_MS = 2_000;
 export const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 
-const JOB_SCHEMA = "leader-job/1";
 const TERMINAL_ID = /^[A-Za-z0-9._-]+$/;
 const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const SUMMARY_BUDGET_CHARS = 320;
@@ -143,7 +143,8 @@ export function readCursor(cursorFile) {
     const wokenSeq = nonNegInt(parsed.wokenSeq, readSeq);
     const lastWakeAt = typeof parsed.lastWakeAt === "number" && Number.isFinite(parsed.lastWakeAt) && parsed.lastWakeAt >= 0 ? parsed.lastWakeAt : 0;
     const updatedAt = typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && parsed.updatedAt >= 0 ? parsed.updatedAt : 0;
-    return { schema: CURSOR_SCHEMA, readSeq, wokenSeq, lastWakeAt, updatedAt };
+    const wokenKeys = Array.isArray(parsed.wokenKeys) ? parsed.wokenKeys.filter((key) => typeof key === "string" && key) : [];
+    return { schema: CURSOR_SCHEMA, readSeq, wokenSeq, lastWakeAt, updatedAt, ...(wokenKeys.length ? { wokenKeys } : {}) };
   } catch {
     return emptyCursor();
   }
@@ -157,6 +158,7 @@ export function writeCursorAtomic(cursorFile, cursor) {
     schema: CURSOR_SCHEMA,
     readSeq: nonNegInt(cursor.readSeq, 0),
     wokenSeq: nonNegInt(cursor.wokenSeq, 0),
+    ...(cursor.wokenKeys?.length ? { wokenKeys: cursor.wokenKeys } : {}),
     lastWakeAt: typeof cursor.lastWakeAt === "number" && Number.isFinite(cursor.lastWakeAt) ? cursor.lastWakeAt : 0,
     updatedAt: typeof cursor.updatedAt === "number" && Number.isFinite(cursor.updatedAt) ? cursor.updatedAt : Date.now(),
   };
@@ -385,52 +387,51 @@ export function formatWakeMessage(events, { leader = null, scriptPath = SCRIPT_P
 
 /** List open (state !== "closed") leader-job/1 jobs under `jobsRoot` owned by `leader`. */
 export function listOpenJobs(jobsRoot, leader = null) {
-  if (typeof jobsRoot !== "string" || !jobsRoot.length) return [];
-  let names;
-  try {
-    names = fs.readdirSync(jobsRoot).sort();
-  } catch {
-    return [];
-  }
+  return openJobsOf(jobsCache(jobsRoot).snapshot(leader).owned);
+}
+
+function openJobsOf(jobs) {
   const open = [];
-  for (const name of names) {
-    const dir = path.join(jobsRoot, name);
-    let job;
-    try {
-      job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
-    } catch {
-      continue;
-    }
-    if (!job || job.schema !== JOB_SCHEMA || !Array.isArray(job.rounds)) continue;
-    if (leader && job.leader?.terminal !== leader) continue;
+  for (const { dir, job } of jobs) {
+    if (!Array.isArray(job.rounds)) continue;
     const state = typeof job.state === "string" ? job.state : "open";
     if (state === "closed") continue;
-    open.push({ job: job.job ?? name, dir: fwd(dir), state });
+    open.push({ job: job.job ?? path.basename(dir), dir, state });
   }
   return open;
 }
 
-function loadJobIndex(jobsRoot, leader) {
-  if (typeof jobsRoot !== "string" || !jobsRoot.length) return new Map();
-  try {
-    const c = jobsCache(jobsRoot);
-    c.refresh();
-    return jobIndexOf(c.of(leader));
-  } catch {
-    return new Map();
+// Use the same eligibility rule before delivery and after a potentially slow MCP call.
+function pendingInbox(events, cursor, jobs, leader) {
+  const floor = Math.max(cursor.readSeq, cursor.wokenSeq);
+  const pending = [];
+  let byName;
+  for (const event of events) {
+    if (!Number.isInteger(event.seq) || event.seq < floor || event.seq <= cursor.readSeq) continue;
+    // Concurrent appends can share a sequence. Old cursors without keys still cover the entire floor.
+    if (event.seq === floor && (!event.key || !cursor.wokenKeys || cursor.wokenKeys.includes(event.key))) continue;
+    if (event.job) {
+      byName ??= new Map(jobs.map(({ job, dir }) => [job.job ?? path.basename(dir), job]));
+      const job = byName.get(event.job);
+      if (job && (job.state === "closed" || (leader && job.leader?.terminal !== leader))) continue;
+    }
+    pending.push(event);
   }
+  return pending;
 }
 
 /**
  * Sync unreported fleet-watch events into `<leaderDir>/inbox.jsonl` unless a live `--serve` owns the ledger.
  * In `dryRun`/`peek` mode, returns preview events without writing to ledger or inbox.
  */
-export function syncFleetToInbox(opts, deps = {}, now = Date.now()) {
+export function syncFleetToInbox(opts, deps = {}, now = Date.now(), leaderJobs) {
   if (opts.inboxOnly) return { scanned: false, reason: "inbox-only", previewEvents: [] };
   const servedBy = liveServeHolder(serveLockFileOf(opts.eventsFile), now);
   if (servedBy) return { scanned: false, reason: "serve-owns-ledger", servePid: servedBy.pid, previewEvents: [] };
 
   const runScan = deps.scanFleetImpl ?? scanFleet;
+  leaderJobs ??= jobsCache(opts.jobsRoot).snapshot(opts.leader).owned;
+  const jobIndex = jobIndexOf(leaderJobs);
   const scan = runScan(
     {
       leader: opts.leader,
@@ -439,6 +440,8 @@ export function syncFleetToInbox(opts, deps = {}, now = Date.now()) {
       sessionsDir: opts.sessionsDir,
       eventsFile: opts.eventsFile,
       jobsRoot: opts.jobsRoot,
+      leaderJobs,
+      jobIndex,
       staleMin: opts.staleMin ?? 90,
       graceSec: opts.graceSec ?? 180,
       reports: new Map(),
@@ -450,12 +453,11 @@ export function syncFleetToInbox(opts, deps = {}, now = Date.now()) {
   if (scan.error) return { scanned: false, reason: "scan-error", error: scan.error, previewEvents: [] };
   if (!scan.events.length) return { scanned: true, appended: 0, previewEvents: [] };
 
-  const jobIndex = loadJobIndex(opts.jobsRoot, opts.leader);
   const withStatus = new Set(scan.events.filter((e) => e.kind === "report" && e.status).map((e) => e.terminal));
   const inboxInput = scan.events.map((e) => (e.kind === "worker-idle" && withStatus.has(e.terminal) ? { ...e, wake: false } : e));
 
   if (opts.peek || opts.dryRun) {
-    const existing = readInbox(opts.inboxFile);
+    const existing = (deps.readInbox ?? readInbox)(opts.inboxFile);
     let lastSeq = existing.reduce((m, r) => (Number.isInteger(r.seq) && r.seq > m ? r.seq : m), 0);
     const seenKeys = new Set(existing.map((r) => r.key).filter(Boolean));
     const previewEvents = [];
@@ -471,7 +473,7 @@ export function syncFleetToInbox(opts, deps = {}, now = Date.now()) {
   }
 
   appendEvents(opts.eventsFile, scan.events, now);
-  const appended = appendInboxEvents(opts.inboxFile, inboxInput, { leader: opts.leader, now, jobIndex });
+  const appended = appendInboxEvents(opts.inboxFile, inboxInput, { leader: opts.leader, now, jobIndex, readInbox: deps.readInbox });
   return { scanned: true, appended: appended.length, previewEvents: [] };
 }
 
@@ -490,18 +492,19 @@ async function sendWakeViaMcp(payload, deps = {}) {
 /**
  * Execute one wake evaluation cycle:
  * 1. Sync fleet events into inbox (unless `--inbox-only` or `--serve` owns the ledger).
- * 2. Collect unwoken wake events (`seq > max(readSeq, wokenSeq)` && `isWakeEvent`).
+ * 2. Collect unwoken events, including new keys sharing the last delivered sequence.
  * 3. Enforce throttle (`throttleSec`, default 60 s) and Leader pane idle check (`inspectLeaderPane`).
  * 4. Coalesce into one short `terminal.write { sessionId, message }` call and advance `wokenSeq` + `lastWakeAt`.
  */
 export async function runWakeOnce(opts, deps = {}) {
   const now = typeof deps.now === "function" ? deps.now() : Date.now();
-  const sync = syncFleetToInbox(opts, deps, now);
-  const diskEvents = readInbox(opts.inboxFile);
+  const jobs = (deps.jobCache ?? jobsCache(opts.jobsRoot)).snapshot(opts.leader);
+  const sync = syncFleetToInbox(opts, deps, now, jobs.owned);
+  const diskEvents = (deps.readInbox ?? readInbox)(opts.inboxFile);
   const allEvents = sync.previewEvents.length ? [...diskEvents, ...sync.previewEvents] : diskEvents;
   const cursor = readCursor(opts.cursorFile);
   const wakeFloor = Math.max(cursor.readSeq, cursor.wokenSeq);
-  const pendingAll = allEvents.filter((e) => Number.isInteger(e.seq) && e.seq > wakeFloor).sort((a, b) => a.seq - b.seq);
+  const pendingAll = pendingInbox(allEvents, cursor, jobs.all, opts.leader).sort((a, b) => a.seq - b.seq);
   const pendingWake = pendingAll.filter((e) => isWakeEvent(e));
   const skippedNotes = pendingAll.filter((e) => !isWakeEvent(e));
 
@@ -615,9 +618,14 @@ export async function runWakeOnce(opts, deps = {}) {
     };
   }
 
+  const latest = readCursor(opts.cursorFile);
+  const wokenSeq = Math.max(latest.wokenSeq, maxSeq);
+  const keys = new Set(latest.wokenSeq === wokenSeq ? latest.wokenKeys : undefined);
+  for (const event of pendingWake) if (event.seq === wokenSeq && event.key) keys.add(event.key);
   const nextCursor = writeCursorAtomic(opts.cursorFile, {
-    readSeq: cursor.readSeq,
-    wokenSeq: Math.max(cursor.wokenSeq, maxSeq),
+    readSeq: Math.max(cursor.readSeq, latest.readSeq),
+    wokenSeq,
+    wokenKeys: [...keys],
     lastWakeAt: now,
     updatedAt: now,
   });
@@ -741,7 +749,8 @@ function nextWakeWatchTick(dirs, fallbackMs) {
 export async function watchLeaderWake(opts, deps = {}) {
   const now = typeof deps.now === "function" ? deps.now : () => Date.now();
   const out = deps.out ?? ((line) => process.stdout.write(`${line}\n`));
-  const openJobsFn = deps.listOpenJobs ?? listOpenJobs;
+  const jobCache = jobsCache(opts.jobsRoot);
+  const watchDeps = { ...deps, jobCache, readInbox: inboxReader() };
   const startAt = now();
   const deadline = opts.timeoutMin == null ? Infinity : startAt + opts.timeoutMin * 60_000;
   let ticks = 0;
@@ -783,7 +792,7 @@ export async function watchLeaderWake(opts, deps = {}) {
   try {
     for (;;) {
       ticks += 1;
-      const res = await runWakeOnce(opts, deps);
+      const res = await runWakeOnce(opts, watchDeps);
       const t = now();
       if (res.action === "woke") {
         wakes += 1;
@@ -799,10 +808,12 @@ export async function watchLeaderWake(opts, deps = {}) {
         errorStreak = 0;
       }
 
-      const openJobs = openJobsFn(opts.jobsRoot, opts.leader);
+      // Delivery can await MCP. Recheck jobs and the inbox before deciding to stop.
+      const jobs = jobCache.snapshot(opts.leader);
+      const openJobs = deps.listOpenJobs ? deps.listOpenJobs(opts.jobsRoot, opts.leader) : openJobsOf(jobs.owned);
       const cur = readCursor(opts.cursorFile);
-      const wakeFloor = Math.max(cur.readSeq, cur.wokenSeq);
-      const remainingWake = readInbox(opts.inboxFile).filter((e) => Number.isInteger(e.seq) && e.seq > wakeFloor && isWakeEvent(e));
+      const diskEvents = watchDeps.readInbox(opts.inboxFile);
+      const remainingWake = pendingInbox(diskEvents, cur, jobs.all, opts.leader).filter(isWakeEvent);
 
       // A busy pane defers the wake; without this record the deferral looked like an empty inbox.
       try {
