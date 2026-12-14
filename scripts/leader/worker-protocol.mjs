@@ -169,11 +169,12 @@ export function emitWorkerDone({
 
   let appended = [];
   if (targetInbox) {
+    const reopenEpoch = round.answer?.at ? `:a${round.answer.at}` : "";
     appended = appendInboxEvents(
       targetInbox,
       [
         {
-          key: `worker_done:${job.job}:r${round.n}:${normOutcome}`,
+          key: `worker_done:${job.job}:r${round.n}:${normOutcome}${reopenEpoch}`,
           kind: "worker_done",
           rawKind: "worker_done",
           wake: true,
@@ -184,6 +185,7 @@ export function emitWorkerDone({
           jobDir: fwd(jobDir),
           round: round.n,
           outcome: normOutcome,
+          ...(round.answer?.at ? { answerAt: round.answer.at } : {}),
           status: lint.status ?? null,
           report: resolvedReport,
           detail: `round ${round.n} ${normOutcome} (STATUS: ${lint.status ?? "?"})`,

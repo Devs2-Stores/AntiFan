@@ -361,6 +361,7 @@ export function normalizeInboxEvent(ev, ctx = {}) {
     ...(questionId ? { questionId } : {}),
     ...(typeof ev.round === "number" ? { round: ev.round } : {}),
     ...(typeof ev.outcome === "string" && ev.outcome ? { outcome: ev.outcome } : {}),
+    ...(typeof ev.answerAt === "number" && Number.isFinite(ev.answerAt) ? { answerAt: ev.answerAt } : {}),
     ...(ev.status ? { status: ev.status } : {}),
     ...(ev.report ? { report: String(ev.report).replace(/\\/g, "/") } : {}),
     ...(detail ? { detail } : {}),

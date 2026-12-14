@@ -7,8 +7,8 @@
 //        [--inbox-file FILE] [--cursor-file FILE] [--events-file FILE]
 //        [--config-dir DIR] [--runs-dir DIR] [--sessions-dir DIR] [--jobs-root DIR]
 //
-//   node scripts/leader/leader-wake.mjs inbox [--leader <terminalId>] [--peek] [--json] [--wake-only]
-//        [--inbox-file FILE] [--cursor-file FILE] [--config-dir DIR]
+//   node scripts/leader/leader-wake.mjs inbox [--leader <terminalId>] [--peek] [--json] [--wake-only] [--all]
+//        [--inbox-file FILE] [--cursor-file FILE] [--config-dir DIR] [--jobs-root DIR]
 //
 // Design:
 // - Reads append-only `<leaderDir>/inbox.jsonl` (populated by `fleet-watch.mjs` or synced via `scanFleet` when no
@@ -52,6 +52,7 @@ export const DEFAULT_THROTTLE_SEC = 60;
 export const DEFAULT_POLL_MS = 2_000;
 export const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 
+const JOB_SCHEMA = "leader-job/1";
 const TERMINAL_ID = /^[A-Za-z0-9._-]+$/;
 const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const SUMMARY_BUDGET_CHARS = 320;
@@ -86,8 +87,8 @@ Usage:
        [--inbox-file FILE] [--cursor-file FILE] [--events-file FILE]
        [--config-dir DIR] [--runs-dir DIR] [--sessions-dir DIR] [--jobs-root DIR]
 
-  node scripts/leader/leader-wake.mjs inbox [--leader <terminalId>] [--peek] [--json] [--wake-only]
-       [--inbox-file FILE] [--cursor-file FILE] [--config-dir DIR]
+  node scripts/leader/leader-wake.mjs inbox [--leader <terminalId>] [--peek] [--json] [--wake-only] [--all]
+       [--inbox-file FILE] [--cursor-file FILE] [--config-dir DIR] [--jobs-root DIR]
 
 Options:
   --leader ID         Leader terminal ID (default: env ANTIFAN_TERMINAL_SESSION_ID)
@@ -100,6 +101,7 @@ Options:
   --timeout-min N     Optional maximum runtime in minutes for --watch (exit 3 on timeout)
   --inbox-only        Do not run fleet-watch scanFleet; read existing inbox.jsonl only
   --wake-only         (inbox subcommand) Return wake-class events only
+  --all               (inbox subcommand) Return full audit history including already-processed/closed events
   --json              Emit machine-readable JSON output
   --inbox-file FILE   Override <leaderDir>/inbox.jsonl path
   --cursor-file FILE  Override <leaderDir>/inbox.cursor path
@@ -123,6 +125,18 @@ function nonNegInt(v, fallback = 0) {
   return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : fallback;
 }
 
+function normalizeCursorKeys(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const k of list) {
+    if (typeof k !== "string" || !k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out.length > 500 ? out.slice(-500) : out;
+}
+
 /** Read `<leaderDir>/inbox.cursor` (supports JSON schema or a bare integer seq). Missing/corrupt -> zero cursor. */
 export function readCursor(cursorFile) {
   let raw;
@@ -143,8 +157,17 @@ export function readCursor(cursorFile) {
     const wokenSeq = nonNegInt(parsed.wokenSeq, readSeq);
     const lastWakeAt = typeof parsed.lastWakeAt === "number" && Number.isFinite(parsed.lastWakeAt) && parsed.lastWakeAt >= 0 ? parsed.lastWakeAt : 0;
     const updatedAt = typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && parsed.updatedAt >= 0 ? parsed.updatedAt : 0;
-    const wokenKeys = Array.isArray(parsed.wokenKeys) ? parsed.wokenKeys.filter((key) => typeof key === "string" && key) : [];
-    return { schema: CURSOR_SCHEMA, readSeq, wokenSeq, lastWakeAt, updatedAt, ...(wokenKeys.length ? { wokenKeys } : {}) };
+    const wokenKeys = normalizeCursorKeys(parsed.wokenKeys);
+    const readKeys = normalizeCursorKeys(parsed.readKeys);
+    return {
+      schema: CURSOR_SCHEMA,
+      readSeq,
+      wokenSeq,
+      lastWakeAt,
+      updatedAt,
+      ...(wokenKeys.length ? { wokenKeys } : {}),
+      ...(readKeys.length ? { readKeys } : {}),
+    };
   } catch {
     return emptyCursor();
   }
@@ -154,13 +177,16 @@ export function readCursor(cursorFile) {
 export function writeCursorAtomic(cursorFile, cursor) {
   const dir = path.dirname(cursorFile);
   fs.mkdirSync(dir, { recursive: true });
+  const wokenKeys = normalizeCursorKeys(cursor.wokenKeys);
+  const readKeys = normalizeCursorKeys(cursor.readKeys);
   const payload = {
     schema: CURSOR_SCHEMA,
     readSeq: nonNegInt(cursor.readSeq, 0),
     wokenSeq: nonNegInt(cursor.wokenSeq, 0),
-    ...(cursor.wokenKeys?.length ? { wokenKeys: cursor.wokenKeys } : {}),
     lastWakeAt: typeof cursor.lastWakeAt === "number" && Number.isFinite(cursor.lastWakeAt) ? cursor.lastWakeAt : 0,
     updatedAt: typeof cursor.updatedAt === "number" && Number.isFinite(cursor.updatedAt) ? cursor.updatedAt : Date.now(),
+    ...(wokenKeys.length ? { wokenKeys } : {}),
+    ...(readKeys.length ? { readKeys } : {}),
   };
   const tmp = path.join(dir, `.inbox.cursor.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
   fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
@@ -401,23 +427,263 @@ function openJobsOf(jobs) {
   return open;
 }
 
-// Use the same eligibility rule before delivery and after a potentially slow MCP call.
-function pendingInbox(events, cursor, jobs, leader) {
-  const floor = Math.max(cursor.readSeq, cursor.wokenSeq);
-  const pending = [];
-  let byName;
-  for (const event of events) {
-    if (!Number.isInteger(event.seq) || event.seq < floor || event.seq <= cursor.readSeq) continue;
-    // Concurrent appends can share a sequence. Old cursors without keys still cover the entire floor.
-    if (event.seq === floor && (!event.key || !cursor.wokenKeys || cursor.wokenKeys.includes(event.key))) continue;
-    if (event.job) {
-      byName ??= new Map(jobs.map(({ job, dir }) => [job.job ?? path.basename(dir), job]));
-      const job = byName.get(event.job);
-      if (job && (job.state === "closed" || (leader && job.leader?.terminal !== leader))) continue;
-    }
-    pending.push(event);
+function readJsonQuiet(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
   }
-  return pending;
+}
+
+/** Build an in-memory lookup index of jobs (open & closed), rounds, and `worker_done` epochs for wake/inbox filtering. */
+export function buildWakeFilterContext({ jobsRoot, leader = null, allEvents = [], jobs } = {}) {
+  const byName = new Map();
+  const byDir = new Map();
+  const entries = [];
+  const openByTerminal = new Map();
+  const closedByTerminal = new Set();
+
+  const registerJob = (dirPath, job) => {
+    if (!job || job.schema !== JOB_SCHEMA || !Array.isArray(job.rounds)) return null;
+    const normDir = fwd(dirPath);
+    const entry = { dir: normDir, job };
+    if (job.job) byName.set(job.job, entry);
+    byDir.set(normDir, entry);
+    entries.push(entry);
+    if (!leader || job.leader?.terminal === leader) {
+      const isClosed = (job.state ?? "open") === "closed";
+      for (const r of job.rounds) {
+        const term = r?.worker?.terminal;
+        if (!term) continue;
+        if (isClosed) {
+          closedByTerminal.add(term);
+        } else {
+          if (!openByTerminal.has(term)) openByTerminal.set(term, []);
+          openByTerminal.get(term).push({ entry, round: r });
+        }
+      }
+    }
+    return entry;
+  };
+
+  for (const { dir, job } of jobs ?? jobsCache(jobsRoot).snapshot(leader).all) registerJob(dir, job);
+
+  const doneRounds = new Map();
+  for (const ev of allEvents) {
+    const raw = String(ev?.rawKind ?? ev?.kind ?? "").toLowerCase();
+    if (raw !== "worker_done" && ev?.kind !== "worker_done") continue;
+    if (!ev.job || !Number.isInteger(ev.round)) continue;
+    const k = `${ev.job}:r${ev.round}`;
+    if (!doneRounds.has(k)) doneRounds.set(k, []);
+    doneRounds.get(k).push(ev);
+  }
+
+  return {
+    leader,
+    jobsRoot: jobsRoot ? fwd(jobsRoot) : null,
+    byName,
+    byDir,
+    entries,
+    openByTerminal,
+    closedByTerminal,
+    doneRounds,
+    registerJob,
+  };
+}
+
+function resolveEventEntry(ev, ctx) {
+  if (!ev || !ctx) return null;
+  if (ev.jobDir) {
+    const norm = fwd(ev.jobDir);
+    if (ctx.byDir.has(norm)) return ctx.byDir.get(norm);
+    const job = readJsonQuiet(path.join(ev.jobDir, "job.json"));
+    if (job) {
+      const reg = ctx.registerJob(ev.jobDir, job);
+      if (reg) return reg;
+    }
+  }
+  if (ev.job && ctx.byName.has(ev.job)) return ctx.byName.get(ev.job);
+  if (ev.report) {
+    const rep = fwd(ev.report);
+    for (const entry of ctx.entries) {
+      if (rep.startsWith(`${entry.dir}/`) || entry.job.rounds.some((r) => r.reportPath && fwd(r.reportPath) === rep)) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveEventRound(ev, entry) {
+  const rounds = entry?.job?.rounds;
+  if (!Array.isArray(rounds) || !rounds.length) return null;
+  if (Number.isInteger(ev.round)) {
+    return rounds.find((r) => r.n === ev.round) ?? null;
+  }
+  if (ev.report) {
+    const rep = fwd(ev.report);
+    const byRep = rounds.find((r) => r.reportPath && fwd(r.reportPath) === rep);
+    if (byRep) return byRep;
+  }
+  if (ev.questionId) {
+    const byQ = rounds.find((r) => r.answer?.questionId === ev.questionId);
+    if (byQ) return byQ;
+  }
+  if (ev.terminal) {
+    const evAt = typeof ev.at === "number" && Number.isFinite(ev.at) ? ev.at : null;
+    const matches = rounds.filter((r) => r.worker?.terminal === ev.terminal && (evAt == null || !r.dispatchedAt || r.dispatchedAt <= evAt + 5_000));
+    if (matches.length) return matches.at(-1);
+  }
+  return null;
+}
+
+function roundVerifiedTimestamp(job, round) {
+  let maxAt = 0;
+  if (round.userApproved === true) {
+    const approvedTs = round.userApprovedAt ?? round.settledAt ?? job.approval?.approvedAt ?? 0;
+    if (typeof approvedTs === "number" && approvedTs > maxAt) maxAt = approvedTs;
+  }
+  if (job.approval?.approved && typeof job.approval.approvedAt === "number") {
+    maxAt = Math.max(maxAt, job.approval.approvedAt);
+  }
+  for (const v of Object.values(round.verification ?? {})) {
+    if (!v || typeof v !== "object") continue;
+    if (!["PASS", "WARN", "N/A"].includes(v.status)) continue;
+    const t = typeof v.recordedAt === "number" ? v.recordedAt : typeof v.at === "number" ? v.at : 0;
+    if (t > maxAt) maxAt = t;
+  }
+  return maxAt;
+}
+
+function isQuestionAnswered(entry, round, ev) {
+  const qid = ev.questionId || ev.question?.id || null;
+  if (!qid) return false;
+  try {
+    if (fs.existsSync(path.join(entry.dir, `${qid}.answer.json`))) return true;
+  } catch {}
+  if (round?.answer?.questionId === qid && typeof round.answer.at === "number") return true;
+  return false;
+}
+
+/**
+ * Classify whether an inbox event is still actionable or has already been processed / belongs to a closed job or superseded round.
+ * Preserves unresolved/synthetic jobs (`entry === null`) except for other Leaders or terminals clearly belonging to closed jobs.
+ */
+export function classifyInboxEvent(ev, ctx) {
+  if (!ev || typeof ev !== "object") return { actionable: false, stale: true, reason: "invalid-event" };
+  if (ctx.leader && ev.leader && ev.leader !== ctx.leader) {
+    return { actionable: false, stale: true, reason: "other-leader" };
+  }
+
+  const entry = resolveEventEntry(ev, ctx);
+  if (ctx.leader && entry?.job?.leader?.terminal && entry.job.leader.terminal !== ctx.leader) {
+    return { actionable: false, stale: true, reason: "other-leader-job" };
+  }
+
+  if (!entry) {
+    if (ev.terminal && !ev.job && ev.kind !== "question" && ctx.closedByTerminal.has(ev.terminal)) {
+      const openList = ctx.openByTerminal.get(ev.terminal) ?? [];
+      const evAt = typeof ev.at === "number" ? ev.at : 0;
+      const ownedByOpen = openList.some((x) => !evAt || (x.round.dispatchedAt ?? 0) <= evAt + 5_000);
+      if (!ownedByOpen) {
+        return { actionable: false, stale: true, reason: "closed-job-terminal" };
+      }
+    }
+    return { actionable: true, stale: false, reason: "unresolved-job" };
+  }
+
+  if ((entry.job.state ?? "open") === "closed") {
+    return { actionable: false, stale: true, reason: "job-closed" };
+  }
+
+  const round = resolveEventRound(ev, entry);
+  const rawKind = String(ev.rawKind ?? ev.kind ?? "").toLowerCase();
+  const evAt = typeof ev.at === "number" && Number.isFinite(ev.at) ? ev.at : null;
+
+  if (ev.kind === "question") {
+    if (isQuestionAnswered(entry, round, ev)) {
+      return { actionable: false, stale: true, reason: "question-answered" };
+    }
+    if (round) {
+      const superseded = entry.job.rounds.some(
+        (x) => x.n > round.n && (x.retryOf === round.n || round.supersededBy === x.n || (x.dispatchedAt && evAt !== null && x.dispatchedAt > evAt)),
+      );
+      if (superseded) return { actionable: false, stale: true, reason: "round-superseded" };
+    }
+    return { actionable: true, stale: false, reason: "unanswered-question" };
+  }
+
+  if (round) {
+    const retried = entry.job.rounds.find((x) => x.n > round.n && (x.retryOf === round.n || round.supersededBy === x.n));
+    if (retried) {
+      return { actionable: false, stale: true, reason: retried.retryOf === round.n ? "round-retried" : "round-superseded" };
+    }
+    const newerRound = entry.job.rounds.find((x) => x.n > round.n && x.dispatchedAt && (evAt === null || x.dispatchedAt > evAt));
+    if (newerRound) {
+      return { actionable: false, stale: true, reason: "newer-round-dispatched" };
+    }
+
+    const answerAt = typeof round.answer?.at === "number" ? round.answer.at : null;
+    if (answerAt !== null) {
+      if (rawKind === "worker_done" || ev.kind === "worker_done") {
+        const matchesReopen =
+          (typeof ev.answerAt === "number" && ev.answerAt >= answerAt) ||
+          (ev.answerAt === undefined && evAt !== null && evAt > answerAt);
+        if (!matchesReopen) {
+          return { actionable: false, stale: true, reason: "round-reopened-by-answer" };
+        }
+      } else if (evAt === null || evAt <= answerAt) {
+        return { actionable: false, stale: true, reason: "round-reopened-by-answer" };
+      }
+    }
+
+    const verifiedAt = roundVerifiedTimestamp(entry.job, round);
+    if (verifiedAt > 0 && (evAt === null || verifiedAt >= evAt)) {
+      return { actionable: false, stale: true, reason: "round-already-verified" };
+    }
+
+    if (rawKind === "spawned" && (round.settledAt || round.deadAt || round.report?.valid)) {
+      return { actionable: false, stale: true, reason: "spawn-already-completed" };
+    }
+
+    if (
+      (rawKind === "worker-undelivered" || rawKind === "spawn_failed" || rawKind === "spawn_expired" || rawKind === "worker-stale" || rawKind === "worker-no-omp") &&
+      round.report?.valid &&
+      typeof round.settledAt === "number" &&
+      evAt !== null &&
+      round.settledAt > evAt
+    ) {
+      return { actionable: false, stale: true, reason: "round-already-settled" };
+    }
+
+    if (rawKind === "worker-idle" && (!ev.status || ev.status === round.report?.status)) {
+      const doneList = ctx.doneRounds.get(`${entry.job.job}:r${round.n}`) ?? [];
+      const covered = doneList.some((d) => {
+        if (answerAt === null) return true;
+        return (typeof d.answerAt === "number" && d.answerAt >= answerAt) || (typeof d.at === "number" && d.at > answerAt);
+      });
+      if (covered) {
+        return { actionable: false, stale: true, reason: "covered-by-worker-done" };
+      }
+    }
+  }
+
+  return { actionable: true, stale: false, reason: "actionable" };
+}
+
+/** Partition events into `{ actionable, filtered }` using job/round ledger state. */
+export function filterInboxEvents(events, ctx) {
+  const actionable = [];
+  const filtered = [];
+  for (const ev of events) {
+    const verdict = classifyInboxEvent(ev, ctx);
+    if (verdict.actionable) {
+      actionable.push(ev);
+    } else {
+      filtered.push({ ...ev, filteredReason: verdict.reason });
+    }
+  }
+  return { actionable, filtered };
 }
 
 /**
@@ -489,10 +755,29 @@ async function sendWakeViaMcp(payload, deps = {}) {
   }
 }
 
+function selectUnseenByFloor(allEvents, floor, seenKeys) {
+  const seqCounts = new Map();
+  for (const e of allEvents) {
+    if (Number.isInteger(e?.seq)) {
+      seqCounts.set(e.seq, (seqCounts.get(e.seq) ?? 0) + 1);
+    }
+  }
+  return allEvents
+    .filter((e) => {
+      if (!Number.isInteger(e?.seq)) return false;
+      if (e.seq > floor) return true;
+      if (seenKeys.size > 0 && (seqCounts.get(e.seq) ?? 0) > 1 && typeof e.key === "string" && e.key && !seenKeys.has(e.key)) {
+        return true;
+      }
+      return false;
+    })
+    .sort((a, b) => a.seq - b.seq);
+}
+
 /**
  * Execute one wake evaluation cycle:
  * 1. Sync fleet events into inbox (unless `--inbox-only` or `--serve` owns the ledger).
- * 2. Collect unwoken events, including new keys sharing the last delivered sequence.
+ * 2. Collect unwoken wake events (`seq > max(readSeq, wokenSeq)` or duplicate-seq race tail && `isWakeEvent`).
  * 3. Enforce throttle (`throttleSec`, default 60 s) and Leader pane idle check (`inspectLeaderPane`).
  * 4. Coalesce into one short `terminal.write { sessionId, message }` call and advance `wokenSeq` + `lastWakeAt`.
  */
@@ -504,19 +789,40 @@ export async function runWakeOnce(opts, deps = {}) {
   const allEvents = sync.previewEvents.length ? [...diskEvents, ...sync.previewEvents] : diskEvents;
   const cursor = readCursor(opts.cursorFile);
   const wakeFloor = Math.max(cursor.readSeq, cursor.wokenSeq);
-  const pendingAll = pendingInbox(allEvents, cursor, jobs.all, opts.leader).sort((a, b) => a.seq - b.seq);
-  const pendingWake = pendingAll.filter((e) => isWakeEvent(e));
-  const skippedNotes = pendingAll.filter((e) => !isWakeEvent(e));
+  const seenWakeKeys = new Set([...(cursor.wokenKeys ?? []), ...(cursor.readKeys ?? [])]);
+  const pendingAll = selectUnseenByFloor(allEvents, wakeFloor, seenWakeKeys);
+  const filterCtx = pendingAll.length
+    ? buildWakeFilterContext({ jobsRoot: opts.jobsRoot, leader: opts.leader, allEvents, jobs: jobs.all })
+    : null;
+  const rawWake = pendingAll.filter((e) => isWakeEvent(e));
+  const { actionable: pendingWake, filtered: filteredStale } = filterInboxEvents(rawWake, filterCtx);
+  const rawNotes = pendingAll.filter((e) => !isWakeEvent(e));
+  const skippedNotes = filterInboxEvents(rawNotes, filterCtx).actionable;
 
   if (pendingWake.length === 0) {
+    let nextCursor = cursor;
+    const highestPendingSeq = pendingAll.length ? pendingAll.at(-1).seq : wakeFloor;
+    const newKeys = pendingAll.map((e) => e.key).filter((k) => typeof k === "string" && k);
+    if (!opts.peek && !opts.dryRun && !sync.previewEvents.length && filteredStale.length > 0 && (highestPendingSeq > cursor.wokenSeq || newKeys.length > 0)) {
+      const latest = readCursor(opts.cursorFile);
+      nextCursor = writeCursorAtomic(opts.cursorFile, {
+        readSeq: Math.max(cursor.readSeq, latest.readSeq),
+        wokenSeq: Math.max(cursor.wokenSeq, latest.wokenSeq, highestPendingSeq),
+        lastWakeAt: Math.max(cursor.lastWakeAt, latest.lastWakeAt),
+        wokenKeys: [...(latest.wokenKeys ?? cursor.wokenKeys ?? []), ...newKeys],
+        readKeys: latest.readKeys ?? cursor.readKeys ?? [],
+        updatedAt: now,
+      });
+    }
     return {
       ok: true,
       action: "noop",
-      reason: skippedNotes.length > 0 ? "notes-only" : "no-pending-wake",
+      reason: skippedNotes.length > 0 ? "notes-only" : filteredStale.length > 0 ? "stale-filtered" : "no-pending-wake",
       leader: opts.leader,
       pendingCount: 0,
       skippedNotesCount: skippedNotes.length,
-      cursor,
+      filteredStaleCount: filteredStale.length,
+      cursor: nextCursor,
       sync,
     };
   }
@@ -618,15 +924,14 @@ export async function runWakeOnce(opts, deps = {}) {
     };
   }
 
-  const latest = readCursor(opts.cursorFile);
-  const wokenSeq = Math.max(latest.wokenSeq, maxSeq);
-  const keys = new Set(latest.wokenSeq === wokenSeq ? latest.wokenKeys : undefined);
-  for (const event of pendingWake) if (event.seq === wokenSeq && event.key) keys.add(event.key);
+  const latestCursor = readCursor(opts.cursorFile);
+  const wokenNowKeys = pendingAll.map((e) => e.key).filter((k) => typeof k === "string" && k);
   const nextCursor = writeCursorAtomic(opts.cursorFile, {
-    readSeq: Math.max(cursor.readSeq, latest.readSeq),
-    wokenSeq,
-    wokenKeys: [...keys],
+    readSeq: Math.max(cursor.readSeq, latestCursor.readSeq),
+    wokenSeq: Math.max(cursor.wokenSeq, latestCursor.wokenSeq, maxSeq),
     lastWakeAt: now,
+    wokenKeys: [...(latestCursor.wokenKeys ?? cursor.wokenKeys ?? []), ...wokenNowKeys],
+    readKeys: latestCursor.readKeys ?? cursor.readKeys ?? [],
     updatedAt: now,
   });
 
@@ -637,6 +942,7 @@ export async function runWakeOnce(opts, deps = {}) {
     pane,
     wokenCount: pendingWake.length,
     skippedNotesCount: skippedNotes.length,
+    filteredStaleCount: filteredStale.length,
     maxSeq,
     payload,
     message,
@@ -656,17 +962,35 @@ export async function runWakeOnce(opts, deps = {}) {
 export function readInboxBatch(opts, deps = {}) {
   const now = typeof deps.now === "function" ? deps.now() : Date.now();
   const cursor = readCursor(opts.cursorFile);
-  const all = readInbox(opts.inboxFile);
-  let unread = all.filter((e) => Number.isInteger(e.seq) && e.seq > cursor.readSeq).sort((a, b) => a.seq - b.seq);
-  const highestSeen = unread.length ? unread.at(-1).seq : cursor.readSeq;
-  if (opts.wakeOnly) unread = unread.filter((e) => isWakeEvent(e));
+  const all = readInbox(opts.inboxFile).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  const filterCtx = buildWakeFilterContext({ jobsRoot: opts.jobsRoot, leader: opts.leader, allEvents: all });
+  const unreadRaw = selectUnseenByFloor(all, cursor.readSeq, new Set(cursor.readKeys ?? []));
+  const highestSeen = unreadRaw.length ? unreadRaw.at(-1).seq : cursor.readSeq;
+
+  let events;
+  let filteredOut = [];
+  if (opts.all) {
+    events = all.map((e) => {
+      const verdict = classifyInboxEvent(e, filterCtx);
+      return verdict.stale ? { ...e, processedReason: verdict.reason } : e;
+    });
+  } else {
+    const split = filterInboxEvents(unreadRaw, filterCtx);
+    events = split.actionable;
+    filteredOut = split.filtered;
+  }
+  if (opts.wakeOnly) events = events.filter((e) => isWakeEvent(e));
 
   let nextCursor = cursor;
-  if (!opts.peek && highestSeen > cursor.readSeq) {
+  const seenNowKeys = unreadRaw.map((e) => e.key).filter((k) => typeof k === "string" && k);
+  if (!opts.peek && !opts.all && (highestSeen > cursor.readSeq || unreadRaw.length > 0)) {
+    const latest = readCursor(opts.cursorFile);
     nextCursor = writeCursorAtomic(opts.cursorFile, {
-      readSeq: highestSeen,
-      wokenSeq: Math.max(cursor.wokenSeq, highestSeen),
-      lastWakeAt: cursor.lastWakeAt,
+      readSeq: Math.max(highestSeen, latest.readSeq),
+      wokenSeq: Math.max(cursor.wokenSeq, latest.wokenSeq, highestSeen),
+      lastWakeAt: Math.max(cursor.lastWakeAt, latest.lastWakeAt),
+      wokenKeys: [...(latest.wokenKeys ?? cursor.wokenKeys ?? []), ...seenNowKeys],
+      readKeys: [...(latest.readKeys ?? cursor.readKeys ?? []), ...seenNowKeys],
       updatedAt: now,
     });
   }
@@ -677,10 +1001,12 @@ export function readInboxBatch(opts, deps = {}) {
     leader: opts.leader ?? null,
     peek: Boolean(opts.peek),
     wakeOnly: Boolean(opts.wakeOnly),
+    all: Boolean(opts.all),
     inboxFile: fwd(opts.inboxFile),
     cursorFile: fwd(opts.cursorFile),
-    count: unread.length,
-    events: unread,
+    count: events.length,
+    filteredOutCount: filteredOut.length,
+    events,
     cursor: nextCursor,
   };
 }
@@ -812,8 +1138,13 @@ export async function watchLeaderWake(opts, deps = {}) {
       const jobs = jobCache.snapshot(opts.leader);
       const openJobs = deps.listOpenJobs ? deps.listOpenJobs(opts.jobsRoot, opts.leader) : openJobsOf(jobs.owned);
       const cur = readCursor(opts.cursorFile);
+      const wakeFloor = Math.max(cur.readSeq, cur.wokenSeq);
       const diskEvents = watchDeps.readInbox(opts.inboxFile);
-      const remainingWake = pendingInbox(diskEvents, cur, jobs.all, opts.leader).filter(isWakeEvent);
+      const rawRemainingWake = selectUnseenByFloor(diskEvents, wakeFloor, new Set([...(cur.wokenKeys ?? []), ...(cur.readKeys ?? [])])).filter((e) => isWakeEvent(e));
+      const watchFilterCtx = rawRemainingWake.length
+        ? buildWakeFilterContext({ jobsRoot: opts.jobsRoot, leader: opts.leader, allEvents: diskEvents, jobs: jobs.all })
+        : null;
+      const remainingWake = filterInboxEvents(rawRemainingWake, watchFilterCtx).actionable;
 
       // A busy pane defers the wake; without this record the deferral looked like an empty inbox.
       try {
@@ -892,6 +1223,7 @@ export function parseArgs(argv, env = process.env) {
     peek: false,
     json: false,
     wakeOnly: false,
+    all: false,
     inboxOnly: false,
     throttleSec: DEFAULT_THROTTLE_SEC,
     pollMs: DEFAULT_POLL_MS,
@@ -922,6 +1254,7 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--peek") opts.peek = true;
     else if (a === "--json") opts.json = true;
     else if (a === "--wake-only") opts.wakeOnly = true;
+    else if (a === "--all") opts.all = true;
     else if (a === "--inbox-only") opts.inboxOnly = true;
     else if (a === "--throttle-sec") opts.throttleSec = Number(value());
     else if (a === "--poll-ms") opts.pollMs = Number(value());

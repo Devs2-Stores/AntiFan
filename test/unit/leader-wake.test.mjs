@@ -21,6 +21,8 @@ import {
 } from "../../scripts/leader/fleet-watch.mjs";
 import {
   CURSOR_SCHEMA,
+  buildWakeFilterContext,
+  classifyInboxEvent,
   cursorFileOf,
   formatWakeMessage,
   inspectLeaderPane,
@@ -33,6 +35,7 @@ import {
   wakeStateFileOf,
   watchLeaderWake,
 } from "../../scripts/leader/leader-wake.mjs";
+import { emitWorkerDone } from "../../scripts/leader/worker-protocol.mjs";
 
 const WAKE_SCRIPT = fileURLToPath(new URL("../../scripts/leader/leader-wake.mjs", import.meta.url));
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-wake-"));
@@ -861,5 +864,307 @@ describe("leader-wake --watch and CLI", () => {
     const bad = spawnSync(process.execPath, [WAKE_SCRIPT, "--once", "--watch", "--leader", LEADER], { encoding: "utf8" });
     assert.equal(bad.status, 2);
     assert.throws(() => parseArgs(["--unknown-flag"], {}));
+  });
+});
+
+describe("leader-wake #542 regression & stale/processed event filtering", () => {
+  function writeFullJob(w, name, body) {
+    const dir = path.join(w.jobsRoot, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const full = {
+      schema: "leader-job/1",
+      job: name,
+      slug: name,
+      leader: { terminal: LEADER },
+      subject: { kind: "feedback", issueId: "542", host: "Taiz", shop: "s.example", sheetId: "" },
+      state: "open",
+      rounds: [],
+      ...body,
+    };
+    fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(full));
+    return dir.replace(/\\/g, "/");
+  }
+
+  test("#542 regression: late closed-job notifications are filtered in wake, watch wake-state, and default inbox while --all preserves history", async () => {
+    const w = makeWorld();
+    w.writeRun(LEADER, { state: "idle", runSeq: 9, updatedAt: w.t0 });
+    writeFullJob(w, "261213-1807-tapdedo-542-pixel", {
+      state: "closed",
+      closedAt: w.t0 + 20_000,
+      rounds: [
+        {
+          n: 1,
+          kind: "work",
+          worker: { terminal: "terminal-2075" },
+          dispatchedAt: w.t0,
+          settledAt: w.t0 + 10_000,
+          report: { valid: true, status: "DONE" },
+        },
+      ],
+    });
+    const openDir = writeFullJob(w, "261213-open-job", {
+      state: "open",
+      rounds: [
+        {
+          n: 1,
+          kind: "work",
+          worker: { terminal: "terminal-2090" },
+          dispatchedAt: w.t0 + 5_000,
+          settledAt: w.t0 + 25_000,
+          report: { valid: true, status: "DONE" },
+        },
+      ],
+    });
+
+    w.appendInbox(
+      [
+        { key: "report:terminal-2075:STATUS: DONE", kind: "report", status: "DONE", terminal: "terminal-2075", job: "261213-1807-tapdedo-542-pixel" },
+        { key: "idle:terminal-2075:1", kind: "worker-idle", terminal: "terminal-2075", job: "261213-1807-tapdedo-542-pixel" },
+        { key: "worker_done:261213-1807-tapdedo-542-pixel:r1:succeeded", kind: "worker_done", terminal: "terminal-2075", job: "261213-1807-tapdedo-542-pixel", round: 1, status: "DONE" },
+        { key: "gone:terminal-2075@1", kind: "worker-gone", terminal: "terminal-2075" },
+        { key: "worker_done:261213-open-job:r1:succeeded", kind: "worker_done", terminal: "terminal-2090", job: "261213-open-job", jobDir: openDir, round: 1, status: "DONE" },
+      ],
+      w.t0 + 30_000,
+    );
+
+    const peek = readInboxBatch(w.opts({ peek: true }), { now: () => w.t0 + 31_000 });
+    assert.equal(peek.count, 1);
+    assert.equal(peek.filteredOutCount, 4);
+    assert.equal(peek.events[0].job, "261213-open-job");
+
+    const sent = [];
+    const wake = await runWakeOnce(w.opts(), {
+      now: () => w.t0 + 32_000,
+      pidOf: () => true,
+      writeMessage: async (payload) => {
+        sent.push(payload);
+        return { written: true };
+      },
+    });
+    assert.equal(wake.action, "woke");
+    assert.equal(wake.wokenCount, 1);
+    assert.equal(wake.filteredStaleCount, 4);
+    assert.doesNotMatch(sent[0].message, /tapdedo-542/);
+    assert.match(sent[0].message, /261213-open-job/);
+
+    // Drain via default inbox -> FIFO reads the 1 actionable open-job event (never closed #542), second read is 0; --all retains full audit log.
+    const defRead = readInboxBatch(w.opts(), { now: () => w.t0 + 33_000 });
+    assert.equal(defRead.count, 1);
+    assert.equal(defRead.events[0].job, "261213-open-job");
+    assert.equal(readInboxBatch(w.opts(), { now: () => w.t0 + 33_500 }).count, 0);
+    const audit = readInboxBatch(w.opts({ all: true }), { now: () => w.t0 + 34_000 });
+    assert.equal(audit.count, 5, "inbox --all preserves full audit history");
+    assert.equal(audit.events.filter((e) => e.processedReason).length, 4);
+  });
+
+  test("stale-only closed backlog produces noop, clears wake-state pendingWake, and exits watch cleanly", async () => {
+    const w = makeWorld();
+    w.writeRun(LEADER, { state: "idle", runSeq: 2, updatedAt: w.t0 });
+    writeFullJob(w, "261213-closed-only", {
+      state: "closed",
+      closedAt: w.t0 + 5_000,
+      rounds: [{ n: 1, kind: "work", worker: { terminal: "terminal-31" }, dispatchedAt: w.t0 }],
+    });
+    w.appendInbox([{ key: "late-closed-r1", kind: "worker-ended", terminal: "terminal-31", job: "261213-closed-only", round: 1 }], w.t0 + 10_000);
+
+    const sent = [];
+    const watchRes = await watchLeaderWake(w.opts({ pollMs: 20, throttleSec: 0 }), {
+      now: () => w.t0 + 11_000,
+      pidOf: () => true,
+      writeMessage: async (p) => {
+        sent.push(p);
+        return { written: true };
+      },
+    });
+    assert.equal(watchRes.code, 0);
+    assert.equal(sent.length, 0);
+    const ws = JSON.parse(fs.readFileSync(wakeStateFileOf(w.inboxFile), "utf8"));
+    assert.equal(ws.pendingWake, 0);
+  });
+
+  test("filters verified, superseded, answered questions and redundant worker-idle, while preserving reopened LJ answer, unanswered questions, and failed deliveries", async () => {
+    const w = makeWorld();
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: w.t0 });
+
+    const jVerified = writeFullJob(w, "job-verified", {
+      rounds: [
+        {
+          n: 1,
+          kind: "work",
+          worker: { terminal: "t-v1" },
+          dispatchedAt: w.t0,
+          settledAt: w.t0 + 1_000,
+          verification: { storefront: { status: "PASS", at: w.t0 + 2_000 } },
+        },
+        {
+          n: 2,
+          kind: "followup",
+          worker: { terminal: "t-v2" },
+          dispatchedAt: w.t0 + 3_000,
+          settledAt: w.t0 + 4_000,
+          report: { valid: true, status: "DONE" },
+        },
+      ],
+    });
+    fs.writeFileSync(path.join(jVerified, "q-1.json"), JSON.stringify({ id: "q-1", question: "old" }));
+    fs.writeFileSync(path.join(jVerified, "q-1.answer.json"), JSON.stringify({ id: "q-1", answer: "yes" }));
+    fs.writeFileSync(path.join(jVerified, "q-2.json"), JSON.stringify({ id: "q-2", question: "open" }));
+
+    // Reopened round via LJ answer (`answer.at` set): emitWorkerDone produces a distinct non-colliding key.
+    const jReopen = writeFullJob(w, "job-reopen", {
+      rounds: [
+        {
+          n: 1,
+          kind: "work",
+          worker: { terminal: "t-ro" },
+          dispatchedAt: w.t0,
+          answer: { at: w.t0 + 5_000, text: "use red badge" },
+          settledAt: w.t0 + 8_000,
+          report: { valid: true, status: "DONE" },
+          reportPath: path.join(w.jobsRoot, "job-reopen/r1.report.md"),
+        },
+      ],
+    });
+    const reopenReport = path.join(jReopen, "r1.report.md");
+    fs.writeFileSync(
+      reopenReport,
+      `STATUS: DONE\n\n\`\`\`json\n${JSON.stringify({ schema: "leader-report/1", status: "DONE", job: "job-reopen", key: "job-reopen", round: 1, guard: { issueId: "542", host: "Taiz", shop: "s.example", sheetId: "" }, summary: "ok", dashboard: { commentsAdded: 0, stageBefore: "Feedback", stageAfter: "Feedback" }, notChecked: ["none"] })}\n\`\`\`\n`,
+    );
+
+    const jFailed = writeFullJob(w, "job-failed-delivery", {
+      rounds: [{ n: 1, kind: "work", worker: { terminal: "t-fail" }, dispatchedAt: w.t0 }],
+    });
+
+    w.appendInbox(
+      [
+        // Stale / redundant events (must be dropped)
+        { key: "v-r1", kind: "worker_done", job: "job-verified", jobDir: jVerified, round: 1, at: w.t0 + 1_000 },
+        { key: "q-1-ans", kind: "question", job: "job-verified", jobDir: jVerified, round: 1, questionId: "q-1", at: w.t0 + 500 },
+        { key: "ro-old-done", kind: "worker_done", job: "job-reopen", jobDir: jReopen, round: 1, at: w.t0 + 2_000 },
+        { key: "idle-dup", kind: "worker-idle", terminal: "t-v2", job: "job-verified", jobDir: jVerified, round: 2, at: w.t0 + 4_000 },
+        // Actionable fresh events (must all survive)
+        { key: "v-r2", kind: "worker_done", terminal: "t-v2", job: "job-verified", jobDir: jVerified, round: 2, at: w.t0 + 4_100, status: "DONE" },
+        { key: "q-2-open", kind: "question", job: "job-verified", jobDir: jVerified, round: 2, questionId: "q-2", at: w.t0 + 4_200 },
+        { key: "fail-1", kind: "worker-undelivered", terminal: "t-fail", job: "job-failed-delivery", jobDir: jFailed, round: 1, at: w.t0 + 4_300 },
+      ],
+      w.t0 + 4_500,
+    );
+    appendInboxEvents(
+      w.inboxFile,
+      [{ key: "other-leader-ev", kind: "worker_done", job: "job-other", at: w.t0 + 4_400 }],
+      { leader: "terminal-other", now: w.t0 + 4_400 },
+    );
+
+    // Emit initial NEEDS_INPUT then reopened DONE via emitWorkerDone: distinct key guarantees zero key collision.
+    const reopenJobObj = JSON.parse(fs.readFileSync(path.join(jReopen, "job.json"), "utf8"));
+    const lintStub = () => ({ ok: true, status: "DONE", errors: [], warnings: [] });
+    const emitRes = emitWorkerDone({
+      job: { ...reopenJobObj, rounds: [{ ...reopenJobObj.rounds[0], answer: undefined }] },
+      jobDir: jReopen,
+      round: { ...reopenJobObj.rounds[0], answer: undefined },
+      outcome: "succeeded",
+      reportPath: reopenReport,
+      leader: LEADER,
+      inboxFile: w.inboxFile,
+      lintReportFn: lintStub,
+      now: w.t0 + 2_500,
+    });
+    assert.equal(emitRes.ok, true);
+    const emitReopened = emitWorkerDone({
+      job: reopenJobObj,
+      jobDir: jReopen,
+      round: reopenJobObj.rounds[0],
+      outcome: "succeeded",
+      reportPath: reopenReport,
+      leader: LEADER,
+      inboxFile: w.inboxFile,
+      lintReportFn: lintStub,
+      now: w.t0 + 8_000,
+    });
+    assert.equal(emitReopened.ok, true);
+    assert.equal(
+      emitReopened.event.key,
+      `worker_done:job-reopen:r1:succeeded:a${w.t0 + 5_000}`,
+      "reopened round with answer.at must NOT collide with pre-answer key",
+    );
+
+    const sent = [];
+    const wake = await runWakeOnce(w.opts(), {
+      now: () => w.t0 + 9_000,
+      pidOf: () => true,
+      writeMessage: async (p) => {
+        sent.push(p);
+        return { written: true };
+      },
+    });
+    assert.equal(wake.action, "woke");
+    const wokenKeys = new Set(wake.events.map((e) => e.key));
+    assert.ok(wokenKeys.has("v-r2"));
+    assert.ok(wokenKeys.has("q-2-open"));
+    assert.ok(wokenKeys.has("fail-1"));
+    assert.ok(wokenKeys.has(`worker_done:job-reopen:r1:succeeded:a${w.t0 + 5_000}`));
+    assert.equal(wokenKeys.has("v-r1"), false);
+    assert.equal(wokenKeys.has("q-1-ans"), false);
+    assert.equal(wokenKeys.has("ro-old-done"), false);
+    assert.equal(wokenKeys.has("idle-dup"), false);
+    assert.equal(wokenKeys.has("other-leader-ev"), false);
+    assert.equal(wokenKeys.has("worker_done:job-reopen:r1:succeeded"), false);
+  });
+
+  test("concurrent readInboxBatch during async writeMessage does not have its higher readSeq clobbered by runWakeOnce", async () => {
+    const w = makeWorld();
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: w.t0 });
+    w.appendInbox([{ key: "c-1", kind: "settled", job: "job-conc-1" }], w.t0);
+
+    const r1 = await runWakeOnce(w.opts(), {
+      now: () => w.t0 + 1_000,
+      pidOf: () => true,
+      writeMessage: async () => {
+        // Simulate Leader draining inbox (including a brand new seq 2) concurrently while writeMessage awaits.
+        w.appendInbox([{ key: "c-2", kind: "settled", job: "job-conc-2" }], w.t0 + 500);
+        const drained = readInboxBatch(w.opts(), { now: () => w.t0 + 600 });
+        assert.equal(drained.cursor.readSeq, 2);
+        return { written: true };
+      },
+    });
+    assert.equal(r1.action, "woke");
+    assert.equal(r1.cursor.readSeq, 2, "must preserve concurrent readSeq=2 instead of overwriting with stale pre-await readSeq=0");
+  });
+
+  test("regression: duplicate-seq race tail is never dropped, reused terminal keeps worker-gone actionable, and userApproved without timestamp does not eat later events", async () => {
+    const w = makeWorld();
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: w.t0 });
+    appendInboxEvents(w.inboxFile, [{ key: "race-a", kind: "worker_done", job: "job-a", round: 1, at: w.t0 }], { leader: LEADER, now: w.t0 });
+    const w1 = await runWakeOnce(w.opts({ throttleSec: 0 }), { now: () => w.t0 + 100, pidOf: () => true, writeMessage: async () => ({ written: true }) });
+    assert.equal(w1.action, "woke");
+
+    // Simulate external writer producing duplicate seq=1 with a distinct key race-b
+    fs.appendFileSync(w.inboxFile, `${JSON.stringify({ seq: 1, schema: "leader-inbox/1", at: w.t0 + 150, leader: LEADER, key: "race-b", kind: "worker_done", wake: true, job: "job-b", round: 1 })}\n`);
+    const w2 = await runWakeOnce(w.opts({ throttleSec: 0 }), { now: () => w.t0 + 200, pidOf: () => true, writeMessage: async () => ({ written: true }) });
+    assert.equal(w2.action, "woke");
+    assert.equal(w2.events[0].key, "race-b");
+
+    // Reused terminal from closed job into new open job keeps worker-gone actionable
+    writeFullJob(w, "closed-542-reuse", {
+      state: "closed",
+      closedAt: w.t0 + 500,
+      rounds: [{ n: 1, kind: "work", worker: { terminal: "terminal-reused" }, dispatchedAt: w.t0 }],
+    });
+    writeFullJob(w, "open-new-reuse", {
+      state: "open",
+      rounds: [{ n: 1, kind: "work", worker: { terminal: "terminal-reused" }, dispatchedAt: w.t0 + 1000 }],
+    });
+    const ctx = buildWakeFilterContext({ jobsRoot: w.jobsRoot, leader: LEADER, allEvents: [] });
+    const goneVerdict = classifyInboxEvent({ kind: "escalation", rawKind: "worker-gone", wake: true, terminal: "terminal-reused", at: w.t0 + 2000 }, ctx);
+    assert.equal(goneVerdict.actionable, true);
+
+    // userApproved=true without any timestamp must NOT fabricate MAX_SAFE_INTEGER to drop a fresh event at later timestamp
+    const jNoTs = writeFullJob(w, "open-approved-nots", {
+      state: "open",
+      rounds: [{ n: 1, kind: "work", worker: { terminal: "t-ap" }, dispatchedAt: w.t0, userApproved: true }],
+    });
+    const ctx2 = buildWakeFilterContext({ jobsRoot: w.jobsRoot, leader: LEADER, allEvents: [] });
+    const vLater = classifyInboxEvent({ kind: "worker_done", job: "open-approved-nots", jobDir: jNoTs, round: 1, at: w.t0 + 5000 }, ctx2);
+    assert.equal(vLater.actionable, true);
   });
 });
