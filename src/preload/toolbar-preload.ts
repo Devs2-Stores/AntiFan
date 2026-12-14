@@ -75,6 +75,7 @@ const CHANNELS = {
   THEME_CHECKLIST_SAVE: 'antifan:toolbar:theme-checklist-save',
   THEME_CHECKLIST_UPDATED: 'antifan:toolbar:theme-checklist-updated',
   SHOW_MENU_BAR: 'antifan:toolbar:show-menu-bar',
+  MANAGE_PASSKEYS: 'antifan:toolbar:manage-passkeys',
 };
 
 const toolbarApi = {
@@ -122,6 +123,7 @@ const toolbarApi = {
   syncChromeProfile: (profileId: string) => ipcRenderer.invoke(CHANNELS.SYNC_CHROME_PROFILE, profileId),
   toggleBookmarkBar: () => ipcRenderer.invoke(CHANNELS.TOGGLE_BOOKMARK_BAR),
   showMenuBar: () => ipcRenderer.invoke(CHANNELS.SHOW_MENU_BAR),
+  managePasskeys: () => ipcRenderer.invoke(CHANNELS.MANAGE_PASSKEYS),
   addBookmark: (title: string, url: string) => ipcRenderer.invoke(CHANNELS.ADD_BOOKMARK, { title, url }),
   removeBookmark: (url: string) => ipcRenderer.invoke(CHANNELS.REMOVE_BOOKMARK, url),
   isChromeRunning: () => ipcRenderer.invoke('antifan:chrome:is-running'),

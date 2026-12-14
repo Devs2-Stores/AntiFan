@@ -192,6 +192,7 @@ interface AntiFanToolbarApi {
   syncChromeProfile: (profileId: string) => Promise<any>;
   toggleBookmarkBar: () => Promise<boolean>;
   showMenuBar?: () => Promise<void>;
+  managePasskeys?: () => Promise<void>;
   addBookmark: (title: string, url: string) => Promise<any>;
   removeBookmark: (url: string) => Promise<any>;
   exportSessionVault?: (customPath?: string) => Promise<{ success: boolean; count: number; filePath: string; error?: string }>;
@@ -4574,6 +4575,12 @@ document.getElementById('menuItemShowMenuBar')?.addEventListener('click', (e) =>
   e.stopPropagation();
   closeAppMenu();
   getApi()?.showMenuBar?.();
+});
+
+document.getElementById('menuItemPasskeyVault')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeAppMenu();
+  getApi()?.managePasskeys?.();
 });
 
 document.getElementById('menuItemFindInPage')?.addEventListener('click', (e) => {

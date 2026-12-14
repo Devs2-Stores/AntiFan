@@ -31,7 +31,7 @@ Passkey Google Password Manager cũ vẫn còn trên tài khoản Shopify và v�
 
 ## Quản lý passkey
 
-Menu **Tools → 🔐 Quản lý passkey (Passkey Vault)**:
+Bấm nút **⋮** ở góc phải thanh công cụ của cửa sổ dự án, chọn **Quản lý passkey (Passkey Vault)**. Cửa sổ nào còn thanh menu thì mục này cũng nằm ở **Tools → 🔐 Quản lý passkey (Passkey Vault)**.
 
 - Liệt kê passkey AntiFan đang giữ: trang, tài khoản, ngày tạo, ngày dùng lần cuối.
 - Bấm một passkey để xoá (có hỏi lại). **Xoá tất cả** cũng hỏi lại.

@@ -389,6 +389,7 @@ export const TOOLBAR_CHANNELS = {
   THEME_CHECKLIST_SAVE: 'antifan:toolbar:theme-checklist-save',
   THEME_CHECKLIST_UPDATED: 'antifan:toolbar:theme-checklist-updated',
   SHOW_MENU_BAR: 'antifan:toolbar:show-menu-bar',
+  MANAGE_PASSKEYS: 'antifan:toolbar:manage-passkeys',
 };
 
 

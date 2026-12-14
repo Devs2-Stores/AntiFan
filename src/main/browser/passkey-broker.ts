@@ -30,11 +30,6 @@ import {
   type PasskeyVault,
 } from './passkey-vault';
 
-export const PASSKEY_CHANNELS = {
-  BEGIN: 'antifan:passkey:begin',
-  END: 'antifan:passkey:end',
-} as const;
-
 /** What the tab preload sends with `begin`. Credential ids are base64. */
 export interface PasskeyRequest {
   kind: 'create' | 'get';
@@ -270,10 +265,12 @@ export class PasskeyBroker {
   }
 
   public register(): void {
-    this.ipc.removeHandler(PASSKEY_CHANNELS.BEGIN);
-    this.ipc.removeHandler(PASSKEY_CHANNELS.END);
-    this.ipc.handle(PASSKEY_CHANNELS.BEGIN, (event, raw) => this.begin(event, raw));
-    this.ipc.handle(PASSKEY_CHANNELS.END, (event, raw) => this.end(event, raw));
+    // Literal channels, as the credential vault registers its own: the preload invokes these
+    // strings directly and the IPC audit pairs each invoke with a literal receiver.
+    this.ipc.removeHandler('antifan:passkey:begin');
+    this.ipc.removeHandler('antifan:passkey:end');
+    this.ipc.handle('antifan:passkey:begin', (event, raw) => this.begin(event, raw));
+    this.ipc.handle('antifan:passkey:end', (event, raw) => this.end(event, raw));
   }
 
   /** Whether a prompt or a vault session is open for the page `key`. */

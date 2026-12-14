@@ -13,7 +13,6 @@ import * as path from 'node:path';
 import type { IpcMainLike, SafeStorageLike } from '../../src/main/browser/local-credential-vault';
 import { PasskeyVault, type AuthenticatorCredential, type PasskeyMeta } from '../../src/main/browser/passkey-vault';
 import {
-  PASSKEY_CHANNELS,
   PasskeyBroker,
   VIRTUAL_AUTHENTICATOR,
   passkeySite,
@@ -217,12 +216,12 @@ function harness(options: { sessionTimeoutMs?: number } = {}) {
     };
   };
   const begin = async (p: Page, raw: Record<string, unknown>): Promise<PasskeyDecision> => {
-    const decision = await ipc.invoke(PASSKEY_CHANNELS.BEGIN, p.event, raw);
+    const decision = await ipc.invoke('antifan:passkey:begin', p.event, raw);
     assert.ok(isRecord(decision));
     // The broker's own answer type, checked by the assertions of each row.
     return decision as PasskeyDecision;
   };
-  const end = (p: Page, message: unknown): Promise<unknown> => ipc.invoke(PASSKEY_CHANNELS.END, p.event, message);
+  const end = (p: Page, message: unknown): Promise<unknown> => ipc.invoke('antifan:passkey:end', p.event, message);
   return { vault, safeStorage, ipc, prompts, broker, page, begin, end };
 }
 
@@ -420,7 +419,7 @@ describe('PasskeyBroker: requests it does not serve', () => {
     assert.deepStrictEqual(await h.begin(h.page('plain-http', 'http://shop.example'), getRequest([], { rpId: null })), { route: 'native' });
     assert.deepStrictEqual(await h.begin(h.page('wrong-rp'), getRequest([], { rpId: 'evil.example' })), { route: 'native' });
     assert.deepStrictEqual(await h.begin(h.page('malformed'), { kind: 'sign' }), { route: 'native' });
-    const notATab = await h.ipc.invoke(PASSKEY_CHANNELS.BEGIN, { page: 'unknown' }, getRequest());
+    const notATab = await h.ipc.invoke('antifan:passkey:begin', { page: 'unknown' }, getRequest());
     assert.deepStrictEqual(notATab, { route: 'native' });
     h.safeStorage.available = false;
     assert.deepStrictEqual(await h.begin(h.page('no-encryption'), createRequest()), { route: 'native' });

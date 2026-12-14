@@ -90,6 +90,7 @@ import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, agentTerminalOwnerKey, wo
 import { writeFullPageCapture } from './full-page-capture-file';
 import { buildVSCodeFileUrl, buildVSCodeLaunchArgs, isSystemAppDocument, normalizePreviewPath, readFilePreview } from './file-preview-reader';
 import { checkForUpdatesAndRestart } from './app-menu';
+import { managePasskeyVault } from './passkey-electron';
 import { SkillScanner } from './skill-scanner';
 import { getCoreHealthService } from '../diagnostics/core-health';
 import { buildMcpToolList } from '../mcp/mcp-tool-list';
@@ -3156,6 +3157,13 @@ export class NativeTabHost extends EventEmitter {
       const win = host.shell.presentingWindow;
       if (win && !win.isDestroyed()) win.setMenuBarVisibility(true);
     },
+  },
+  {
+    channel: TOOLBAR_CHANNELS.MANAGE_PASSKEYS,
+    surface: 'toolbar',
+    // Project windows carry no native menubar (ProjectWindowShell.stripMenuBar), so the
+    // Tools menu entry never shows there; the toolbar's app menu is the owner's way in.
+    run: ({ host }) => managePasskeyVault(host.shell.presentingWindow),
   },
   {
     channel: TOOLBAR_CHANNELS.GET_PHONE_STATUS,
