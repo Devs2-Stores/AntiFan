@@ -1811,6 +1811,8 @@ function buildFlagsFromQueuedPayload(payload, baseFlags) {
   if (payload.allowExtraRound) put("allow-extra-round", true);
   if (payload.ignoreDeps) put("ignore-deps", true);
   if (payload.skipTokenProbe) put("skip-token-probe", true);
+  if (payload.relogin) put("relogin", true);
+  if (payload.ownerQuote) put("owner-quote", payload.ownerQuote);
   if (payload.allowIdeSuffixModel) put("allow-ide-suffix-model", true);
   if (Array.isArray(payload.files) && payload.files.length) put("files", payload.files);
   if (payload.noSnapshot) put("no-snapshot", true);
@@ -2728,6 +2730,8 @@ async function cmdDispatch(flags, internalOpts = {}) {
         allowExtraRound: one(flags, "allow-extra-round") === true,
         ignoreDeps,
         skipTokenProbe: skipProbe,
+        relogin: one(flags, "relogin") === true,
+        ownerQuote: one(flags, "owner-quote") ?? null,
         allowIdeSuffixModel: one(flags, "allow-ide-suffix-model") === true,
         files: many(flags, "files"),
         noSnapshot: one(flags, "no-snapshot") === true,
