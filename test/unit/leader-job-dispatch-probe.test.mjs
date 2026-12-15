@@ -60,7 +60,8 @@ describe("hrv token preflight", () => {
     assert.deepEqual(r.last.login, login);
     const prompt = fs.readFileSync(j.job().rounds[0].promptPath, "utf8");
     assert.match(prompt, /^# LOGIN/m);
-    for (const line of ["`hrv whoiam`", "`hrv refresh-all`", "`hrv login --no-open`", "`hrv select 9`", "`hrv theme info --json`"]) assert.ok(prompt.includes(line), line);
+    for (const line of ["`hrv whoiam`", "`hrv refresh-all`", "`hrv login --no-open --org 9`", "`hrv select 9`", "`hrv theme info --json`"]) assert.ok(prompt.includes(line), line);
+    assert.match(prompt, /KHÔNG so theo tên hiển thị/, "OrgSelect is matched by org id, never by display name");
     assert.ok(!/--since \d{10,}/.test(prompt), "the block carries no pre-computed --since: the worker takes t0 itself");
     assert.match(prompt, /otp-fetch\.mjs --now/);
     assert.match(prompt, /otp-fetch\.mjs --since <t0> --wait 120 --job /);
@@ -100,6 +101,21 @@ describe("hrv token preflight", () => {
     assert.equal(j.job().rounds.length, 1);
   });
 
+  test("the owner can order one extra login with --relogin --owner-quote, never a third", () => {
+    const w = world();
+    const j = initJob(w);
+    const theme = themeFolder(w);
+    assert.equal(attempt(w, j, "terminal-7", ["--cwd", theme], { LEADER_TOKEN_PROBE: FAIL() }).code, 0);
+    const noQuote = attempt(w, j, "terminal-7", ["--cwd", theme, "--allow-busy", "--allow-extra-round", "--reason", "retry", "--relogin"], { LEADER_TOKEN_PROBE: FAIL() });
+    assert.equal(noQuote.code, 2, noQuote.stderr);
+    const second = attempt(w, j, "terminal-7", ["--cwd", theme, "--allow-busy", "--allow-extra-round", "--reason", "retry", "--relogin", "--owner-quote", "login lại đi"], { LEADER_TOKEN_PROBE: FAIL() });
+    assert.equal(second.code, 0, second.stderr);
+    assert.equal(j.job().rounds[1].login.relogin, "login lại đi");
+    const third = attempt(w, j, "terminal-7", ["--cwd", theme, "--allow-busy", "--allow-extra-round", "--reason", "retry", "--relogin", "--owner-quote", "lần nữa"], { LEADER_TOKEN_PROBE: FAIL() });
+    assert.equal(third.code, 4, third.stderr);
+    assert.equal(j.job().rounds.length, 2);
+  });
+
   test("a LOGIN round whose worker died still spent the job's one login", () => {
     const w = world();
     const j = initJob(w);
@@ -117,19 +133,19 @@ describe("hrv token preflight", () => {
     assert.equal(j.job().rounds.length, 1, "no second login round was recorded");
   });
 
-  test("the LOGIN block says what to do when OrgSelect of services@ lacks the org: no other org, no hrv select of another org, NEEDS_INPUT", () => {
+  test("the LOGIN block matches OrgSelect by org id, and only then refuses another org with NEEDS_INPUT", () => {
     const w = world();
     const j = initJob(w);
     const theme = themeFolder(w);
     assert.equal(attempt(w, j, "terminal-7", ["--cwd", theme], { LEADER_TOKEN_PROBE: FAIL() }).code, 0);
     const prompt = fs.readFileSync(j.job().rounds[0].promptPath, "utf8");
-    const step = prompt.split(/\r?\n/).find((l) => /^7\. Trang OrgSelect/.test(l));
+    const step = prompt.split(/\r?\n/).find((l) => /^7\. Chọn org/.test(l));
     assert.ok(step, "an OrgSelect step exists");
-    assert.match(step, /OrgSelect của `services@f1genz\.com` KHÔNG có org 9/);
+    assert.match(step, /tìm org theo SỐ 9 trong DOM/);
+    assert.match(step, /KHÔNG so theo tên hiển thị/);
     assert.match(step, /KHÔNG chọn org khác/);
     assert.match(step, /KHÔNG `hrv select` org khác/);
     assert.match(step, /STATUS: NEEDS_INPUT/);
-    assert.match(step, /tên các shop thấy được/);
   });
 
   test("the LOGIN block takes the machine-wide login lock first and releases it after the clipboard is cleared", () => {
