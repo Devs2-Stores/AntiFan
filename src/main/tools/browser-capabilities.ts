@@ -39,7 +39,7 @@ import { COMPARE_DEFAULT_TOLERANCE_PERCENT, mintCompareReceipt, type CompareRece
 import { ThemeQaRepairCoordinator } from '../qa/theme-qa-repair-coordinator';
 import type { CockpitPort } from './cockpit-port';
 import { registerCockpitCapabilities } from './cockpit-capabilities';
-import { confineWorkspaceRoot, confineWorkspaceRootStrict, extraFileRoots, extraRootNameRefusal, isLeaderLedgerFileName, EXTRA_ROOT_NO_OVERWRITE_EXTENSIONS } from '../qa/diagnostics-filter';
+import { confineWorkspaceRoot, confineWorkspaceRootStrict, extraFileRoots, extraRootNameRefusal, isLeaderLedgerFileName, EXTRA_ROOT_NO_OVERWRITE_EXTENSIONS, TRANSIENT_ASSET_5XX_CODE } from '../qa/diagnostics-filter';
 import { DEFAULT_QA_PROFILE } from '../qa/qa-thresholds';
 import { assertThemeWorkspaceRoot, assessWorkspaceRoot, describeNonThemeRoot, WORKSPACE_NOT_THEME_CODE } from '../qa/workspace-markers';
 import { registerQaProbeCapabilities } from './qa-probe-capabilities';
@@ -3777,6 +3777,12 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         if (report.execution === 'DEGRADED' || report.execution === 'COMPLETED' || report.execution === 'BLOCKED') {
           receiptExecution = report.execution;
         }
+        if (report.recovery) {
+          receiptRecovery = {
+            attempted: Math.max(receiptRecovery.attempted, report.recovery.attempted),
+            succeeded: Math.max(receiptRecovery.succeeded, report.recovery.succeeded),
+          };
+        }
         // Three-valued on purpose: a DEGRADED run (settle gaps, missing evidence)
         // is INCONCLUSIVE, not FAILED. The QA gate keeps itself armed on
         // QA_FAILED only, so collapsing INCONCLUSIVE into FAILED would pin the
@@ -3994,6 +4000,14 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         } else if (typeof report.summary?.scopedCriticalCount === 'number') {
           scopedCriticalCount = report.summary.scopedCriticalCount;
         }
+        if (report.transientAssetRetry && !report.transientAssetRetry.recovered && !errorCode) {
+          errorCode = TRANSIENT_ASSET_5XX_CODE;
+          errorReason = TRANSIENT_ASSET_5XX_CODE;
+          const assetSummary = report.transientAssetRetry.finalErrors
+            .map((e) => `${e.url} (${e.status !== undefined ? `HTTP ${e.status}` : e.errorText || e.kind})`)
+            .join(', ');
+          errorMessage = `${TRANSIENT_ASSET_5XX_CODE}: theme asset failed after ${report.transientAssetRetry.attempts} retry(s): ${assetSummary}`.slice(0, QA_RECEIPT_ERROR_MESSAGE_MAX);
+        }
         if (receiptExecution !== 'COMPLETED' && !errorCode) {
           // A degraded run must say why: the failing settle gate when there is one, else the evidence gaps.
           const settleFailure = settleFailureOf(report, undefined);
@@ -4091,6 +4105,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
               verdict: receiptVerdict,
               execution: receiptExecution,
               recovery: receiptRecovery,
+              ...(finalReport?.transientAssetRetry ? { transientAssetRetry: finalReport.transientAssetRetry } : {}),
               disposition: receiptDisposition,
               errorCode,
               errorMessage,

@@ -375,6 +375,194 @@ export function extractCorrelatableAssetFailures(
     })
     .filter((f) => f.url.length > 0);
 }
+
+/** Explicit reason code recorded when a theme CSS/JS asset fails transiently (CDN 5xx / timeout) across all bounded retries. */
+export const TRANSIENT_ASSET_5XX_CODE = 'TRANSIENT_ASSET_5XX' as const;
+
+export interface ThemeAssetNetworkCandidate {
+  url?: string;
+  validatedURL?: string;
+  resourceType?: string;
+  status?: number;
+  errorCode?: number;
+  errorText?: string;
+  errorDescription?: string;
+  failed?: boolean;
+  canceled?: boolean;
+  blockedReason?: string;
+  isMainFrame?: boolean;
+  origin?: string;
+  isFirstParty?: boolean;
+}
+
+export interface TransientThemeAssetFailure {
+  url: string;
+  resourceType: 'stylesheet' | 'script';
+  status?: number;
+  errorCode?: number;
+  errorText?: string;
+  kind: 'http_5xx' | 'timeout';
+}
+
+const TRANSIENT_TIMEOUT_RE = /(?:ERR_(?:CONNECTION_)?TIMED_OUT|ETIMEDOUT|\btimed?\s*out\b)/i;
+
+/**
+ * Return 'stylesheet' or 'script' when a network candidate represents a theme CSS/JS resource,
+ * otherwise null.
+ */
+export function classifyThemeCssJsResourceType(
+  rawUrl: string,
+  resourceType?: string
+): 'stylesheet' | 'script' | null {
+  const normType = typeof resourceType === 'string' ? resourceType.trim().toLowerCase() : '';
+  if (normType === 'stylesheet') return 'stylesheet';
+  if (normType === 'script') return 'script';
+  const cleanPath = stripUrlQuery(rawUrl).toLowerCase();
+  if (cleanPath.endsWith('.css')) return 'stylesheet';
+  if (cleanPath.endsWith('.js') || cleanPath.endsWith('.mjs')) return 'script';
+  return null;
+}
+
+function isFirstPartyOrThemeAsset(
+  candidate: Pick<ThemeAssetNetworkCandidate, 'origin' | 'isFirstParty'>,
+  rawUrl: string,
+  contextUrl: string,
+  assetHosts: readonly string[]
+): { ok: boolean; origin: string; isFirstParty: boolean } {
+  if (typeof candidate.isFirstParty === 'boolean') {
+    const origin = normalizeHostname(
+      typeof candidate.origin === 'string' && candidate.origin
+        ? candidate.origin
+        : computeOrigin(rawUrl, contextUrl).origin
+    );
+    return {
+      ok: candidate.isFirstParty || isThemeAssetHost(origin, assetHosts),
+      origin,
+      isFirstParty: candidate.isFirstParty,
+    };
+  }
+  const info = computeOrigin(rawUrl, contextUrl);
+  const origin = normalizeHostname(info.origin);
+  return {
+    ok: info.isFirstParty || isThemeAssetHost(origin, assetHosts),
+    origin,
+    isFirstParty: info.isFirstParty,
+  };
+}
+
+/**
+ * Extract transient CDN/network failures (HTTP 5xx or timeout) on first-party / theme-asset
+ * CSS and JS resources. Never classifies HTTP 4xx (e.g. 404 missing files), canceled/aborted
+ * requests, CSP/tracker blocks, main-frame documents, or third-party resources as transient.
+ */
+export function extractTransientThemeAssetFailures(
+  candidates: readonly unknown[] | undefined,
+  contextUrl: string,
+  assetHosts: readonly string[] = THEME_ASSET_HOSTS
+): TransientThemeAssetFailure[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const results: TransientThemeAssetFailure[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'object') continue;
+    const c = raw as ThemeAssetNetworkCandidate;
+    if (c.canceled === true || Boolean(c.blockedReason) || c.errorCode === -3) continue;
+    const rawUrl = typeof c.validatedURL === 'string' && c.validatedURL
+      ? c.validatedURL
+      : typeof c.url === 'string' ? c.url : '';
+    if (!rawUrl) continue;
+    if (c.isMainFrame === true || isSameDocumentUrl(rawUrl, contextUrl)) continue;
+    const resourceType = classifyThemeCssJsResourceType(rawUrl, c.resourceType);
+    if (!resourceType) continue;
+    if (!isFirstPartyOrThemeAsset(c, rawUrl, contextUrl, assetHosts).ok) continue;
+
+    const status = typeof c.status === 'number' && Number.isFinite(c.status) ? c.status : undefined;
+    const errorCode = typeof c.errorCode === 'number' && Number.isFinite(c.errorCode) ? c.errorCode : undefined;
+    const rawErrorText = typeof c.errorText === 'string' && c.errorText
+      ? c.errorText
+      : typeof c.errorDescription === 'string' && c.errorDescription ? c.errorDescription : undefined;
+
+    // 4xx (including 404 missing asset) is a real defect, never a transient network error.
+    if (status !== undefined && status >= 400 && status < 500) continue;
+
+    let kind: 'http_5xx' | 'timeout' | null = null;
+    if (status !== undefined && status >= 500 && status <= 599) {
+      kind = 'http_5xx';
+    } else if (
+      errorCode === -7 ||
+      errorCode === -118 ||
+      (rawErrorText !== undefined && TRANSIENT_TIMEOUT_RE.test(rawErrorText))
+    ) {
+      kind = 'timeout';
+    }
+    if (!kind) continue;
+
+    const sanitizedUrl = stripUrlQuery(rawUrl);
+    const key = `${sanitizedUrl}|${status ?? ''}|${kind}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push({
+      url: sanitizedUrl,
+      resourceType,
+      ...(status !== undefined ? { status } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(rawErrorText ? { errorText: sanitizeDiagnosticText(rawErrorText) } : {}),
+      kind,
+    });
+  }
+  return results;
+}
+
+/**
+ * Convert failed CDP NetworkLog entries for first-party / theme-asset CSS and JS files
+ * (HTTP >= 400 or non-canceled, non-blocked load failure) into NetworkFailureLike records
+ * so subresource HTTP 5xx and 404 responses are correlated into QA diagnostics and broken assets.
+ */
+export function extractNetworkLogThemeAssetFailures(
+  entries: readonly unknown[] | undefined,
+  contextUrl: string,
+  assetHosts: readonly string[] = THEME_ASSET_HOSTS
+): NetworkFailureLike[] {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const results: NetworkFailureLike[] = [];
+  const seen = new Set<string>();
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = raw as ThemeAssetNetworkCandidate;
+    if (e.canceled === true || Boolean(e.blockedReason) || e.errorCode === -3) continue;
+    const rawUrl = typeof e.url === 'string' && e.url
+      ? e.url
+      : typeof e.validatedURL === 'string' ? e.validatedURL : '';
+    if (!rawUrl) continue;
+    if (e.isMainFrame === true || isSameDocumentUrl(rawUrl, contextUrl)) continue;
+    if (!classifyThemeCssJsResourceType(rawUrl, e.resourceType)) continue;
+    const originCheck = isFirstPartyOrThemeAsset(e, rawUrl, contextUrl, assetHosts);
+    if (!originCheck.ok) continue;
+
+    const status = typeof e.status === 'number' && Number.isFinite(e.status) ? e.status : undefined;
+    const isHttpError = status !== undefined && status >= 400;
+    const isLoadError = e.failed === true;
+    if (!isHttpError && !isLoadError) continue;
+
+    const sanitizedUrl = stripUrlQuery(rawUrl);
+    const key = `${sanitizedUrl}|${status ?? e.errorText ?? 'failed'}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const errorDescription = isHttpError
+      ? `HTTP ${status}${e.errorText ? ` ${e.errorText}` : ''}`
+      : sanitizeDiagnosticText(e.errorText || e.errorDescription || 'Network load failed');
+    results.push({
+      validatedURL: rawUrl,
+      ...(status !== undefined ? { status } : {}),
+      errorCode: status !== undefined ? status : (typeof e.errorCode === 'number' ? e.errorCode : -2),
+      errorDescription,
+      isMainFrame: false,
+      origin: originCheck.origin,
+      isFirstParty: originCheck.isFirstParty,
+    });
+  }
+  return results;
+}
 /**
  * Confine a caller-supplied workspace root to the authoritative workspace
  * root. Traversal candidates ("../../.."), stray absolute paths, and empty

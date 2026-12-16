@@ -16,7 +16,17 @@ import { LayoutIntegrityEngine, type LayoutIntegrityResult, type LayoutIntegrity
 import { describeSweepOverflowCulprits, type SweepOverflowCulprit } from './sweep-overflow-culprits';
 import type { QaVerification, QaExecution, QaRecovery } from './qa-state';
 import { HsGateRules, HsEvaluationResult, HsRuleViolation } from './rules/hs-gate-rules';
-import { classifyDiagnostics, extractCorrelatableAssetFailures, extractDocumentHttpStatus, DiagnosticsInput, DiagnosticIssue } from './diagnostics-filter';
+import {
+  classifyDiagnostics,
+  extractCorrelatableAssetFailures,
+  extractDocumentHttpStatus,
+  extractNetworkLogThemeAssetFailures,
+  extractTransientThemeAssetFailures,
+  TRANSIENT_ASSET_5XX_CODE,
+  DiagnosticsInput,
+  DiagnosticIssue,
+  type TransientThemeAssetFailure,
+} from './diagnostics-filter';
 import { DomSemanticsScanner, type DomSemanticsScanResult } from './scanners/dom-semantics-scanner';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult, type VisualQualityFinding } from './scanners/visual-quality-scanner';
 import { formatInflightNote } from '../browser/first-party-network-tracker';
@@ -388,9 +398,22 @@ export interface ThemeQaReport {
   waivers?: QaWaiver[];
   /** Supplied waivers that matched no waivable rule; the run graded as if they were absent. */
   ignoredWaivers?: QaIgnoredWaiver[];
+  /** Bounded retry outcome when a theme CSS/JS asset failed with a transient CDN 5xx or timeout during load. */
+  transientAssetRetry?: ThemeQaTransientAssetRetry;
   /** Outcome of persisting the workspace receipt; set by the capability layer after the write. */
   receipt?: { written: boolean; path?: string; code?: string };
   createdAt: number;
+}
+
+export interface ThemeQaTransientAssetRetry {
+  retried: boolean;
+  attempts: number;
+  maxRetries: number;
+  recovered: boolean;
+  backoffMs: number[];
+  reasonCode?: typeof TRANSIENT_ASSET_5XX_CODE;
+  initialErrors: TransientThemeAssetFailure[];
+  finalErrors: TransientThemeAssetFailure[];
 }
 export interface ThemeQaWorkflowPorts {
   browser: BrowserControlPort;
@@ -435,9 +458,34 @@ export interface ThemeQaWorkflowPorts {
    * CPU post-processing and attribution run.
    */
   releaseViewportLock?: () => void | Promise<void>;
+  /** Maximum bounded retries when a theme CSS/JS asset returns transient CDN 5xx or timeout (default 2). */
+  transientAssetMaxRetries?: number;
+  /** Per-retry backoff delays in ms before reloading after a transient theme asset failure (default [750, 1500]). */
+  transientAssetRetryBackoffMs?: readonly number[];
 }
 
 export const DEFAULT_FS_QUIESCENCE_MS = 150;
+export const DEFAULT_TRANSIENT_ASSET_MAX_RETRIES = 2;
+export const DEFAULT_TRANSIENT_ASSET_BACKOFF_MS: readonly number[] = [750, 1500];
+
+async function waitTransientBackoff(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  if (!(delayMs > 0)) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /** Tighter settle barrier bounds for `mode: 'quick'` (caller `input.settle` overrides still win per field). */
 const QUICK_SETTLE_DEFAULTS: QaSettleOverrides = {
@@ -2393,16 +2441,26 @@ export class ThemeQaWorkflow {
         ? { ...input.target, documentGeneration: liveDocGenBeforeReload }
         : input.target;
 
-    const ownedReloadToken = `owned-qa-reload-${activeTarget.tabId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
     phaseClock.lap('prepare');
+    const maxTransientRetries = Math.max(
+      0,
+      Math.floor(this.ports.transientAssetMaxRetries ?? DEFAULT_TRANSIENT_ASSET_MAX_RETRIES)
+    );
+    const backoffSchedule =
+      Array.isArray(this.ports.transientAssetRetryBackoffMs) && this.ports.transientAssetRetryBackoffMs.length > 0
+        ? this.ports.transientAssetRetryBackoffMs
+        : DEFAULT_TRANSIENT_ASSET_BACKOFF_MS;
+
+    let reloadTarget: BrowserTarget = preReloadTarget;
+    let attemptIndex = 0;
     const runLoadAndSettle = async (rebindTarget: (newTarget: BrowserTarget) => void) => {
+      const ownedReloadToken = `owned-qa-reload-${reloadTarget.tabId}-${Date.now()}-${attemptIndex}-${Math.random().toString(36).slice(2, 8)}`;
       let reload: { reloaded: boolean; target: BrowserTarget; timedOut?: boolean; readyState?: string } | undefined;
       if (isQuickMode) {
         // Quick mode bounds reload tightly with softTimeout + a wall-clock Promise.race cap so a
         // background/unpresented tab never stalls 20-33s waiting on Chromium's throttled load/CDP path.
         const reloadPromise = Promise.resolve(
-          this.ports.reload(preReloadTarget, {
+          this.ports.reload(reloadTarget, {
             ownedReloadToken,
             timeoutMs: QUICK_RELOAD_TIMEOUT_MS,
             softTimeout: true,
@@ -2420,12 +2478,12 @@ export class ThemeQaWorkflow {
         if (raced.timedOut) {
           // Swallow any late rejection from the background reload so it cannot surface unhandled.
           void reloadPromise.catch(() => undefined);
-          const liveGen = this.ports.browser.getDocumentGeneration?.(preReloadTarget.tabId);
+          const liveGen = this.ports.browser.getDocumentGeneration?.(reloadTarget.tabId);
           reload = {
             reloaded: true,
             timedOut: true,
             target: {
-              ...preReloadTarget,
+              ...reloadTarget,
               ...(typeof liveGen === 'number' ? { documentGeneration: liveGen } : {}),
             },
           };
@@ -2433,7 +2491,7 @@ export class ThemeQaWorkflow {
           reload = raced.value;
         }
       } else {
-        reload = await this.ports.reload(preReloadTarget, { ownedReloadToken });
+        reload = await this.ports.reload(reloadTarget, { ownedReloadToken });
       }
       phaseClock.lap('reload');
       if (input.signal?.aborted) {
@@ -2442,7 +2500,7 @@ export class ThemeQaWorkflow {
       if (!reload || !reload.reloaded || !reload.target) {
         throw new CapabilityError('TARGET_STALE', 'Bound browser tab could not reach a load-complete document', {
           cause: 'tab-gone' satisfies TargetStaleCause,
-          tabId: preReloadTarget.tabId,
+          tabId: reloadTarget.tabId,
           canRebind: true,
           recovery: 'anti.browser.rebind_target',
         });
@@ -2608,15 +2666,6 @@ export class ThemeQaWorkflow {
       }
       return { receipt, missingCapability, failure: undefined };
     };
-    const loadPhase = isQuickMode
-      ? { result: await runLoadAndSettle(() => {}), isolation: undefined as TrackerIsolationOutcome | undefined }
-      : await this.withTrackerIsolation(preReloadTarget, runLoadAndSettle);
-    phaseClock.lap('settle');
-    const settleReceipt: VisualSettleReceiptExtended | undefined = loadPhase.result.receipt;
-    const settleMissingCapability = loadPhase.result.missingCapability;
-    let evidenceFailure: ThemeQaEvidenceFailure | undefined = loadPhase.result.failure;
-    const isolationOutcome = loadPhase.isolation;
-
     const checkAborted = () => {
       if (input.signal?.aborted) {
         throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', {
@@ -2658,29 +2707,134 @@ export class ThemeQaWorkflow {
       }
     };
 
-    checkAborted();
+    const readNetworkCursor = async (t: BrowserTarget): Promise<number | undefined> => {
+      if (typeof this.ports.browser.inspectNetwork !== 'function') return undefined;
+      try {
+        const res = await this.ports.browser.inspectNetwork(
+          { tabId: t.tabId, paneId: 'desktop', limit: 1, includeHeaders: false },
+          t
+        );
+        return typeof res?.highestSeq === 'number' && Number.isInteger(res.highestSeq) && res.highestSeq >= 0
+          ? res.highestSeq
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const readAttemptNetworkErrors = async (t: BrowserTarget, sinceSeq?: number): Promise<unknown[]> => {
+      if (typeof this.ports.browser.inspectNetwork !== 'function') return [];
+      try {
+        const res = await this.ports.browser.inspectNetwork(
+          {
+            tabId: t.tabId,
+            paneId: 'desktop',
+            ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+            status: 'error',
+            includeHeaders: false,
+            limit: 100,
+          },
+          t
+        );
+        return Array.isArray(res?.entries) ? res.entries : [];
+      } catch {
+        return [];
+      }
+    };
+
+    let loadPhase!: {
+      result: { receipt: VisualSettleReceiptExtended | undefined; missingCapability: boolean; failure: ThemeQaEvidenceFailure | undefined };
+      isolation?: TrackerIsolationOutcome;
+    };
     let freshDiagnostics: DiagnosticsInput = { console: [], failures: [] };
-    try {
-      const raw = this.ports.browser.diagnostics(activeTarget.tabId);
-      freshDiagnostics = {
-        console: Array.isArray(raw.console) ? (raw.console as DiagnosticsInput['console']) : [],
-        failures: Array.isArray(raw.failures) ? (raw.failures as DiagnosticsInput['failures']) : [],
-      };
-    } catch (error) {
-      rethrowTargetLifecycleError(error);
-      // Host without diagnostics support — classification runs on empty input
+    let contextUrl = '';
+    let initialTransientErrors: TransientThemeAssetFailure[] | undefined;
+    let finalTransientErrors: TransientThemeAssetFailure[] = [];
+    const appliedTransientBackoffs: number[] = [];
+
+    for (attemptIndex = 0; ; attemptIndex++) {
+      const attemptStartSeq = await readNetworkCursor(reloadTarget);
+      loadPhase = isQuickMode
+        ? { result: await runLoadAndSettle(() => {}), isolation: undefined as TrackerIsolationOutcome | undefined }
+        : await this.withTrackerIsolation(reloadTarget, runLoadAndSettle);
+      phaseClock.lap('settle');
+
+      checkAborted();
+      freshDiagnostics = { console: [], failures: [] };
+      try {
+        const raw = this.ports.browser.diagnostics(activeTarget.tabId);
+        freshDiagnostics = {
+          console: Array.isArray(raw.console) ? (raw.console as DiagnosticsInput['console']) : [],
+          failures: Array.isArray(raw.failures) ? (raw.failures as DiagnosticsInput['failures']) : [],
+        };
+      } catch (error) {
+        rethrowTargetLifecycleError(error);
+        // Host without diagnostics support — classification runs on empty input
+      }
+
+      // Post-reload context URL
+      contextUrl = '';
+      try {
+        const tabs = this.ports.browser.listTabs({ target: activeTarget });
+        const tab = Array.isArray(tabs) ? tabs.find((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === activeTarget.tabId)) : undefined;
+        if (tab && typeof tab.url === 'string') contextUrl = tab.url;
+      } catch (error) {
+        rethrowTargetLifecycleError(error);
+        // best-effort — entries mới đều mang origin/isFirstParty sẵn
+      }
+      const effectiveContextUrl = contextUrl || activeTarget.url || preReloadContextUrl;
+
+      const attemptNetworkErrors = await readAttemptNetworkErrors(activeTarget, attemptStartSeq);
+      const netThemeAssetFailures = extractNetworkLogThemeAssetFailures(attemptNetworkErrors, effectiveContextUrl);
+      if (netThemeAssetFailures.length > 0) {
+        const existingFailures = freshDiagnostics.failures ?? [];
+        const existingKeys = new Set(
+          existingFailures.map((f) => `${String(f.validatedURL || '').split(/[?#]/)[0]}|${f.status ?? f.errorCode ?? ''}`)
+        );
+        const merged = [...existingFailures];
+        for (const nf of netThemeAssetFailures) {
+          const key = `${String(nf.validatedURL || '').split(/[?#]/)[0]}|${nf.status ?? nf.errorCode ?? ''}`;
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            merged.push(nf);
+          }
+        }
+        freshDiagnostics = { ...freshDiagnostics, failures: merged };
+      }
+
+      const transientFailures = extractTransientThemeAssetFailures(
+        [...(freshDiagnostics.failures ?? []), ...attemptNetworkErrors],
+        effectiveContextUrl
+      );
+      finalTransientErrors = transientFailures;
+      if (transientFailures.length === 0) break;
+      if (!initialTransientErrors) initialTransientErrors = transientFailures;
+      if (attemptIndex >= maxTransientRetries || input.signal?.aborted) break;
+
+      const delayMs = Math.max(0, backoffSchedule[attemptIndex] ?? backoffSchedule[backoffSchedule.length - 1] ?? 1500);
+      appliedTransientBackoffs.push(delayMs);
+      await waitTransientBackoff(delayMs, input.signal);
+      checkAborted();
+      reloadTarget = activeTarget;
     }
 
-    // Post-reload context URL
-    let contextUrl = '';
-    try {
-      const tabs = this.ports.browser.listTabs({ target: activeTarget });
-      const tab = Array.isArray(tabs) ? tabs.find((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === activeTarget.tabId)) : undefined;
-      if (tab && typeof tab.url === 'string') contextUrl = tab.url;
-    } catch (error) {
-      rethrowTargetLifecycleError(error);
-      // best-effort — entries mới đều mang origin/isFirstParty sẵn
-    }
+    const settleReceipt: VisualSettleReceiptExtended | undefined = loadPhase.result.receipt;
+    const settleMissingCapability = loadPhase.result.missingCapability;
+    let evidenceFailure: ThemeQaEvidenceFailure | undefined = loadPhase.result.failure;
+    const isolationOutcome = loadPhase.isolation;
+    const transientAssetRetry: ThemeQaTransientAssetRetry | undefined =
+      appliedTransientBackoffs.length > 0 || finalTransientErrors.length > 0
+        ? {
+            retried: appliedTransientBackoffs.length > 0,
+            attempts: appliedTransientBackoffs.length,
+            maxRetries: maxTransientRetries,
+            recovered: finalTransientErrors.length === 0,
+            backoffMs: appliedTransientBackoffs,
+            ...(finalTransientErrors.length > 0 ? { reasonCode: TRANSIENT_ASSET_5XX_CODE } : {}),
+            initialErrors: initialTransientErrors ?? finalTransientErrors,
+            finalErrors: finalTransientErrors,
+          }
+        : undefined;
 
     // 3. Capture evidence from fresh activeTarget
     checkAborted();
@@ -4333,10 +4487,19 @@ export class ThemeQaWorkflow {
     // could not certify (unmeasured visual/interaction/CWV dimensions) now says so in place. Set
     // before the report is serialized so the staged report carries the same labels.
     summary.matrixVerdict = qaMatrix.verdict;
-    summary.certification = !isQuickMode && !hasMissingEvidence && qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL';
+    const transientAssetUnrecovered = Boolean(transientAssetRetry && !transientAssetRetry.recovered);
+    summary.certification = !isQuickMode && !hasMissingEvidence && !transientAssetUnrecovered && qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL';
     summary.certificationReasons = [];
     const certificationRemedies: ThemeQaCertificationRemedy[] = [];
     const isGreenfield = !isQuickMode && greenfieldReason !== undefined;
+    if (transientAssetUnrecovered && transientAssetRetry) {
+      const assetList = transientAssetRetry.finalErrors
+        .map((e) => `${e.url} (${e.status !== undefined ? `HTTP ${e.status}` : e.errorText || e.kind})`)
+        .join(', ');
+      summary.certificationReasons.push(
+        `${TRANSIENT_ASSET_5XX_CODE}: theme asset failed with transient CDN/network error after ${transientAssetRetry.attempts} retry(s): ${assetList}`
+      );
+    }
     if (isQuickMode) {
       summary.certificationReasons.push(
         'quick QA lane (mode="quick"): single-viewport smoke only; 7-width responsive sweep, visual-quality, image-frame, and state-matrix were skipped — run mode="certified" for full certification'
@@ -4437,6 +4600,7 @@ export class ThemeQaWorkflow {
       summary.scopedCriticalCount === 0 &&
       summaryVerdict === 'FAIL' &&
       !hasMissingEvidence &&
+      !transientAssetUnrecovered &&
       !summary.environment &&
       Object.values(qaMatrix.viewports).every((vp) => vp.measured && vp.verdict === 'PASS') &&
       (isGreenfield || allViewportsReceiptBacked)
@@ -4489,6 +4653,13 @@ export class ThemeQaWorkflow {
     const viewportsTested: ThemeQaViewportTested[] = isQuickMode
       ? [{ name: quickViewportName, width: quickViewportWidth, source: 'active' }]
       : buildViewportsTested(responsiveMap, qaMatrix, greenfieldReason !== undefined);
+    const baseRecovery = input.recovery ?? { attempted: 0, succeeded: 0 };
+    const reportRecovery = transientAssetRetry?.retried
+      ? {
+          attempted: baseRecovery.attempted + transientAssetRetry.attempts,
+          succeeded: baseRecovery.succeeded + (transientAssetRetry.recovered ? 1 : 0),
+        }
+      : baseRecovery;
     // 11. Generate PII-sanitized report JSON (RT-02 mitigation)
     const reportDataRaw = JSON.stringify(
       {
@@ -4504,7 +4675,8 @@ export class ThemeQaWorkflow {
         artifactIds: artifacts.map((item) => item.id),
         verification: verificationAxis,
         execution: executionAxis,
-        recovery: input.recovery ?? { attempted: 0, succeeded: 0 },
+        recovery: reportRecovery,
+        ...(transientAssetRetry ? { transientAssetRetry } : {}),
         evidenceCoverage,
         profile: effectiveProfile,
         thresholdsSource: resolvedThresholds.source,
@@ -4565,7 +4737,8 @@ export class ThemeQaWorkflow {
       ...(isolationOutcome ? { trackerIsolation: isolationOutcome } : {}),
       verification: verificationAxis,
       execution: executionAxis,
-      recovery: input.recovery ?? { attempted: 0, succeeded: 0 },
+      recovery: reportRecovery,
+      ...(transientAssetRetry ? { transientAssetRetry } : {}),
       evidenceCoverage,
       profile: effectiveProfile,
       qaMode: effectiveMode,

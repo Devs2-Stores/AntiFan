@@ -98,6 +98,13 @@ import type { BrowserSessionUserAgentMode } from '../browser/browser-session-par
 import type { JsDialogAnswer, JsDialogDescription } from '../browser/js-dialog-tracker';
 import type { AntiFanTab } from '../../shared/contracts';
 import { DEADLINES } from '../../shared/deadline-chain';
+import {
+  extractCorrelatableAssetFailures,
+  extractNetworkLogThemeAssetFailures,
+  extractTransientThemeAssetFailures,
+  TRANSIENT_ASSET_5XX_CODE,
+  type TransientThemeAssetFailure,
+} from '../qa/diagnostics-filter';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
 import { LayoutIntegrityEngine } from '../qa/scanners/layout-integrity-engine.js';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult } from '../qa/scanners/visual-quality-scanner.js';
@@ -11883,7 +11890,12 @@ export class BrowserControlPort {
       viewports?: Array<{ w: number; h: number }>;
       tabId?: string;
     },
-    options?: { signal?: AbortSignal; budgetMs?: number }
+    options?: {
+      signal?: AbortSignal;
+      budgetMs?: number;
+      transientAssetMaxRetries?: number;
+      transientAssetRetryBackoffMs?: readonly number[];
+    }
   ): Promise<Record<string, unknown>> {
     if (!params || !Array.isArray(params.routes) || params.routes.length === 0) {
       throw new CapabilityError('INVALID_ARGUMENT', 'routes must be a non-empty array of URLs or paths');
@@ -11948,6 +11960,69 @@ export class BrowserControlPort {
     });
     const budgetMs = options?.budgetMs ?? BATCH_MATRIX_BUDGET_MS;
     const routesThisCall = batchRoutesWithinBudget(resolved.length, customBreakpoints.length, budgetMs);
+    const maxTransientRetries = Math.max(0, Math.floor(options?.transientAssetMaxRetries ?? 2));
+    const transientBackoffs =
+      Array.isArray(options?.transientAssetRetryBackoffMs) && options.transientAssetRetryBackoffMs.length > 0
+        ? options.transientAssetRetryBackoffMs
+        : [750, 1500];
+    const waitBackoff = async (delayMs: number): Promise<void> => {
+      if (options?.signal?.aborted) return;
+      if (!(delayMs > 0)) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          options?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, delayMs);
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+    const readNetCursor = async (): Promise<number | undefined> => {
+      if (typeof this.host.getNetworkLog !== 'function') return undefined;
+      try {
+        const res = await this.host.getNetworkLog(tabId, { paneId: 'desktop', limit: 1, includeHeaders: false });
+        return typeof res?.highestSeq === 'number' && Number.isInteger(res.highestSeq) && res.highestSeq >= 0
+          ? res.highestSeq
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const readRouteAssetErrors = async (routeUrl: string, sinceSeq?: number) => {
+      let netEntries: unknown[] = [];
+      if (typeof this.host.getNetworkLog === 'function') {
+        try {
+          const res = await this.host.getNetworkLog(tabId, {
+            paneId: 'desktop',
+            ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+            status: 'error',
+            includeHeaders: false,
+            limit: 100,
+          });
+          netEntries = Array.isArray(res?.entries) ? res.entries : [];
+        } catch {
+          netEntries = [];
+        }
+      }
+      const diagFailures = typeof this.host.getDiagnostics === 'function'
+        ? (this.host.getDiagnostics(tabId)?.failures ?? [])
+        : [];
+      const netAsFailures = extractNetworkLogThemeAssetFailures(netEntries, routeUrl);
+      const transient = extractTransientThemeAssetFailures([...diagFailures, ...netEntries], routeUrl);
+      const allAssetFailures = extractCorrelatableAssetFailures([...diagFailures, ...netAsFailures], routeUrl);
+      const transientUrls = new Set(transient.map((t) => t.url));
+      const nonTransient = allAssetFailures.filter((f) => {
+        const clean = String(f.url || '').split(/[?#]/)[0] || '';
+        return !transientUrls.has(clean);
+      });
+      return { transient, nonTransient };
+    };
     const startedAt = Date.now();
     const perWidthScript = LayoutIntegrityEngine.getBrowserScanScript('sweep', { skipLayoutShift: true });
     const readBreakpoints = (sweep: Record<string, unknown> | undefined): Record<string, Record<string, unknown>> =>
@@ -11970,10 +12045,48 @@ export class BrowserControlPort {
           const nextRouteMs = Math.max(elapsed / routeResults.length, BATCH_ROUTE_NAV_COST_MS + customBreakpoints.length * BATCH_CELL_COST_MS);
           if (elapsed + nextRouteMs > budgetMs) break;
         }
-        const currentUrl = await this.getLiveTabUrl(tabId).catch(() => '');
-        if (url !== currentUrl) {
-          await this.navigate(target, url, tabId);
+        let initialTransient: TransientThemeAssetFailure[] | undefined;
+        let finalTransient: TransientThemeAssetFailure[] = [];
+        let nonTransientAssetFailures: Array<{ url: string; status?: number; errorText?: string }> = [];
+        const appliedBackoffs: number[] = [];
+
+        for (let attempt = 0; ; attempt++) {
+          const sinceSeq = await readNetCursor();
+          const currentUrl = await this.getLiveTabUrl(tabId).catch(() => '');
+          if (attempt === 0) {
+            if (url !== currentUrl) {
+              await this.navigate(target, url, tabId);
+            }
+          } else if (url !== currentUrl) {
+            await this.navigate(target, url, tabId);
+          } else {
+            await this.reload(target, tabId);
+          }
+          const observed = await readRouteAssetErrors(url, sinceSeq);
+          finalTransient = observed.transient;
+          nonTransientAssetFailures = observed.nonTransient;
+          if (finalTransient.length === 0) break;
+          if (!initialTransient) initialTransient = finalTransient;
+          if (attempt >= maxTransientRetries || options?.signal?.aborted) break;
+          const delayMs = Math.max(0, transientBackoffs[attempt] ?? transientBackoffs[transientBackoffs.length - 1] ?? 1500);
+          appliedBackoffs.push(delayMs);
+          await waitBackoff(delayMs);
         }
+
+        const transientAssetRetry =
+          appliedBackoffs.length > 0 || finalTransient.length > 0
+            ? {
+                retried: appliedBackoffs.length > 0,
+                attempts: appliedBackoffs.length,
+                maxRetries: maxTransientRetries,
+                recovered: finalTransient.length === 0,
+                backoffMs: appliedBackoffs,
+                ...(finalTransient.length > 0 ? { reasonCode: TRANSIENT_ASSET_5XX_CODE } : {}),
+                initialErrors: initialTransient ?? finalTransient,
+                finalErrors: finalTransient,
+              }
+            : undefined;
+
         const bpMap = readBreakpoints(await this.responsiveCheck({ tabId, customBreakpoints, perWidthScript }, target));
         let retries = 0;
         while (retries < BATCH_EMULATION_RETRIES) {
@@ -11983,12 +12096,19 @@ export class BrowserControlPort {
           Object.assign(bpMap, readBreakpoints(await this.responsiveCheck({ tabId, customBreakpoints: notApplied, perWidthScript }, target)));
         }
         const verdict = batchRouteVerdict(bpMap, customBreakpoints.length);
-        if (verdict.passed === false) failedRouteCount += 1;
-        else if (verdict.passed === null) unmeasuredRouteCount += 1;
+        const routePassed: boolean | null =
+          finalTransient.length > 0 || nonTransientAssetFailures.length > 0
+            ? false
+            : verdict.passed;
+        if (routePassed === false) failedRouteCount += 1;
+        else if (routePassed === null) unmeasuredRouteCount += 1;
         routeResults.push({
           route,
           url,
-          passed: verdict.passed,
+          passed: routePassed,
+          ...(finalTransient.length > 0 ? { reasonCode: TRANSIENT_ASSET_5XX_CODE } : {}),
+          ...(transientAssetRetry ? { transientAssetRetry } : {}),
+          ...(nonTransientAssetFailures.length > 0 ? { assetFailures: nonTransientAssetFailures } : {}),
           ...(verdict.unmeasured.length ? { unmeasured: verdict.unmeasured } : {}),
           ...(retries > 0 ? { emulationRetries: retries } : {}),
           breakpoints: bpMap,
