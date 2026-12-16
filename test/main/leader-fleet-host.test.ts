@@ -833,3 +833,63 @@ describe('release reaping', () => {
     host.stop();
   });
 });
+
+describe('autonomy pane observation', () => {
+  it('writes a fresh main.json on every tick only while the ledger opted in, listing Leaders of open jobs too', () => {
+    const dir = scratch();
+    const jobs = path.join(dir, 'jobs');
+    const ledger = path.join(dir, 'ledger');
+    const runs = path.join(dir, 'runs');
+    const autonomy = path.join(ledger, 'autonomy');
+    const main = path.join(autonomy, 'main.json');
+    fs.mkdirSync(runs, { recursive: true });
+    writeJob(jobs, 'orphaned', 'open', 'terminal-9');
+    writeJob(jobs, 'finished', 'verified', 'terminal-8');
+    const { spawnFn, spawnWatcher } = fakeSpawner();
+    const logs: string[] = [];
+    let clock = 1_000_000;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => jobs,
+      configDir: () => dir,
+      runsDir: () => runs,
+      ledgerDir: () => ledger,
+      spawnFn,
+      spawnWatcher,
+      now: () => clock,
+      keepWorkers: () => true,
+      log: (line) => logs.push(line),
+      paneObservation: { session: () => undefined, workspaces: () => [] },
+    });
+    try {
+      host.tick();
+      assert.equal(fs.existsSync(autonomy), false, 'nothing is written before the opt-in');
+
+      fs.mkdirSync(autonomy, { recursive: true });
+      fs.writeFileSync(path.join(autonomy, 'observe-main'), '', 'utf8');
+      host.tick();
+      assert.deepEqual(JSON.parse(fs.readFileSync(main, 'utf8')), {
+        schema: 1,
+        observedAt: 1_000_000,
+        pid: process.pid,
+        leaders: [{ terminal: 'terminal-1', state: 'absent' }, { terminal: 'terminal-9', state: 'absent' }],
+      });
+      clock += 60_000;
+      host.tick();
+      assert.deepEqual(JSON.parse(fs.readFileSync(main, 'utf8')).leaders, [
+        { terminal: 'terminal-1', state: 'absent', absentSince: 1_000_000 },
+        { terminal: 'terminal-9', state: 'absent', absentSince: 1_000_000 },
+      ], 'the done job of terminal-8 lists nobody');
+
+      fs.rmSync(main);
+      fs.mkdirSync(main);
+      clock += 60_000;
+      host.tick();
+      clock += 60_000;
+      host.tick();
+      assert.equal(logs.filter((line) => line.startsWith('autonomy pane observation not written')).length, 1, 'a repeated failure is logged once');
+    } finally {
+      host.stop();
+    }
+  });
+});

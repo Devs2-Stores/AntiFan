@@ -6,6 +6,7 @@ import { StorageLocations } from '../config/storage-locations';
 import { spawnOwned } from '../process/spawn-owned';
 import { applyOwnedPriority } from '../process/startup-priority';
 import { leaderJobsRoot } from './leader-jobs-board';
+import { createLeaderObservationRecorder, type LeaderPaneObservationPorts } from './leader-observations';
 import { LeaderRegistry } from './leader-registry';
 import { leaderRunsDir } from './leader-runtime';
 
@@ -351,6 +352,11 @@ export interface LeaderFleetHostOptions {
   ledgerDir?: () => string;
   /** Leaders whose watcher sees undelivered wake events; called only when that set changes. */
   onBacklog?: (rows: LeaderBacklog[]) => void;
+  /**
+   * Main's own view of each Leader pane for the opt-in autonomy ledger. Without it the host never writes
+   * `<ledgerDir>/autonomy/main.json`; with it, only while that ledger holds its `observe-main` marker.
+   */
+  paneObservation?: LeaderPaneObservationPorts;
   log?: (message: string) => void;
 }
 
@@ -377,6 +383,8 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
   const ledgerDirOf = options.ledgerDir ?? (() => path.join(path.dirname(configDirOf()), 'leader'));
   const keepWorkers = options.keepWorkers ?? (() => process.env.ANTIFAN_KEEP_LEADER_WORKERS === '1');
   const log = options.log ?? ((message: string) => console.log(`[leader-fleet-host] ${message}`));
+  const observer = options.paneObservation ? createLeaderObservationRecorder(options.paneObservation) : undefined;
+  let observationError = '';
 
   const watchers = new Map<string, Child>();
   const releasing = new Set<string>();
@@ -704,6 +712,37 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     log(`wake backlog: ${rows.map((row) => `${row.leader} ${row.pending} pending${row.reason ? ` (${row.reason})` : ''}`).join(', ')}`);
   };
 
+  /**
+   * Write Main's pane sample for the autonomy ledger. Every tick, not only when the orphan set changes:
+   * the reader needs a fresh `observedAt` and absence samples that keep coming, not a change notice.
+   * True while the ledger opted in, so the host keeps its active cadence: each sample then stays inside
+   * the reader's 90 s freshness bound and the 90 s gap that keeps an absence streak going.
+   */
+  const observePanes = (
+    leaders: readonly string[],
+    leaderSet: ReadonlySet<string>,
+    jobs: readonly FleetHostJob[],
+    runsDir: string,
+  ): boolean => {
+    if (!observer) return false;
+    // A Leader the registry dropped while its jobs stay open still owns them: listed, never as live.
+    const unregistered = jobs.flatMap((job) =>
+      job.leader && !leaderSet.has(job.leader) && !DONE_JOB_STATES[String(job.state ?? '')] ? [job.leader] : []);
+    try {
+      const written = observer.observe({ ledgerDir: ledgerDirOf(), runsDir, registered: leaders, unregistered, now: now() });
+      observationError = '';
+      return written !== null;
+    } catch (err) {
+      // Opted in but not written: the reader's freshness bound turns the old file into "no observation".
+      // Keyed by error code where there is one: the message names a new temporary file on every attempt.
+      const message = err instanceof Error ? err.message : String(err);
+      const key = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : message;
+      if (key !== observationError) log(`autonomy pane observation not written: ${message}`);
+      observationError = key;
+      return true;
+    }
+  };
+
   const tick = (): void => {
     const leaders = leadersOf();
     const leaderSet = new Set(leaders);
@@ -723,6 +762,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     for (const leader of wanted) ensureWatcher(leader);
     reportOrphanJobs(leaders, jobs, paneStateOf);
     reportBacklog(leaders);
+    const observing = observePanes(leaders, leaderSet, jobs, runsDir);
     let hasPendingReapCandidates = false;
     for (const map of reapRoot.values()) {
       if (map.size > 0) {
@@ -732,6 +772,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     }
     const hasOpenJobs = jobs.some((job) => !DONE_JOB_STATES[String(job.state ?? '')]);
     lastTickWasActive =
+      observing ||
       wanted.size > 0 ||
       watchers.size > 0 ||
       releasing.size > 0 ||
@@ -786,6 +827,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
       emptyReapState.clear();
       lastReapPass.clear();
       jobFileCache.clear();
+      observer?.reset();
     },
     tick,
   };
