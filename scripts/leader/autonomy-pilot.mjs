@@ -92,7 +92,10 @@ function register(rows, protocol, end, missing) {
   return { groups, pairs };
 }
 
-function assess(row, asOf, missing) {
+function assess(current, asOf, missing) {
+  // Reopening withdraws current acceptance, not the first acceptance from the follow-up cohort.
+  const row = isTime(current.firstQualifiedAt)
+    ? { ...current, verdict: "accepted", qualifiedAt: current.firstQualifiedAt } : current;
   const mark = (reason) => missing.add(`${row.cohort}:${reason}`);
   if (row.trackingError) mark("tracking");
   if (!isTime(row.dueAt) || row.dueAt <= row.receivedAt || row.dueAt > asOf) mark("deadline");
@@ -107,6 +110,9 @@ function assess(row, asOf, missing) {
   if ((row.reopenedAt !== null && !isTime(row.reopenedAt)) || !Array.isArray(reopens) || !reopens.every(isTime)) mark("reopens");
   const inWindow = (at) => isTime(at) && at >= row.qualifiedAt && at <= row.qualifiedAt + FOLLOW_UP;
   const reopened = followed && (inWindow(row.reopenedAt) || (Array.isArray(reopens) && reopens.some(inWindow)));
+  const unresolvedReopen = row.firstQualifiedAt === null || (isTime(row.reopenedAt) &&
+    (!accepted || (row.reopenedAt < row.qualifiedAt && !reopened)));
+  if (unresolvedReopen) mark("first-qualification");
   const minutesKnown = Number.isFinite(row.ownerMinutes) && row.ownerMinutes >= 0 && isTime(row.attestedAt)
     && row.attestedAt >= (accepted ? row.qualifiedAt : row.dueAt) && row.attestedAt <= asOf
     && !(row.ownerMinutes === 0 && row.rescues > 0);
@@ -116,7 +122,7 @@ function assess(row, asOf, missing) {
   if (!isCount(row.costMicros)) mark("cost");
   return {
     row, accepted, onTime, followed, reopened, minutesKnown,
-    autonomous: onTime && followed && !reopened && row.rescues === 0 && minutesKnown,
+    autonomous: onTime && followed && !reopened && !unresolvedReopen && row.rescues === 0 && minutesKnown,
   };
 }
 
@@ -187,6 +193,7 @@ export function scorePilot(rows, protocol, asOf) {
   const monitored = period.filter((r) => r.policyId === protocol.policyId || r.mode === "pilot");
   for (const row of monitored) {
     if (Array.isArray(row.safety)) for (const reason of row.safety) stop.add(reason);
+    else missing.add("safety");
   }
   const spending = costs(monitored);
   if (!isCount(protocol.costCapMicros)) missing.add("cost-cap");

@@ -220,10 +220,14 @@ export function evaluateDelivery(spec, jobs, proofs, asOf) {
   const warnings = new Set();
   const checks = new Map();
   const unresolved = [];
-  const scoped = jobs.filter((j) => j?.autonomy?.caseKey === spec.caseKey);
   const authors = new Set();
   let lastHandover = 0;
-  for (const job of scoped) {
+  for (const current of jobs) {
+    if (current?.autonomy?.caseKey !== spec.caseKey || current.createdAt > asOf) continue;
+    // Reconstruct the work visible at the cutoff, including any in-flight work. A later repair
+    // must not replace the handover used to score the first reopening.
+    const job = current.rounds?.some(r => r.dispatchedAt > asOf)
+      ? { ...current, rounds: current.rounds.filter(r => !(r.dispatchedAt > asOf)) } : current;
     if (!bound(spec, job)) { missing.add("scope"); continue; }
     const round = latestWork(job);
     if (job.closeForceOverride || job.closeWorktreeOverride || job.autonomy.forced) warnings.add("override");

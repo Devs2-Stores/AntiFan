@@ -250,8 +250,9 @@ export function learningStats(rows, jobs, asOf) {
   const windowStart = asOf - 7 * 24 * 60 * 60 * 1000;
   const groups = new Map();
   const failures = new Set();
-  for (const row of rows) {
-    if (!(row.receivedAt >= windowStart && row.receivedAt <= asOf)) continue;
+  const recent = rows.filter(r => r.receivedAt >= windowStart && r.receivedAt <= asOf);
+  recent.sort((a, b) => a.receivedAt - b.receivedAt || a.caseKey.localeCompare(b.caseKey));
+  for (const row of recent) {
     const { cohort, kind, mode, revision } = row;
     const key = JSON.stringify([cohort, kind, mode, revision]);
     if (!groups.has(key)) groups.set(key, { cohort, kind, mode, revision, cases: 0, retrieved: 0, rendered: 0, acknowledged: 0,
@@ -274,7 +275,7 @@ export function learningStats(rows, jobs, asOf) {
       else group.unknown++;
       if (acknowledged.some(({ d, job }) => job.closedAt <= asOf && job.lesson?.ok && job.lesson.caseId && job.lesson.packIds?.includes(d.packId))) group.outcomeLinked++;
     }
-    const keys = (row.failed ?? []).map((id) => JSON.stringify([key, row.projectId, row.scopeDigest, id]));
+    const keys = (row.failed ?? []).map((id) => JSON.stringify([cohort, kind, row.projectId, row.scopeDigest, id]));
     if (keys.some((id) => failures.has(id))) group.recurrences++;
     for (const id of keys) failures.add(id);
   }

@@ -102,6 +102,16 @@ for (const cli of ["omp", "agy"]) test(`${cli}: foreign pack cannot teach this c
   assert.equal(core.db.prepare("SELECT count(*) AS n FROM cases WHERE task=?").get(receipt.task).n, 1);
 });
 
+test("recurrence follows intake order across modes and revisions but never crosses project scope", () => {
+  const first = { cohort: "internal", kind: "adhoc", mode: "observe", revision: "a", projectId: "p",
+    scopeDigest: "scope", caseKey: "first", receivedAt: 10, failed: ["adhoc"] };
+  const repaired = { ...first, mode: "pilot", revision: "b", caseKey: "second", receivedAt: 20 };
+  const foreign = { ...repaired, projectId: "other", caseKey: "third", receivedAt: 30 };
+  const { groups } = learningStats([foreign, repaired, first], [], 100);
+  assert.equal(groups.find(g => g.mode === "observe").recurrences, 0);
+  assert.equal(groups.find(g => g.mode === "pilot").recurrences, 1);
+});
+
 test("no matching claim, unconfirmed transport, prompt mutation and non-member ACK never produce a link", (t) => {
   const { core, makeJob, promote, dispatch, close } = sandbox(t);
   const unknown = makeJob();

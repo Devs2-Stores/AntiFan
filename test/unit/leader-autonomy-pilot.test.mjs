@@ -101,6 +101,23 @@ test("reopening window begins at acceptance; a later reopen does not undo a froz
   assert.equal(score(rows).decision, "revise");
 });
 
+test("a repaired request is scored against its first acceptance, never as a clean second delivery", () => {
+  const rows = sample();
+  const r = rows[1];
+  r.firstQualifiedAt = r.qualifiedAt - 2_000;
+  r.reopenedAt = r.qualifiedAt - 1_000;
+  r.reopenTimes = [r.reopenedAt];
+  const result = score(rows);
+  assert.equal(result.metrics.pilot.reopened, 1);
+  assert.equal(result.metrics.pilot.autonomous, 7);
+  assert.equal(result.decision, "revise");
+  delete r.firstQualifiedAt;
+  const unresolved = score(rows);
+  assert.equal(unresolved.decision, "insufficient");
+  assert.ok(unresolved.missing.includes("feedback:first-qualification"));
+  assert.equal(unresolved.metrics.pilot.autonomous, 7);
+});
+
 test("recruitment closes at 14 days; deadlines and the full 48 hours must pass", () => {
   const rows = sample();
   assert.equal(score(rows, end - 1).decision, "insufficient");

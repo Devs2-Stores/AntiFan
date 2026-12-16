@@ -52,7 +52,7 @@ function delivery(row, jobs, asOf) {
   const result = evaluateDelivery(spec, jobs, proofs, asOf);
   if (spec.reopenTimes.length) {
     const prior = evaluateDelivery({ ...spec, reopenedAt: null }, jobs, proofs, spec.reopenTimes[0]);
-    if (prior.verdict === 'accepted') result.firstQualifiedAt = prior.qualifiedAt;
+    result.firstQualifiedAt = prior.qualifiedAt;
   }
   if (spec.mode === 'pilot' && jobs.length) {
     const owner = readOwner(root, row.caseKey);

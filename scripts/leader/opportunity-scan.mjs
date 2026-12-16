@@ -41,7 +41,10 @@ function evaluate(dir, auth, history, now) {
     state: "proposed", decisionDueAt: Math.min(slot + WEEK, best.expiresAt),
   } : null;
   return { yearWeek, createdAt: now, proposal, signalCount: signals.length, gaps, coverage, improvements, insufficient,
-    observations: signals.map((signal) => [signalKey(signal), signal.observedAt]) };
+    // Consume only evidence behind the published hypothesis. A later, independently
+    // approved export may complete an underpowered arm; never pool two exports.
+    observations: signals.filter(s => s.source === best?.source && s.needCode === best.needCode)
+      .map(s => [signalKey(s), s.observedAt]) };
 }
 
 export function scanOpportunities(root, now = Date.now(), { preview = false, scheduled = false } = {}) {

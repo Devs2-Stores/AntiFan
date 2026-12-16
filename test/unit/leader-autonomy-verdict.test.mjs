@@ -37,7 +37,7 @@ function fixture(t, checks = ["adhoc"]) {
   };
   const round = add("work");
   let seq = 0;
-  function save(checkId = "adhoc", result = "PASS", overrides = {}, work = round) {
+  function save(checkId = "adhoc", result = "PASS", overrides = {}, work = round, recordedAt = now()) {
     const measuredAt = work.report.checkedAt + 100 + ++seq;
     const measurement = {
       adhoc: { passed: 5, failed: result === "FAIL" ? 1 : 0 },
@@ -53,7 +53,7 @@ function fixture(t, checks = ["adhoc"]) {
     const json = JSON.stringify(artifact);
     fs.writeFileSync(artifactPath, json);
     const entry = work.verification[checkId] = {
-      status: result, at: now(), evidence: [{ path: artifactPath, sha256: digest(json), bytes: Buffer.byteLength(json) }],
+      status: result, at: recordedAt, evidence: [{ path: artifactPath, sha256: digest(json), bytes: Buffer.byteLength(json) }],
       ...(checkId === "sheet" ? { from: "verify-sheet", changedCells: [{}], claimedCount: 1, foreign: [], added: [], removed: [] } : {}),
     };
     const proof = recordProof(root, spec, job, work, {
@@ -168,6 +168,21 @@ test("adhoc can prove a local deliverable only by hashing the file inside the pr
   assert.throws(() => save("adhoc", "PASS", { measurement: { ...measurement, productPath: `../${path.basename(root)}/${productPath}` } }));
   save("adhoc", "PASS", { measurement });
   assert.equal(evaluate().verdict, "accepted");
+});
+
+test("a later repair and a new job cannot erase qualification at the first reopen", (t) => {
+  const { spec, job, round, add, save, evaluate, root } = fixture(t);
+  const accepted = round.report.checkedAt + 200;
+  const reopened = accepted + 100;
+  save("adhoc", "PASS", {}, round, accepted);
+  const repair = add("followup");
+  save("adhoc", "PASS", {}, repair);
+  spec.reopenedAt = reopened;
+  assert.equal(evaluate().verdict, "accepted");
+  const later = { ...job, job: "later-job", createdAt: reopened + 1, rounds: [] };
+  const prior = evaluateDelivery({ ...spec, reopenedAt: null }, [job, later], readProofs(root, spec.caseKey), reopened);
+  assert.equal(prior.qualifiedAt, accepted);
+  assert.equal(prior.verdict, "accepted");
 });
 
 test("reopening, expiry, stale generation, missing marks and a superseding retry invalidate success", (t) => {

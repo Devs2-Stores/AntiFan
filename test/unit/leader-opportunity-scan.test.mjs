@@ -175,6 +175,20 @@ describe("matched settled comparisons", () => {
     assert.ok(!JSON.stringify(proposal).includes(doc.orders[0].checkoutKey));
   });
 
+  it("allows previously insufficient clips in a complete fresh export without counting them twice", (t) => {
+    const { root, allow } = sandbox(t);
+    const doc = affiliate();
+    allow({ doc: { ...doc, clips: doc.clips.slice(2), orders: doc.orders.slice(2) } });
+    const first = scanOpportunities(root, NOW);
+    assert.equal(first.proposal, null);
+    assert.equal(first.insufficient[0].reason, "insufficient-clips");
+    doc.generatedAt = NOW + WEEK - DAY;
+    allow({ doc });
+    const next = scanOpportunities(root, NOW + WEEK);
+    assert.deepEqual(next.proposal?.sample, { candidate: 5, control: 5 });
+    assert.equal(next.proposal.evidence.delta, 24);
+  });
+
   it("never rescues an ambiguous, incomplete, duplicated, weak or incomparable arm", (t) => {
     const { root, allow } = sandbox(t);
     const variants = {
