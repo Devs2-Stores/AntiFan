@@ -23,14 +23,20 @@ function hasTicket(jobs, tickets) {
 function evidence(root, key, jobs) {
   const steps = readSteps(root, key);
   const receipts = new Map();
+  const unresolved = [];
   for (const { job } of jobs) {
     for (const r of job.rounds) {
-      requireState(r.worker?.cli === 'local' && r.receipt && r.receipt.job === job.job && r.receipt.round === r.n &&
-        !receipts.has(r.receipt.stepId), 'Unknown or duplicate worker receipt');
+      if (r?.worker?.cli !== 'local' || !r.receipt || r.receipt.job !== job.job || r.receipt.round !== r.n ||
+          receipts.has(r.receipt.stepId)) {
+        unresolved.push('invalid-receipt');
+        continue;
+      }
       receipts.set(r.receipt.stepId, digest(JSON.stringify(r.receipt)));
     }
   }
-  const unresolved = steps.filter(s => s.status !== 'confirmed' || receipts.get(s.stepId) !== s.receiptDigest).map(s => s.stepId);
+  for (const s of steps) {
+    if (s.status !== 'confirmed' || receipts.get(s.stepId) !== s.receiptDigest) unresolved.push(s.stepId);
+  }
   if (receipts.size !== steps.length) unresolved.push('receipt-mismatch');
   return { steps, unresolved };
 }
@@ -99,7 +105,7 @@ function recoverySnapshot(root, spec, host, entries) {
   const shift = readShift(root, owner.shiftId);
   const pane = host.leaders.find(p => p.terminal === owner.actor.terminal);
   const samples = pane?.state === 'absent' && Number.isSafeInteger(pane.absentSince) ? [pane.absentSince, host.observedAt] : [host.observedAt];
-  const observations = samples.map(observedAt => ({ terminal: owner.actor.terminal, ompSessionId: owner.actor.ompSessionId,
+  const observations = samples.map(observedAt => ({ terminal: owner.actor.terminal, ompSessionId: pane?.ompSessionId ?? owner.actor.ompSessionId,
     observedAt, state: pane?.state ?? 'unknown' }));
   const linked = boundJobs(key, entries);
   const { unresolved, steps } = evidence(root, key, linked);
@@ -195,10 +201,10 @@ export function recoveryAlerts(root, leader, entries, now = Date.now()) {
 // A hold takes no lock, so a concurrent writer can fail one attempt. Every attempt adds
 // its own marker, so retrying never lifts or duplicates authority.
 const TRANSIENT_HOLD = new Set(['AUTONOMY_UNSAFE_STATE_FILE', 'AUTONOMY_STATE_CHANGED']);
-function holdDurably(root, id, actor) {
+function holdDurably(root, id, actor, decisionRef) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return holdShift(root, id, actor, Date.now());
+      return holdShift(root, id, actor, Date.now(), decisionRef);
     } catch (err) {
       if (attempt >= 6 || !(TRANSIENT_HOLD.has(err.message) || ['EPERM', 'EBUSY', 'EACCES'].includes(err.code))) throw err;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
@@ -207,6 +213,13 @@ function holdDurably(root, id, actor) {
 }
 
 export async function shiftCommand(root, cmd, f, session) {
+  if (cmd === 'hold') {
+    // The owner can stop a signed shift even if Main is offline. No other command uses this path.
+    const decision = f.decision && ownerDocument(root, f.decision, 'hold', f.shift);
+    requireState(session || typeof decision?.ownerDecisionRef === 'string', 'Verified stop required');
+    const { shift, draining } = holdDurably(root, f.shift, session?.actor, decision?.ownerDecisionRef);
+    return { heldAt: shift.heldAt, draining };
+  }
   const { actor, host } = session;
   if (cmd === 'shift') {
     const subject = localJson(f.spec).subject;
@@ -219,10 +232,6 @@ export async function shiftCommand(root, cmd, f, session) {
     return { shiftId: shift.shiftId, expiresAt: shift.expiresAt, cases: cases.length };
   }
   const id = f.shift;
-  if (cmd === 'hold') {
-    const { shift, draining } = holdDurably(root, id, actor);
-    return { heldAt: shift.heldAt, draining };
-  }
   const shift = readShift(root, id);
   requireState(sameActor(shift.owner, actor) || sameActor(shift.fallback, actor), 'Foreign shift');
   if (cmd === 'resume') {

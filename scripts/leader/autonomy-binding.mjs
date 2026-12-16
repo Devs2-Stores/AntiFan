@@ -85,6 +85,8 @@ export function bindCase(flags, subject) {
   if (spec.source === 'feedback') requireState(flags.get('no-sheet')?.[0] === true || typeof flags.get('snapshot-file')?.[0] === 'string',
     'Pilot intake cannot fetch a live sheet');
   const { actor, workspace } = actorFromMain(root);
+  const relative = path.relative(workspace, fs.realpathSync.native(jobsRoot()));
+  requireState(path.isAbsolute(relative) || relative.split(path.sep)[0] === '..', 'Jobs root must be outside the workspace');
   const owner = readOwner(root, caseKey);
   requireState(sameActor(owner.actor, actor) && actor.terminal === subject.leaderTerminal, 'Not the active Leader');
   activeShift(root, spec, owner);

@@ -194,12 +194,14 @@ export function readShift(root, shiftId) {
 }
 
 /** Lock-free; each call adds a durable marker. It never cancels a step already past its final check. */
-export function holdShift(root, shiftId, actor, now) {
+export function holdShift(root, shiftId, actor, now, signedDecisionRef) {
   const shift = readShift(root, shiftId);
-  requireState(isTime(now) && now >= shift.startedAt && (sameActor(actor, shift.owner) || sameActor(actor, shift.fallback)),
-    "HOLD_DENIED");
+  const signed = signedDecisionRef !== undefined;
+  requireState(isTime(now) && now >= shift.startedAt && (signed ? signedDecisionRef === shift.ownerDecisionRef
+    : sameActor(actor, shift.owner) || sameActor(actor, shift.fallback)), "HOLD_DENIED");
   const marker = shiftPath(root, shiftId).replace(/\.json$/, `.${randomUUID()}.hold`);
-  persist(marker, "autonomy-hold/1", { shiftId, heldAt: now, actor: actorRef(actor) });
+  persist(marker, "autonomy-hold/1", { shiftId, heldAt: now, actor: actorRef(signed ? shift.owner : actor),
+    ...(signed ? { signedDecisionRef } : {}) });
   // A present lock means one admitted step may still deliver, or its writer died: reconcile before resume.
   const draining = shift.caseKeys.filter((key) => fs.lstatSync(path.join(caseDir(root, key), "owner.lock"), { throwIfNoEntry: false }));
   return { shift: readShift(root, shiftId), draining };

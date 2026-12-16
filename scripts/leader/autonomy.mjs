@@ -14,7 +14,7 @@ import { shiftCommand, reconcile, claim } from './autonomy-shift.mjs';
 const usage = {
   intake: 'spec', touch: 'case-key event', digest: 'as-of', verdict: 'case-key as-of',
   describe: 'workspace plan', schedule: 'export', 'pilot-summary': 'policy protocol as-of',
-  shift: 'spec', next: 'shift', notify: 'shift', hold: 'shift', resume: 'shift decision',
+  shift: 'spec', next: 'shift', notify: 'shift', hold: 'shift decision', resume: 'shift decision',
   reconcile: 'case-key', claim: 'case-key expected-epoch',
 };
 
@@ -27,12 +27,14 @@ function cutoff(value) {
 }
 
 async function execute(cmd, args) {
-  if (cmd === '--help' || cmd === 'help') return { commands: usage, optional: ['as-of'] };
+  if (cmd === '--help' || cmd === 'help') return { commands: usage, optional: ['as-of', 'hold:decision'] };
   if (!Object.hasOwn(usage, cmd)) throw new Error('Unknown command; see --help');
   const names = usage[cmd].split(' ');
   const options = Object.fromEntries(names.map(k => [k, { type: 'string' }]));
   const { values: f, tokens } = parseArgs({ args, options, tokens: true });
-  if (tokens.length !== Object.keys(f).length || names.some(k => k !== 'as-of' && !f[k])) throw new Error(`Expected ${usage[cmd]}`);
+  if (tokens.length !== Object.keys(f).length || names.some(k => k !== 'as-of' && !(cmd === 'hold' && k === 'decision') && !f[k])) {
+    throw new Error(`Expected ${usage[cmd]}`);
+  }
   const root = autonomyRoot();
   const key = f['case-key'];
   const asOf = cutoff(f['as-of']);
@@ -62,15 +64,11 @@ async function execute(cmd, args) {
       const protocol = ownerDocument(root, f.protocol, 'protocol', f.policy);
       if (protocol.policyId !== f.policy) throw new Error('Policy mismatch');
       const report = digestReport(asOf);
-      // Reopening retracts today's delivery, but its first acceptance must still
-      // be counted in the denominator for the 48-hour follow-up.
-      const rows = report.rows.map(row => row.firstQualifiedAt
-        ? { ...row, verdict: 'accepted', qualifiedAt: row.firstQualifiedAt } : row);
-      return { ...scorePilot(rows, protocol, asOf), asOf, learning: report.learning, opportunity: report.opportunity };
+      return { ...scorePilot(report.rows, protocol, asOf), asOf, learning: report.learning, opportunity: report.opportunity };
     }
     case 'reconcile': return reconcile(root, readCase(root, key));
     case 'claim': return claim(root, readCase(root, key), Number(f['expected-epoch']));
-    default: return shiftCommand(root, cmd, f, actorFromMain(root));
+    default: return shiftCommand(root, cmd, f, cmd === 'hold' && f.decision ? null : actorFromMain(root));
   }
 }
 

@@ -190,7 +190,7 @@ describe('createLeaderObservationRecorder', () => {
     assert.deepEqual(written?.leaders, Object.keys(cases).map((terminal) => ({ terminal, state: 'unknown' })));
   });
 
-  it('calls a pane absent only with no session and no run file, and dates the streak from its first sample', () => {
+  it('requires a missing session and no surviving run, and dates the streak from its first sample', () => {
     const w = world();
     writeRun(w, 'terminal-runleft');
     const recorder = createLeaderObservationRecorder(w.ports);
@@ -213,6 +213,27 @@ describe('createLeaderObservationRecorder', () => {
     assert.equal(recorder.observe(w.input(late + 90_000, ['terminal-gone'])), null);
     optIn(w.ledgerDir);
     assert.deepEqual(observe(late + 120_000)?.[0], { terminal: 'terminal-gone', state: 'absent' }, 'opting out forgets the streak');
+  });
+
+  it('dates a closed pane with a retained dead run, but never infers absence from a stale heartbeat or ended flag alone', () => {
+    const w = world();
+    const recorder = createLeaderObservationRecorder(w.ports);
+    const sample = (offset: number) => recorder.observe(w.input(NOW + offset, [], ['terminal-old']))?.leaders[0];
+    writeRun(w, 'terminal-old', { state: 'ended' });
+    assert.equal(sample(0)?.state, 'unknown');
+    writeRun(w, 'terminal-old', { updatedAt: NOW - 600_000 });
+    assert.equal(sample(60_000)?.state, 'unknown');
+    const gone = { state: 'ended', pid: OMP_PID + 1 };
+    writeRun(w, 'terminal-old', gone);
+    assert.deepEqual(sample(120_000), { terminal: 'terminal-old', state: 'absent', ompSessionId: 'omp-terminal-old' });
+    sample(180_000);
+    assert.equal(sample(240_000)?.absentSince, NOW + 120_000);
+    writeRun(w, 'terminal-old', { ...gone, state: 'running', ompSessionId: 'new-run' });
+    assert.deepEqual(sample(300_000), { terminal: 'terminal-old', state: 'absent', ompSessionId: 'new-run' });
+    writeRun(w, 'terminal-old', { ...gone, terminalSessionId: 'wrong' });
+    assert.equal(sample(360_000)?.state, 'unknown');
+    writeRun(w, 'terminal-old', { ...gone, state: 'invalid' });
+    assert.equal(sample(420_000)?.state, 'unknown');
   });
 
   it('never calls a pane absent when the runs folder cannot be read', () => {

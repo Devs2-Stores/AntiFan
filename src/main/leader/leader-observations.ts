@@ -18,9 +18,9 @@ import { RUN_STALE_MS } from '../run/run-state-service';
  * - `live` is claimed only for a registered Leader whose Manager session is running under
  *   `project:<projectId>`, whose project has exactly one attached workspace, and whose fresh OMP run
  *   file (live pid, same terminal) runs in that workspace.
- * - `absent` needs both halves of "gone": no Manager session and no run file in a readable runs folder.
- *   A lookup that throws, a malformed or stale run file or a project that does not match is `unknown`,
- *   never absent: a failed read is not evidence of absence.
+ * - `absent` requires no Manager session, plus either no run file or a valid retained run whose PID
+ *   is demonstrably gone. A stale heartbeat or an ended flag alone never proves absence. Retained
+ *   runs carry their OMP session ID so the reader cannot transfer another session's work.
  * - `absentSince` is the first of consecutive absent samples at most {@link OBSERVATION_MAX_GAP_MS}
  *   apart, kept in memory only. A gap, a restart, a state change, a pane no longer listed, an opt-out or
  *   a failed write starts the streak over, and a streak of one sample carries no `absentSince`, so two
@@ -168,7 +168,7 @@ export function writeMainObservation(autonomyDir: string, observation: MainObser
 
 export function createLeaderObservationRecorder(ports: LeaderPaneObservationPorts): LeaderObservationRecorder {
   const alive = ports.isPidAlive ?? isPidAlive;
-  /** Terminal -> first sample of its absence streak, for the panes absent in the last written sample. */
+  // Do not splice observations of a recycled terminal or a different retained run into one streak.
   let streaks = new Map<string, number>();
   let lastObservedAt: number | undefined;
 
@@ -187,7 +187,11 @@ export function createLeaderObservationRecorder(ports: LeaderPaneObservationPort
       return unknown;
     }
     const run = readRunFile(runsDir, terminal, now, alive);
-    if (!session) return run.kind === 'missing' ? { terminal, state: 'absent' } : unknown;
+    if (!session) {
+      if (run.kind === 'missing') return { terminal, state: 'absent' };
+      if (run.kind === 'gone') return { terminal, state: 'absent', ompSessionId: run.ompSessionId };
+      return unknown;
+    }
     if (!registered || session.state !== 'running' || run.kind !== 'run') return unknown;
     const ownerKey = session.ownerKey;
     if (typeof ownerKey !== 'string' || !ownerKey.startsWith(PROJECT_OWNER_PREFIX)) return unknown;
@@ -233,8 +237,9 @@ export function createLeaderObservationRecorder(ports: LeaderPaneObservationPort
       listed.add(terminal);
       const pane = classify(terminal, registered.has(terminal), runsDir, now);
       if (pane.state === 'absent') {
-        const since = previous.get(terminal) ?? now;
-        next.set(terminal, since);
+        const identity = `${terminal}:${pane.ompSessionId ?? ''}`;
+        const since = previous.get(identity) ?? now;
+        next.set(identity, since);
         if (since < now) pane.absentSince = since;
       }
       leaders.push(pane);
@@ -258,6 +263,7 @@ export function createLeaderObservationRecorder(ports: LeaderPaneObservationPort
 type RunFileRead =
   | { kind: 'missing' }
   | { kind: 'invalid' }
+  | { kind: 'gone'; ompSessionId: string }
   | { kind: 'run'; ompSessionId: string; pid: number; cwd: string };
 
 const MISSING_RUN: RunFileRead = { kind: 'missing' };
@@ -290,9 +296,11 @@ function readRunFile(runsDir: string | null, terminal: string, now: number, aliv
   const { ompSessionId, pid, cwd, state, updatedAt } = run;
   if (run.schema !== 1 || run.terminalSessionId !== terminal) return INVALID_RUN;
   if (typeof ompSessionId !== 'string' || !ACTOR_ID_RE.test(ompSessionId) || !isPid(pid)) return INVALID_RUN;
-  if (typeof cwd !== 'string' || !cwd || typeof state !== 'string' || !LIVE_RUN_STATES.has(state)) return INVALID_RUN;
-  if (typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt)) return INVALID_RUN;
-  if (updatedAt - now > RUN_FUTURE_TOLERANCE_MS || now - updatedAt > RUN_STALE_MS || !alive(pid)) return INVALID_RUN;
+  if (typeof cwd !== 'string' || !cwd || typeof state !== 'string' || !(LIVE_RUN_STATES.has(state) || state === 'ended')) return INVALID_RUN;
+  if (typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt) || updatedAt <= 0 ||
+      updatedAt - now > RUN_FUTURE_TOLERANCE_MS) return INVALID_RUN;
+  if (!alive(pid)) return { kind: 'gone', ompSessionId };
+  if (state === 'ended' || now - updatedAt > RUN_STALE_MS) return INVALID_RUN;
   return { kind: 'run', ompSessionId, pid, cwd };
 }
 

@@ -50,6 +50,8 @@ export function performAction(workspace, plan, approved, jobDir, n, readOnly) {
   const productPath = staged ? `isolated-r${n}.txt` : plan.file;
   if (staged) {
     if (!Number.isSafeInteger(n) || n < 1 || fs.realpathSync.native(jobDir) !== path.resolve(jobDir)) throw new Error('Invalid staging path');
+    const relative = path.relative(fs.realpathSync.native(workspace), jobDir);
+    if (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') throw new Error('Staging inside the workspace is forbidden');
     const file = path.join(jobDir, productPath);
     fs.writeFileSync(file, output, { flag: 'wx', mode: 0o600, flush: true });
     if (digest(localBytes(file)) !== target.outputDigest) throw new Error('Staged file did not round-trip');

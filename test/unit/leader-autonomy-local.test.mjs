@@ -32,6 +32,17 @@ test('stage applies one literal edit only in the job folder; replay never overwr
   assert.equal(fs.readdirSync(jobs).length, 1);
 });
 
+test('a misconfigured job directory cannot stage into the source workspace', () => {
+  const { workspace, plan } = fixture();
+  const target = describeAction(workspace, plan);
+  const nested = path.join(workspace, 'jobs');
+  fs.mkdirSync(nested);
+  for (const dir of [workspace, nested]) {
+    assert.throws(() => performAction(workspace, plan, target, dir, 1, false));
+    assert.equal(fs.existsSync(path.join(dir, 'isolated-r1.txt')), false);
+  }
+});
+
 test('read-only comparison is bound to exact input, project and expected bytes, with no workspace writes', () => {
   const { workspace, jobs, source } = fixture();
   const plan = { action: 'compare', file: 'component.js', expected: digest('different') };

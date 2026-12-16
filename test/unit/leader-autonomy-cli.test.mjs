@@ -42,12 +42,13 @@ function fixture() {
   const root = path.join(w.root, 'leader', 'autonomy');
   const owner = { terminal: 'terminal-1', projectId: 'test', ompSessionId: 'session1' };
   const fallback = { ...owner, terminal: 'terminal-2', ompSessionId: 'session2' };
-  function observe(absentFor = null) {
+  function observe(absentFor = null, retainedSession = undefined) {
     const now = Date.now();
     const leaders = [owner, fallback].map(actor => {
       if (actor === owner && absentFor !== null) {
-        fs.rmSync(path.join(w.runs, `${actor.terminal}.json`), { force: true });
-        return { terminal: actor.terminal, state: 'absent', absentSince: now - absentFor };
+        if (retainedSession) writeRun(w, actor.terminal, { ompSessionId: retainedSession, state: 'ended', cwd: workspace });
+        else fs.rmSync(path.join(w.runs, `${actor.terminal}.json`), { force: true });
+        return { terminal: actor.terminal, state: 'absent', absentSince: now - absentFor, ompSessionId: retainedSession };
       }
       writeRun(w, actor.terminal, { ompSessionId: actor.ompSessionId, state: 'running', pid: process.pid, cwd: workspace });
       return { ...actor, state: 'live', pid: process.pid, shellPid: process.pid, ownerKey: 'project:test', workspacePath: workspace };
@@ -199,7 +200,9 @@ test('only the designated successor may take over, never stage or resend an ambi
   age(180000);
   observe(119000);
   assert.equal(refusal(), 'AUTONOMY_MORE_OBSERVATIONS');
-  observe(120000);
+  observe(120000, 'different-session');
+  assert.equal(refusal(), 'AUTONOMY_OWNER_NOT_ABSENT');
+  observe(120000, owner.ompSessionId);
   const recovery = run(ac, 'reconcile', '--case-key', caseKey);
   assert.equal(recovery.action, 'claim', recovery.reasonCode);
   const first = run(ac, 'notify', '--shift', 'shift-1');
@@ -220,6 +223,24 @@ test('only the designated successor may take over, never stage or resend an ambi
   edit.env.ANTIFAN_TERMINAL_SESSION_ID = edit.fallback.terminal;
   edit.observe(120000);
   assert.notEqual(edit.invoke(ac, 'claim', '--case-key', edit.caseKey, '--expected-epoch', '1').status, 0);
+});
+
+test('a signed emergency stop works without Main, cannot approve work or survive a fresh resume', () => {
+  const { data, shift, run, invoke, signed, observe, assess, dispatch } = enroll();
+  const launch = dispatch(assess());
+  fs.unlinkSync(path.join(data, 'main.json'));
+  const payload = { ownerDecisionRef: shift.ownerDecisionRef };
+  const stop = ['hold', '--shift', shift.shiftId, '--decision'];
+  assert.notEqual(invoke(ac, ...stop, signed('resume', shift.shiftId, payload)).status, 0);
+  const decision = signed('hold', shift.shiftId, payload);
+  const { heldAt } = run(ac, ...stop, decision);
+  observe();
+  assert.notEqual(invoke(CLI, ...launch).status, 0);
+  run(ac, 'resume', '--shift', shift.shiftId, '--decision', signed('resume', shift.shiftId, {
+    ownerDecisionRef: 'fresh', approvedAt: heldAt + 1, expiresAt: shift.expiresAt, reconciled: true,
+  }));
+  assert.notEqual(invoke(ac, ...stop, decision).status, 0);
+  assert.equal(run(ac, 'next', '--shift', shift.shiftId).decisions[0].action, 'run');
 });
 
 test('a held shift or a stopped trial still lets the current owner park, and nothing else', () => {
