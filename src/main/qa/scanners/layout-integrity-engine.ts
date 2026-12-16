@@ -65,7 +65,12 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
 
   const ELEMENT_CAP = 15000;
   const RUN_CAP = 12000;
-  const SWEEP_CAP = 60;
+  // Keeps stride = floor(vh * 0.8) (continuous >=20% viewport overlap, never skipping bands) while
+  // covering long documentation/guide pages on narrow mobile viewports (e.g. 44123px@375x667 = 83
+  // steps, 47337px@320x568 = 105 steps) and still fail-closing infinite/pathological pages.
+  const SWEEP_CAP = 200;
+  const SWEEP_TIME_BUDGET_MS = 2000;
+  const SWEEP_LAYOUT_DRIFT_PX = 2;
   const WARNING_CAP_PER_KIND = 10;
   // Responsive sweeps read geometry at every width; resizing leaves layout-shift entries of its own
   // in the buffer, so the witness only runs on the one scan taken at the page's own width.
@@ -472,7 +477,8 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
     else window.scrollTo({ top: y, left: 0, behavior: 'instant' });
     return scroller === 'body' ? body.scrollTop : window.scrollY;
   };
-  const pageHeight = scroller === 'body' ? body.scrollHeight : Math.max(doc.scrollHeight, body.scrollHeight);
+  const readPageHeight = () => (scroller === 'body' ? body.scrollHeight : Math.max(doc.scrollHeight, body.scrollHeight));
+  const pageHeight = readPageHeight();
   const docHScrollable = doc.scrollWidth > doc.clientWidth + 1;
   // Visible part of an element's border box after every clipping ancestor (null: clipped away).
   const clippedRect = (el, r) => {
@@ -2024,10 +2030,33 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
     if (scroller) {
       for (let y = stride; y < maxScroll + stride; y += stride) steps.push(Math.min(y, maxScroll));
     }
+    let sweepCapped = false;
     if (steps.length > SWEEP_CAP) {
+      sweepCapped = true;
       stats.truncated = true;
       stats.truncatedReasons.push('sweep steps ' + steps.length + ' > ' + SWEEP_CAP);
       steps.length = SWEEP_CAP;
+    }
+    const stepTargets = new Array(steps.length);
+    for (let s = 0; s < steps.length; s++) stepTargets[s] = [];
+    const lastStepIdx = steps.length - 1;
+    for (let t = 0; t < targets.length; t++) {
+      const tg = targets[t];
+      if (tg.fixed) {
+        stepTargets[0].push(t);
+        if (steps.length > 1) stepTargets[1].push(t);
+        continue;
+      }
+      const minS = Math.max(0, Math.floor((tg.vis.top - vh - SWEEP_LAYOUT_DRIFT_PX) / stride));
+      const maxS = Math.min(lastStepIdx, Math.floor((tg.vis.bottom + SWEEP_LAYOUT_DRIFT_PX) / stride));
+      for (let s = minS; s <= maxS; s++) {
+        const sy = steps[s];
+        if (tg.vis.bottom > sy - SWEEP_LAYOUT_DRIFT_PX && tg.vis.top < sy + vh + SWEEP_LAYOUT_DRIFT_PX) stepTargets[s].push(t);
+      }
+      if (lastStepIdx > maxS) {
+        const sy = steps[lastStepIdx];
+        if (tg.vis.bottom > sy - SWEEP_LAYOUT_DRIFT_PX && tg.vis.top < sy + vh + SWEEP_LAYOUT_DRIFT_PX) stepTargets[lastStepIdx].push(t);
+      }
     }
     const done = new Set();
     const reportedOwners = new Set();
@@ -2180,6 +2209,7 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
       }
     }
     const checkFixedStickyLayerCollisions = (scrollTag) => {
+      if (layerCandidates.length < 2) return;
       const layers = [];
       for (let i = 0; i < layerCandidates.length; i++) {
         const l = layerCandidates[i];
@@ -2259,17 +2289,51 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
         });
       }
     }
+    const checkSweepLayoutStable = (stage, atY) => {
+      const curVw = window.innerWidth || (doc ? doc.clientWidth : 0);
+      const curVh = window.innerHeight || (doc ? doc.clientHeight : 0);
+      if (Math.abs(curVw - vw) > SWEEP_LAYOUT_DRIFT_PX || Math.abs(curVh - vh) > SWEEP_LAYOUT_DRIFT_PX) {
+        stats.truncated = true;
+        stats.truncatedReasons.push('viewport changed during sweep ' + stage + ' at scrollY=' + Math.round(atY) + ' (' + vw + 'x' + vh + ' -> ' + curVw + 'x' + curVh + ')');
+        return false;
+      }
+      const curH = readPageHeight();
+      if (Math.abs(curH - pageHeight) > SWEEP_LAYOUT_DRIFT_PX) {
+        stats.truncated = true;
+        stats.truncatedReasons.push('page height changed during sweep ' + stage + ' at scrollY=' + Math.round(atY) + ' (' + pageHeight + ' -> ' + curH + ')');
+        return false;
+      }
+      return true;
+    };
+    const sweepT0 = performance.now();
+    let sweepTimedOut = false;
+    let sweepLayoutChanged = false;
+    let lastGot = 0;
     for (let s = 0; s < steps.length; s++) {
+      if (s > 0) {
+        const sweepElapsed = performance.now() - sweepT0;
+        if (sweepElapsed > SWEEP_TIME_BUDGET_MS) {
+          sweepTimedOut = true;
+          stats.truncated = true;
+          stats.truncatedReasons.push('sweep time budget exceeded (' + Math.round(sweepElapsed) + 'ms > ' + SWEEP_TIME_BUDGET_MS + 'ms at step ' + s + '/' + steps.length + ')');
+          break;
+        }
+      }
       const want = steps[s];
       const got = s === 0 ? 0 : scrollToY(want);
-      // At the end of the page content sits as high as it ever gets, so whatever a bottom bar
-      // covers here it covers at every offset (the mirror of a top bar at page load).
-      const atEnd = s === steps.length - 1 && (!scroller || Math.abs(got - maxScroll) <= 2);
+      if (!checkSweepLayoutStable('before step', got)) {
+        sweepLayoutChanged = true;
+        break;
+      }
       if (Math.abs(got - want) > 2) {
         stats.truncated = true;
         stats.truncatedReasons.push('page did not scroll to ' + want + ' (at ' + got + ')');
         break;
       }
+      lastGot = got;
+      // At the end of the page content sits as high as it ever gets, so whatever a bottom bar
+      // covers here it covers at every offset (the mirror of a top bar at page load).
+      const atEnd = !sweepCapped && s === steps.length - 1 && (!scroller || Math.abs(got - maxScroll) <= 2);
       stats.sweepSteps++;
       if (s > 0) checkFixedStickyLayerCollisions('at scrollY=' + Math.round(got));
       // Bars that can hide a band of a line here: an opaque top bar at page load, a bottom bar at
@@ -2291,7 +2355,9 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
           }
         }
       }
-      for (let t = 0; t < targets.length; t++) {
+      const stepList = stepTargets[s];
+      for (let ti = 0; ti < stepList.length; ti++) {
+        const t = stepList[ti];
         if (done.has(t)) continue;
         const tg = targets[t];
         if (tg.fixed && s > 0) { done.add(t); continue; }
@@ -2379,15 +2445,25 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
           push({ kind: kind, severity: 'critical', selector: getSelector(tg.owner), details: tg.label + ' is covered by ' + getSelector(first.by) + (first.sticky ? ' (fixed/sticky bar ' + first.sticky + ')' : '') + ' at page y=' + Math.round(at + (tg.fixed ? 0 : got)), rect: toRect({ left: tg.vis.left, top: tg.vis.top, right: tg.vis.right, bottom: tg.vis.bottom }) });
         }
       }
+      if (!checkSweepLayoutStable('after step', got)) {
+        sweepLayoutChanged = true;
+        break;
+      }
+    }
+    if (!sweepCapped && !sweepTimedOut && !sweepLayoutChanged && !stats.truncated && scroller && Math.abs(lastGot - maxScroll) > 2) {
+      stats.truncated = true;
+      stats.truncatedReasons.push('sweep did not reach page end (' + Math.round(lastGot) + ' < ' + Math.round(maxScroll) + ')');
     }
     // A sticky box is stuck only inside a window of offsets that the sweep strides can step over:
     // probe once just after each sticky layer first reaches its top offset.
-    for (let o = 0; o < stickyOnsets.length; o++) {
-      const want = stickyOnsets[o];
-      if (want <= 0 || want > maxScroll || steps.some((v) => Math.abs(v - want) < 2)) continue;
-      const got = scrollToY(want);
-      if (Math.abs(got - want) > 2) continue;
-      checkFixedStickyLayerCollisions('at scrollY=' + Math.round(got));
+    if (!sweepTimedOut && !sweepLayoutChanged) {
+      for (let o = 0; o < stickyOnsets.length; o++) {
+        const want = stickyOnsets[o];
+        if (want <= 0 || want > maxScroll || steps.some((v) => Math.abs(v - want) < 2)) continue;
+        const got = scrollToY(want);
+        if (Math.abs(got - want) > 2) continue;
+        checkFixedStickyLayerCollisions('at scrollY=' + Math.round(got));
+      }
     }
     // A fixed layer spanning the viewport with its own opaque surface hides the page at every
     // scroll offset: what lies under it was deferred at each step and never came clear. A modal or
@@ -2669,7 +2745,8 @@ export class LayoutIntegrityEngine {
    * 7. covered text / covered controls, swept over the full page (occlusion, sticky-obstruction)
    * 8. layout-shift witness (buffered entries, read synchronously; warning)
    *
-   * A truncated scan (element, text-run or sweep cap reached, or a page that would not scroll)
+   * A truncated scan (element, text-run or sweep cap reached, sweep time budget exceeded,
+   * page height or viewport changed during sweep, or a page that would not scroll)
    * is reported in `stats.truncated` / `stats.truncatedReasons`; a detector that throws is
    * listed in `stats.failedDetectors`.
    *
