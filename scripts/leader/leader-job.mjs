@@ -312,8 +312,9 @@ Commands
        the # Việc section after {{TASK}} was already filled; refused once a round exists). --customer-file holds customer-
        written text (dashboard message, devNote, comments): it is fenced by untrusted.mjs and placed before the task text.
   quick-dispatch --slug S (--task TEXT | --task-file FILE) (--worker TERMINAL | --auto-create-worker [--cwd DIR] [--worker-title TITLE])
-       [--title "<text>"] [--cli agy|omp] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--no-send]
+       [--title "<text>"] [--cli agy|omp] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--queue|--no-queue] [--no-send]
        Atomic 1-call adhoc init + fill-task + (optional terminal.create) + dispatch. Keeps every RAM/CPU/queue/owner/pane guard.
+       With --auto-create-worker --queue, capacity cap or terminal.create burst/pressure limits enqueue a durable FIFO ticket (auto-creating the pane on drain); without --queue, refusals exit non-zero with structured JSON (jobDir, errorCode, reasons, next).
   help
        Alias for --help.
   worker-status [args...]
@@ -618,8 +619,7 @@ Commands
        Refused (exit 4) while any worker terminal of the job is still open after that: terminal.close each first, then close.
        Legacy headless rounds are stopped automatically by writing <runDir>/stop and waiting for state stopped.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
-       A worker whose OMP has ended gets --settle-ms (default 5000) for its run file to go away (close-worker.mjs now waits
-       for that file too and says run-file-lingering when it stays). --without-done also closes a verified job whose
+       A worker whose OMP has ended, or a pane already removed from leader-terminals.json (or just closed by close-worker) while debounced terminal-sessions.json flushes, gets --settle-ms (default 6000) to settle before close refuses. --without-done also closes a verified job whose
        latest report is PENDING (a final state that never gets a close round), once the user agreed to leave it Pending.
        An ad-hoc job reaches closed from state verified (record --kind adhoc PASS|WARN first). One left in worker_dead has
        no valid round to check: dispatch a new round to a fresh worker, or, once the user says the work stops,
@@ -1692,8 +1692,12 @@ export function checkWorkerOwner(registry, worker, allowNoOwner, leader = null) 
   if (allowNoOwner) return "allowed";
   throw new CliError(
     EXIT.REFUSED,
-    `worker ${worker} is filed under no AntiFan project (registry ownerKey "${ownerKey}"), so its OMP cannot reach the AntiFan browser tools (MCP antifan-browser not connected). Close it with close-worker.mjs ${worker}, create it again in a folder that has a project (for example E:/Work/customizes), then dispatch; pass --allow-no-owner only for a task that needs no browser tool`,
-    { worker, ownerKey },
+    `worker ${worker} is filed under no AntiFan project (registry ownerKey "${ownerKey}"), so its OMP cannot reach the AntiFan browser tools (MCP antifan-browser not connected). Close it with close-worker.mjs ${worker}, then open the folder as an AntiFan project, create it again in a folder that has a project (for example E:/Work/customizes), or use quick-dispatch --auto-create-worker; pass --allow-no-owner only for a task that needs no browser tool`,
+    {
+      worker,
+      ownerKey,
+      next: `close ${worker} (close-worker.mjs ${worker}), then open the folder as an AntiFan project, use quick-dispatch --auto-create-worker, or retry dispatch with --allow-no-owner if no browser tool is needed`,
+    },
   );
 }
 
@@ -1960,7 +1964,7 @@ function buildFlagsFromQueuedPayload(payload, baseFlags) {
   return sub;
 }
 
-async function drainLeaderDispatchQueue(flags, { silent = false } = {}) {
+export async function drainLeaderDispatchQueue(flags, { silent = false, createWorker = null, dispatchOpts = {} } = {}) {
   const queueDir = spawnQueueDirOf(flags);
   const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
   const q = new SpawnQueue({
@@ -1979,10 +1983,28 @@ async function drainLeaderDispatchQueue(flags, { silent = false } = {}) {
     if (ticket.kind === "headless" || ticket.payload?.headless) {
       throw new Error("headless workers were removed; dispatch without --headless");
     }
-    const subFlags = buildFlagsFromQueuedPayload(ticket.payload || {}, flags);
+    const payload = ticket.payload || {};
+    const subFlags = buildFlagsFromQueuedPayload(payload, flags);
+    let createdPane = false;
+    if (!payload.worker && payload.autoCreateWorker) {
+      const createCwd = payload.cwd || process.cwd();
+      const createName = payload.workerTitle || ticket.jobName || path.basename(createCwd);
+      const info =
+        typeof createWorker === "function"
+          ? await createWorker({ cwd: createCwd, name: createName, title: createName, queue: false, leader: ticket.leaderId ?? null })
+          : await createWorkerPaneLive({ cwd: createCwd, name: createName, queue: false, env: process.env });
+      if (info?.queued === true || !info?.sessionId) {
+        const reasons = Array.isArray(info?.reasons) ? info.reasons.join("; ") : "worker pane unavailable";
+        throw new Error(`auto-create-worker on drain did not return sessionId (${reasons})`);
+      }
+      subFlags.set("worker", [info.sessionId]);
+      createdPane = info.reused !== true;
+    }
     let captured = null;
     await cmdDispatch(subFlags, {
+      ...dispatchOpts,
       skipLoadGate: true,
+      ...(createdPane ? { isNewlyCreatedPane: true, requireSent: !payload.noSend } : {}),
       suppressEmit: silent,
       onEmit: (obj) => {
         captured = obj;
@@ -6962,7 +6984,7 @@ async function cmdClose(flags) {
       worktreeOverride = { at: Date.now(), reason: closeReason, path: job.worktree.path, dirty: dirty.length };
     }
   }
-  const settleMs = Number(one(flags, "settle-ms") ?? 5000);
+  const settleMs = Number(one(flags, "settle-ms") ?? 6000);
   if (!Number.isFinite(settleMs) || settleMs < 0) throw new CliError(EXIT.USAGE, "--settle-ms must be a number >= 0");
   const runsDir = runsDirOf(flags);
   const activeHeadless = liveHeadlessRounds(job);
@@ -7012,15 +7034,44 @@ async function cmdClose(flags) {
   }
   const closeConfigDir = one(flags, "config-dir") || defaultDirs().configDir;
   const readLive = () => liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job), indexTerminalSessions(readTerminalSessions(closeConfigDir)));
+  // A worker already removed from leader-terminals.json (with no OMP run file) may still appear in debounced
+  // terminal-sessions.json for up to ~5 s; wait within settleMs before refusing or calling close-worker again.
+  const isSettlingClose = (rows) => {
+    if (!rows.length) return false;
+    const reg = readRegistry(closeConfigDir);
+    const workersMap = reg && typeof reg.workers === "object" && !Array.isArray(reg.workers) ? reg.workers : null;
+    return rows.every((w) => {
+      if (w.runState === "ended") return true;
+      if (!workersMap) return false;
+      return !Object.hasOwn(workersMap, w.terminal) && readRun(runsDir, w.terminal) === null;
+    });
+  };
+  const sleepClosePoll = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pollUntilLiveClears = async (windowMs) => {
+    for (const until = Date.now() + windowMs; live.length && Date.now() < until; ) {
+      await sleepClosePoll(200);
+      live = readLive();
+    }
+  };
   let live = readLive();
-  for (const until = Date.now() + settleMs; !keep && live.length && live.every((w) => w.runState === "ended") && Date.now() < until; ) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  for (const until = Date.now() + settleMs; !keep && live.length && isSettlingClose(live) && Date.now() < until; ) {
+    await sleepClosePoll(200);
     live = readLive();
   }
   let autoClosed = null;
   if (live.length && !keep) {
     autoClosed = autoCloseWorkers(live.map((w) => w.terminal), flags);
     live = readLive();
+    if (live.length && settleMs > 0 && Array.isArray(autoClosed?.lines)) {
+      const closedIds = new Set(
+        autoClosed.lines
+          .filter((l) => l && typeof l === "object" && l.type === "close" && (l.result === "closed" || l.result === "already-gone") && typeof l.terminal === "string")
+          .map((l) => l.terminal),
+      );
+      if (live.every((w) => closedIds.has(w.terminal))) {
+        await pollUntilLiveClears(settleMs);
+      }
+    }
   }
   if (live.length && !keep) {
     throw new CliError(
@@ -7920,9 +7971,63 @@ async function cmdSend(flags) {
   return finish({ round: out.round, worker: out.worker, mode: out.mode, delivered, reportPath: out.reportPath, ...(ok ? {} : { note: `round ${out.round} is dispatched but the pane did not take the text: terminal.write the dispatch input yourself` }) }, ok);
 }
 
+function parseMcpToolError(e) {
+  const rawMessage = String(e?.message ?? e ?? "");
+  let parsed = e?.parsed && typeof e.parsed === "object" ? e.parsed : null;
+  if (!parsed) {
+    const trimmed = rawMessage.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj && typeof obj === "object") parsed = obj;
+      } catch {}
+    }
+  }
+  const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
+  const details = errObj?.details && typeof errObj.details === "object" ? errObj.details : errObj;
+  const errorCode = String(
+    e?.extra?.errorCode ||
+      errObj?.code ||
+      (typeof e?.code === "string" && e.code ? e.code : null) ||
+      (/\b(TERMINAL_LIMIT|CAPACITY|MINT_BURST|LOW_MEMORY|HOST_PRESSURE|TERMINAL_SCOPE_UNRESOLVED|EXECUTION_ERROR)\b/.exec(rawMessage)?.[1] ?? "TERMINAL_CREATE_FAILED"),
+  );
+  const reason =
+    typeof e?.extra?.reason === "string"
+      ? e.extra.reason
+      : typeof details?.reason === "string"
+        ? details.reason
+        : null;
+  const reasons = Array.isArray(e?.extra?.reasons)
+    ? e.extra.reasons.map(String)
+    : Array.isArray(details?.reasons)
+      ? details.reasons.map(String)
+      : [];
+  const canQueue =
+    typeof e?.extra?.canQueue === "boolean"
+      ? e.extra.canQueue
+      : typeof details?.canQueue === "boolean"
+        ? details.canQueue
+        : errorCode === "TERMINAL_LIMIT" || /canQueue|TERMINAL_LIMIT/i.test(rawMessage);
+  const retryAfterMs =
+    typeof e?.extra?.retryAfterMs === "number"
+      ? e.extra.retryAfterMs
+      : typeof details?.retryAfterMs === "number"
+        ? details.retryAfterMs
+        : undefined;
+  const message =
+    typeof errObj?.message === "string" && errObj.message.trim()
+      ? errObj.message.trim()
+      : rawMessage.slice(0, 300);
+  return { errorCode, reason, reasons, canQueue, retryAfterMs, message };
+}
+
 async function createWorkerPaneLive({ cwd, name, title, queue = false, env = process.env }) {
   if (!hasDispatchBridgeCandidate(env)) {
-    throw new CliError(EXIT.REFUSED, "cannot --auto-create-worker: AntiFan MCP bridge config not found (create worker pane manually with terminal.create)");
+    throw new CliError(
+      EXIT.REFUSED,
+      "cannot --auto-create-worker: AntiFan MCP bridge config not found (create worker pane manually with terminal.create)",
+      { errorCode: "BRIDGE_UNAVAILABLE", reason: "BRIDGE_UNAVAILABLE", canQueue: false },
+    );
   }
   const absCwd = path.resolve(cwd || process.cwd());
   const workerName = typeof name === "string" && name.trim() ? name.trim() : typeof title === "string" && title.trim() ? title.trim() : null;
@@ -7944,17 +8049,29 @@ async function createWorkerPaneLive({ cwd, name, title, queue = false, env = pro
       throw new CliError(
         EXIT.STALLED,
         `terminal.create returned queued:true (${ticketId ?? "no ticketId"}: ${reasons}); ${cancelled ? "cancelled orphan ticket" : "could not cancel ticket"} so quick-dispatch does not leave an orphan pane ticket`,
-        { queued: true, ticketId, cancelled, reasons: ans.reasons ?? [] },
+        { errorCode: "TERMINAL_LIMIT", reason: "QUEUED", queued: true, ticketId, cancelled, reasons: ans.reasons ?? [], canQueue: true },
       );
     }
     const sessionId = typeof ans?.sessionId === "string" && ans.sessionId.trim() ? ans.sessionId.trim() : null;
     if (!sessionId) {
-      throw new CliError(EXIT.REFUSED, `terminal.create did not return sessionId: ${JSON.stringify(ans).slice(0, 200)}`);
+      throw new CliError(EXIT.REFUSED, `terminal.create did not return sessionId: ${JSON.stringify(ans).slice(0, 200)}`, { errorCode: "NO_SESSION_ID", canQueue: false });
     }
     return { sessionId, cwd: ans.cwd ?? fwd(absCwd), workerOf: ans.workerOf ?? null, reused: ans.reused === true };
   } catch (e) {
     if (e instanceof CliError) throw e;
-    throw new CliError(EXIT.REFUSED, `terminal.create failed: ${String(e?.message ?? e).slice(0, 240)}`);
+    const info = parseMcpToolError(e);
+    const isLimit = info.errorCode === "TERMINAL_LIMIT" || info.canQueue === true;
+    throw new CliError(
+      isLimit ? EXIT.STALLED : EXIT.REFUSED,
+      `terminal.create failed (${info.errorCode}): ${info.message.slice(0, 240)}`,
+      {
+        errorCode: info.errorCode,
+        ...(info.reason ? { reason: info.reason } : {}),
+        ...(info.reasons.length ? { reasons: info.reasons } : {}),
+        canQueue: info.canQueue,
+        ...(info.retryAfterMs !== undefined ? { retryAfterMs: info.retryAfterMs } : {}),
+      },
+    );
   } finally {
     stopMcpCleanly(mcp);
   }
@@ -8039,7 +8156,8 @@ export async function cmdQuickDispatch(flags, internalOpts = {}) {
     },
   });
 
-  // 3. Optional --auto-create-worker (passes `name`, `queue: false`, and cancels any orphan ticket if queued:true).
+  // 3. Optional --auto-create-worker (passes `name`, `queue: false`, enforces capacity cap before minting,
+  // enqueues into the durable FIFO spawn queue when --queue is passed, and always emits structured JSON on refusal).
   let worker = explicitWorker;
   let workerCreated = false;
   let workerCreateInfo = null;
@@ -8047,10 +8165,162 @@ export async function cmdQuickDispatch(flags, internalOpts = {}) {
     const createCwd = one(flags, "cwd") || process.cwd();
     const createName = one(flags, "worker-title") || slug;
     const leaderId = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
-    workerCreateInfo =
-      typeof internalOpts.createWorker === "function"
-        ? await internalOpts.createWorker({ cwd: createCwd, name: createName, title: createName, queue: false, leader: leaderId })
-        : await createWorkerPaneLive({ cwd: createCwd, name: createName, queue: false, env: process.env });
+    const runsDir = runsDirOf(flags);
+    const noQueue = one(flags, "no-queue") === true;
+    const queueFlag = one(flags, "queue") === true;
+    const allowBusyHost = one(flags, "allow-busy-host") === true;
+    const cliScript = `node ${fwd(path.join(HERE, "leader-job.mjs"))}`;
+    const explicitCli = one(flags, "cli") ?? null;
+    const dispatchWorkerKind = explicitCli === "omp" ? "omp" : "agy";
+    const jobPromptPath = fillRes?.promptPath ?? initRes.promptPath;
+
+    const enqueueQuickAutoCreate = (reasonsList, probe = null) => {
+      const spawnQueueDir = spawnQueueDirOf(flags);
+      const spawnDataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+      const normJobDir = path.resolve(initRes.jobDir).replace(/\\/g, "/").toLowerCase();
+      const dedupeKey = `leader-dispatch:${leaderId || "none"}:${normJobDir}:r1:${dispatchKind}`;
+      const q = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
+      const enq = q.enqueue({
+        source: "leader-dispatch",
+        kind: dispatchWorkerKind,
+        leaderId,
+        jobDir: fwd(initRes.jobDir),
+        jobName: initRes.job,
+        label: `${slug} r1 (${dispatchKind})`,
+        dedupeKey,
+        reasons: reasonsList,
+        probe,
+        payload: {
+          jobDir: fwd(initRes.jobDir),
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: createName,
+          promptPath: jobPromptPath,
+          kind: dispatchKind,
+          explicitCli,
+          cli: dispatchWorkerKind,
+          explicitMode: one(flags, "mode") ?? null,
+          cwd: fwd(path.resolve(createCwd)),
+          tier: one(flags, "tier") ?? null,
+          model: one(flags, "model") ?? null,
+          effort: one(flags, "effort") ?? null,
+          brief: one(flags, "brief") ?? null,
+          reason: one(flags, "reason") ?? null,
+          resume: one(flags, "resume") === true,
+          allowBusy: one(flags, "allow-busy") === true,
+          allowBusyHost,
+          allowLowMemory: one(flags, "allow-low-memory") === true,
+          allowLowDisk: one(flags, "allow-low-disk") === true,
+          allowNoOwner: one(flags, "allow-no-owner") === true,
+          allowAgentPane: one(flags, "allow-agent-pane") === true,
+          noSend: one(flags, "no-send") === true,
+          allowExtraRound: one(flags, "allow-extra-round") === true,
+          ignoreDeps: one(flags, "ignore-deps") === true,
+          skipTokenProbe: one(flags, "skip-token-probe") === true,
+          relogin: one(flags, "relogin") === true,
+          ownerQuote: one(flags, "owner-quote") ?? null,
+          adminThemeWrite: one(flags, "admin-theme-write") === true,
+          allowIdeSuffixModel: one(flags, "allow-ide-suffix-model") === true,
+          files: many(flags, "files"),
+          noSnapshot: one(flags, "no-snapshot") === true,
+          snapshotMaxMb: one(flags, "snapshot-max-mb") ?? null,
+          caps: many(flags, "cap"),
+          forbid: many(flags, "forbid"),
+        },
+      });
+      q.stop();
+      const queuedOut = {
+        cmd: "quick-dispatch",
+        ok: true,
+        queued: true,
+        ...(enq.deduped ? { deduped: true } : {}),
+        status: "queued",
+        ticketId: enq.ticketId,
+        position: enq.position,
+        reasons: enq.reasons,
+        probe: enq.probe,
+        expiresAt: enq.expiresAt,
+        jobDir: initRes.jobDir,
+        job: initRes.job,
+        round: 1,
+        kind: dispatchKind,
+        initKind,
+        worker: null,
+        workerCreated: false,
+        autoCreateWorker: true,
+        cli: dispatchWorkerKind,
+        promptPath: jobPromptPath,
+        reportPath: initRes.nextReportPath,
+        next: `wait for host/capacity (${cliScript} wait-any receives event "spawned"), inspect with "queue list", or cancel with "queue cancel ${enq.ticketId}"`,
+      };
+      if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(queuedOut);
+      if (!internalOpts.suppressEmit) emit(queuedOut);
+      return EXIT.OK;
+    };
+
+    // Check LEADER_MAX_LIVE_WORKERS before minting a pane so capacity refusal never creates an orphan pane.
+    const maxLiveWorkers = resolveMaxLiveWorkers(process.env);
+    const liveWorkerIds = leaderId
+      ? countLeaderLiveWorkers({ leader: leaderId, runsDir, jobs: readLeaderJobs(leaderId) })
+      : [];
+    if (liveWorkerIds.length >= maxLiveWorkers && !allowBusyHost) {
+      const capReason = `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderId} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`;
+      if (queueFlag && !noQueue) {
+        return enqueueQuickAutoCreate([capReason]);
+      }
+      throw new CliError(
+        EXIT.CAPACITY,
+        `${capReason}: ${liveWorkerIds.join(", ")}. Job ${initRes.job} was initialized (state open, no pane minted). Wait for running workers, close idle workers, pass --queue to enqueue, or dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL> --queue`,
+        {
+          jobDir: initRes.jobDir,
+          job: initRes.job,
+          stage: "auto-create-worker",
+          errorCode: "CAPACITY",
+          reason: "CAPACITY",
+          reasons: [capReason],
+          canQueue: true,
+          liveCount: liveWorkerIds.length,
+          maxLiveWorkers,
+          liveWorkers: liveWorkerIds,
+          next: `wait for a worker (${cliScript} wait-any), close idle workers, or enqueue ${initRes.job}: ${cliScript} dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL> --queue`,
+        },
+      );
+    }
+
+    try {
+      workerCreateInfo =
+        typeof internalOpts.createWorker === "function"
+          ? await internalOpts.createWorker({ cwd: createCwd, name: createName, title: createName, queue: false, leader: leaderId })
+          : await createWorkerPaneLive({ cwd: createCwd, name: createName, queue: false, env: process.env });
+    } catch (e) {
+      const parsedErr = parseMcpToolError(e);
+      const reasonsList = parsedErr.reasons.length ? parsedErr.reasons : [parsedErr.message];
+      const isQueueableLimit = parsedErr.errorCode === "TERMINAL_LIMIT" || parsedErr.canQueue === true;
+      if (isQueueableLimit && queueFlag && !noQueue) {
+        return enqueueQuickAutoCreate(reasonsList);
+      }
+      const exitCode = e instanceof CliError ? e.code : isQueueableLimit ? EXIT.STALLED : EXIT.REFUSED;
+      const errExtra = e instanceof CliError && e.extra && typeof e.extra === "object" ? e.extra : {};
+      const nextHint = isQueueableLimit
+        ? `wait briefly or close idle workers, then dispatch ${initRes.job}: ${cliScript} dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL> --queue (or re-run quick-dispatch with --queue)`
+        : `create a worker pane manually (terminal.create) then run: ${cliScript} dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL>`;
+      throw new CliError(
+        exitCode,
+        `quick-dispatch: --auto-create-worker failed (${parsedErr.errorCode}): ${parsedErr.message}`,
+        {
+          ...errExtra,
+          jobDir: initRes.jobDir,
+          job: initRes.job,
+          stage: "auto-create-worker",
+          errorCode: parsedErr.errorCode,
+          ...(parsedErr.reason ? { reason: parsedErr.reason } : {}),
+          reasons: reasonsList,
+          canQueue: parsedErr.canQueue,
+          ...(parsedErr.retryAfterMs !== undefined ? { retryAfterMs: parsedErr.retryAfterMs } : {}),
+          next: nextHint,
+        },
+      );
+    }
     if (workerCreateInfo?.queued === true) {
       const ticketId = typeof workerCreateInfo.ticketId === "string" && workerCreateInfo.ticketId.trim() ? workerCreateInfo.ticketId.trim() : null;
       let cancelled = false;
@@ -8060,15 +8330,39 @@ export async function cmdQuickDispatch(flags, internalOpts = {}) {
           cancelled = c !== false;
         } catch {}
       }
-      const reasons = Array.isArray(workerCreateInfo.reasons) ? workerCreateInfo.reasons.join("; ") : "host pressure";
+      const reasonsList = Array.isArray(workerCreateInfo.reasons) && workerCreateInfo.reasons.length ? workerCreateInfo.reasons : ["host pressure"];
+      if (queueFlag && !noQueue) {
+        return enqueueQuickAutoCreate(reasonsList, workerCreateInfo.probe ?? null);
+      }
+      const reasons = reasonsList.join("; ");
       throw new CliError(
         EXIT.STALLED,
         `quick-dispatch: --auto-create-worker queued (${ticketId ?? "no ticketId"}: ${reasons}); ${cancelled ? "cancelled orphan ticket" : "ticket not cancelled"}`,
-        { jobDir: initRes.jobDir, job: initRes.job, queued: true, ticketId, cancelled, reasons: workerCreateInfo.reasons ?? [] },
+        {
+          jobDir: initRes.jobDir,
+          job: initRes.job,
+          stage: "auto-create-worker",
+          errorCode: "TERMINAL_LIMIT",
+          reason: "QUEUED",
+          queued: true,
+          ticketId,
+          cancelled,
+          reasons: reasonsList,
+          canQueue: true,
+          next: `wait briefly or pass --queue on quick-dispatch, or dispatch ${initRes.job} into a pane: ${cliScript} dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL> --queue`,
+        },
       );
     }
     worker = typeof workerCreateInfo?.sessionId === "string" && workerCreateInfo.sessionId.trim() ? workerCreateInfo.sessionId.trim() : null;
-    if (!worker) throw new CliError(EXIT.REFUSED, "quick-dispatch: --auto-create-worker returned no sessionId", { jobDir: initRes.jobDir, job: initRes.job });
+    if (!worker) {
+      throw new CliError(EXIT.REFUSED, "quick-dispatch: --auto-create-worker returned no sessionId", {
+        jobDir: initRes.jobDir,
+        job: initRes.job,
+        stage: "auto-create-worker",
+        errorCode: "NO_SESSION_ID",
+        next: `create a worker pane manually (terminal.create) then run: ${cliScript} dispatch --job ${fwd(initRes.jobDir)} --worker <TERMINAL>`,
+      });
+    }
     workerCreated = workerCreateInfo?.reused !== true;
   }
 
@@ -8195,7 +8489,7 @@ const NEXT_HINT_COMMANDS = new Set(["record", "abandon", "park", "approve", "gat
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
-  "quick-dispatch": 'quick-dispatch --slug S (--task "<text>" | --task-file FILE) (--worker TERMINAL | --auto-create-worker [--cwd DIR]) [--title "<text>"] [--cli agy|omp] [--tier mechanical|standard|deep] [--no-send]',
+  "quick-dispatch": 'quick-dispatch --slug S (--task "<text>" | --task-file FILE) (--worker TERMINAL | --auto-create-worker [--cwd DIR]) [--title "<text>"] [--cli agy|omp] [--tier mechanical|standard|deep] [--queue|--no-queue] [--no-send]',
   record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT]",
   park: 'park --job DIR --reason "<why this dead/superseded job is parked>"',
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",

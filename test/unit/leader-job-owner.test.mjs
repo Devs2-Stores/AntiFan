@@ -86,6 +86,8 @@ describe("dispatch owner and registration check", () => {
     assert.match(r.stderr, /terminal-7/);
     assert.match(r.stderr, /no AntiFan project/);
     assert.match(r.stderr, /close-worker\.mjs terminal-7/);
+    assert.match(r.stderr, /open the folder as an AntiFan project/i);
+    assert.match(r.stderr, /quick-dispatch --auto-create-worker/);
     assert.match(r.stderr, /E:\/Work\/customizes/);
     assert.match(r.stderr, /--allow-no-owner/);
     assert.equal(j.job().rounds.length, 0, "a refused dispatch appends nothing");

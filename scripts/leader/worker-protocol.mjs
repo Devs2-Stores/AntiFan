@@ -1246,6 +1246,50 @@ function readOmpRunSafe(runsDir, terminal) {
   }
 }
 
+const THEME_CLI_STATE_FILE_RE = /^\.(?:(?:sapo|haravan)-cli|shopify(?:-cli|-state))(?:[._-][a-z0-9._-]+)?$/i;
+const SHOPIFY_STATE_DIR = ".shopify";
+
+/**
+ * True ONLY for theme platform CLI state files at the top level of `rootDir`:
+ * - `<root>/.sapo-cli_remote.json`, `.sapo-cli_local.json`, `.sapo-cli*`
+ * - `<root>/.haravan-cli_local.json`, `.haravan-cli_remote.json`, `.haravan-cli*`
+ * - `<root>/.shopify-cli.yml`, `.shopify-cli.json`, `.shopify-state*`
+ * - direct files inside `<root>/.shopify/` (e.g. `.shopify/project.json`)
+ * Always false for nested paths (e.g. `sub/.sapo-cli_remote.json`), `.shopifyignore`, or theme source files.
+ */
+export function isThemeCliStateFile(rootDir, filePath, { platform = process.platform } = {}) {
+  if (typeof rootDir !== "string" || !rootDir.trim() || typeof filePath !== "string" || !filePath.trim()) {
+    return false;
+  }
+  const rel = path.relative(path.resolve(rootDir), path.resolve(filePath));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  const parts = rel.split(/[\\/]+/);
+  const norm = (s) => (platform === "win32" ? s.toLowerCase() : s);
+  if (parts.length === 1) {
+    return THEME_CLI_STATE_FILE_RE.test(parts[0]);
+  }
+  if (parts.length === 2 && norm(parts[0]) === SHOPIFY_STATE_DIR) {
+    return Boolean(parts[1] && !parts[1].startsWith(".."));
+  }
+  return false;
+}
+
+/**
+ * Timestamp (epoch ms) at which `round`'s report was validated, or `null` when the round has no validated report.
+ * Used by `checkWorkerCloseGuard` so edits made at or before the validated report do not falsely trigger
+ * `WORKTREE_RECENT_EDIT`, while edits made AFTER validation remain blocked.
+ */
+export function validatedReportCutoffMs(round) {
+  if (!round || round.report?.valid !== true) return null;
+  if (typeof round.report.checkedAt === "number" && Number.isFinite(round.report.checkedAt)) {
+    return round.report.checkedAt;
+  }
+  if (typeof round.settledAt === "number" && Number.isFinite(round.settledAt)) {
+    return round.settledAt;
+  }
+  return null;
+}
+
 /**
  * Guard against closing a live active worker (`liveness: live` with `state: working|waiting_tool`)
  * or a worker whose worktree has files modified in the last `recentWorktreeMs` (default 5 min).
@@ -1314,10 +1358,16 @@ export function checkWorkerCloseGuard({
     paneCwd: resolvedPane?.cwd ?? null,
   });
   if (wtDirs.length > 0 && recentWorktreeMs > 0) {
-    const scan = scanWorktreeMtime(wtDirs, worktreeOpts);
+    const existingIgnore = typeof worktreeOpts?.ignoreFile === "function" ? worktreeOpts.ignoreFile : null;
+    const scan = scanWorktreeMtime(wtDirs, {
+      ...worktreeOpts,
+      ignoreFile: (root, file) => isThemeCliStateFile(root, file) || (existingIgnore ? Boolean(existingIgnore(root, file)) : false),
+    });
     if (typeof scan.mtimeMs === "number" && Number.isFinite(scan.mtimeMs)) {
+      const reportCutoffMs = validatedReportCutoffMs(match?.round ?? null);
+      const editedBeforeValidatedReport = reportCutoffMs !== null && scan.mtimeMs <= reportCutoffMs;
       const ageMs = now - scan.mtimeMs;
-      if (ageMs <= recentWorktreeMs && ageMs >= -60_000) {
+      if (!editedBeforeValidatedReport && ageMs <= recentWorktreeMs && ageMs >= -60_000) {
         const ageSec = Math.max(0, Math.round(ageMs / 1000));
         return {
           blocked: true,

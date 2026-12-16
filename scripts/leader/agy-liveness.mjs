@@ -299,6 +299,7 @@ export function scanWorktreeMtime(dirs, opts = {}) {
   const maxFiles = Number.isFinite(opts.maxFiles) ? Math.max(1, opts.maxFiles) : DEFAULT_WORKTREE_MAX_FILES;
   const maxMs = Number.isFinite(opts.maxMs) ? Math.max(5, opts.maxMs) : DEFAULT_WORKTREE_MAX_MS;
   const ignoreDirs = opts.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
+  const ignoreFile = typeof opts.ignoreFile === "function" ? opts.ignoreFile : null;
 
   const start = Date.now();
   let latestMs = 0;
@@ -306,7 +307,10 @@ export function scanWorktreeMtime(dirs, opts = {}) {
   let scannedFiles = 0;
   let truncated = false;
 
-  const queue = list.map((d) => ({ dir: path.resolve(d), depth: 0 }));
+  const queue = list.map((d) => {
+    const abs = path.resolve(d);
+    return { rootAbs: abs, dir: abs, depth: 0 };
+  });
   let qi = 0;
 
   // Stat any declared relative files inside each worktree first (O(k) < 1 ms).
@@ -339,7 +343,7 @@ export function scanWorktreeMtime(dirs, opts = {}) {
       truncated = true;
       break;
     }
-    const { dir, depth } = queue[qi++];
+    const { rootAbs, dir, depth } = queue[qi++];
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -355,8 +359,9 @@ export function scanWorktreeMtime(dirs, opts = {}) {
         const lower = entry.name.toLowerCase();
         if (ignoreDirs.has(lower)) continue;
         const prio = depth === 0 ? (PRIORITY_DIRS.has(lower) ? 0 : LOW_PRIORITY_DIRS.has(lower) ? 2 : 1) : 1;
-        subDirs.push({ dir: full, depth: depth + 1, prio });
+        subDirs.push({ rootAbs, dir: full, depth: depth + 1, prio });
       } else if (entry.isFile()) {
+        if (ignoreFile && ignoreFile(rootAbs, full)) continue;
         scannedFiles++;
         try {
           const st = fs.statSync(full);
@@ -376,7 +381,7 @@ export function scanWorktreeMtime(dirs, opts = {}) {
     if (truncated) break;
     if (subDirs.length) {
       if (depth === 0) subDirs.sort((a, b) => a.prio - b.prio);
-      for (const s of subDirs) queue.push({ dir: s.dir, depth: s.depth });
+      for (const s of subDirs) queue.push({ rootAbs: s.rootAbs, dir: s.dir, depth: s.depth });
     }
   }
 

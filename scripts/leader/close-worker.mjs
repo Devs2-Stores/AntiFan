@@ -32,7 +32,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendEvents, defaultDirs, incarnationOf, ledgerFileOf, readRegistry } from "./fleet-watch.mjs";
 import { isHeadlessRound, stopHeadlessWorker } from "./headless-dispatch.mjs";
-import { inspectOrphanRunState } from "./orphan-workers.mjs";
+import { indexTerminalSessions, inspectOrphanRunState, readTerminalSessions } from "./orphan-workers.mjs";
 import { checkWorkerCloseGuard } from "./worker-protocol.mjs";
 
 const TERMINAL_ID = /^(?:dispatch:)?[A-Za-z0-9_-]+$/;
@@ -75,11 +75,21 @@ export async function closeWorkers(ids, deps, opts) {
     if (!record) {
       // Not registered: already closed (the Manager forgets a closed terminal) or never a worker of anybody.
       const open = await deps.isOpen(id);
-      results.push(
-        open
-          ? { type: "close", terminal: id, result: "refused", attempts: 0, note: "the terminal is open but the registry names no worker of that id: not provably yours, nothing called" }
-          : { type: "close", terminal: id, result: "already-gone", attempts: 0 },
-      );
+      if (open) {
+        results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: "the terminal is open but the registry names no worker of that id: not provably yours, nothing called" });
+        continue;
+      }
+      // The Manager debounces terminal-sessions.json (~5 s); wait briefly so an immediate `leader-job close` sees it gone.
+      let sessionFileLingering = false;
+      if (typeof deps.sessionPersisted === "function" && deps.sessionPersisted(id)) {
+        const waitLimit = Math.min(settleMs, 6_000);
+        const deadline = deps.now() + waitLimit;
+        while (deps.sessionPersisted(id) && deps.now() < deadline) {
+          await sleep(pollMs);
+        }
+        sessionFileLingering = Boolean(deps.sessionPersisted(id));
+      }
+      results.push({ type: "close", terminal: id, result: "already-gone", attempts: 0, ...(sessionFileLingering ? { sessionFileLingering: true } : {}) });
       continue;
     }
     let adoptedFrom = null;
@@ -149,6 +159,7 @@ export async function closeWorkers(ids, deps, opts) {
     let projectRemoval = null;
     let gone = false;
     let lingering = false;
+    let sessionFileLingering = false;
     let nonRetryable = false;
     while (attempts < retries && !gone) {
       attempts++;
@@ -160,24 +171,35 @@ export async function closeWorkers(ids, deps, opts) {
         lastError = { code: e.code ?? "ERROR", message: String(e.message ?? e).slice(0, 300) };
         if (NON_RETRYABLE.test(lastError.code)) nonRetryable = true;
       }
-      // The call's answer (also EXECUTION_UNCERTAIN) proves nothing: read the terminal list until the id is gone and
-      // its run file with it. A terminal that is no longer listed but whose run file stays after the window is not
-      // closed again (another call cannot remove the file): it is reported as lingering. The Manager said no for a
-      // reason a retry cannot change (nonRetryable): look once while the terminal is listed, do not spend the retries.
+      // The call's answer (also EXECUTION_UNCERTAIN) proves nothing: read the terminal list until the id is gone,
+      // its run file and registry worker record are removed, and debounced terminal-sessions.json has flushed.
+      // A terminal that is no longer listed but whose run file stays after the window is not closed again
+      // (another call cannot remove the file): it is reported as lingering. The Manager said no for a reason a
+      // retry cannot change (nonRetryable): look once while the terminal is listed, do not spend the retries.
       const deadline = deps.now() + settleMs;
       let listed = true;
+      let runFile = false;
+      let inRegistry = false;
+      let inSessionFile = false;
       for (;;) {
         listed = await deps.isOpen(id);
-        const runFile = !listed && deps.runFileExists ? deps.runFileExists(id) : false;
-        if (!listed && !runFile) {
+        runFile = !listed && deps.runFileExists ? Boolean(deps.runFileExists(id)) : false;
+        inRegistry = !listed && typeof deps.registryHasWorker === "function" ? Boolean(deps.registryHasWorker(id)) : false;
+        inSessionFile = !listed && typeof deps.sessionPersisted === "function" ? Boolean(deps.sessionPersisted(id)) : false;
+        if (!listed && !runFile && !inRegistry && !inSessionFile) {
           gone = true;
           break;
         }
         if (deps.now() >= deadline || (nonRetryable && listed)) break;
         await sleep(pollMs);
       }
-      if (!gone && !listed) {
+      if (!gone && !listed && runFile) {
         lingering = true;
+        break;
+      }
+      if (!gone && !listed && !runFile && !inRegistry && inSessionFile) {
+        gone = true;
+        sessionFileLingering = true;
         break;
       }
       if (nonRetryable) break;
@@ -187,7 +209,7 @@ export async function closeWorkers(ids, deps, opts) {
     if (lingering) {
       results.push({ type: "close", terminal: id, result: "run-file-lingering", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), note: `terminal.list and the registry no longer show it but its run file is still there after ${Math.round(settleMs / 1000)} s: the Manager has not removed it yet (leader-job status counts the worker as open until then); read status again in a few seconds` });
     } else if (gone) {
-      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), ...(lastError ? { lastError } : {}) });
+      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), ...(sessionFileLingering ? { sessionFileLingering: true } : {}), ...(lastError ? { lastError } : {}) });
     } else {
       results.push({ type: "close", terminal: id, result: "still-open", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(lastError ? { error: lastError } : {}), note: "terminal.list still shows it after every attempt: close it again or report it" });
     }
@@ -289,7 +311,7 @@ export class McpStdio {
     }
     if (msg.result?.isError) {
       const code = (typeof parsed === "object" && parsed && (parsed.code || parsed.error?.code)) || /\b[A-Z][A-Z_]{5,}\b/.exec(text)?.[0] || "ERROR";
-      throw Object.assign(new Error(text.slice(0, 300)), { code: String(code) });
+      throw Object.assign(new Error(text.slice(0, 300)), { code: String(code), ...(typeof parsed === "object" && parsed ? { parsed } : {}) });
     }
     return parsed;
   }
@@ -454,6 +476,8 @@ export async function main(argv, env = process.env) {
         });
       },
       runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
+      registryHasWorker: (id) => Boolean(registry()?.workers?.[id]),
+      sessionPersisted: (id) => Boolean(indexTerminalSessions(readTerminalSessions(opts.configDir))?.has(id)),
       checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
       recordGone: (id, incarnation, meta = null) => {
         try {
