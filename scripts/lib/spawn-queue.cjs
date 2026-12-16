@@ -436,6 +436,53 @@ function readSpawnQueueSnapshot(options = {}) {
   };
 }
 
+function persistJobSpawnEvent(ticket, record) {
+  if (!ticket || !ticket.jobDir || !record) return;
+  const ev = record.event;
+  if (ev !== 'failed' && ev !== 'expired' && ev !== 'spawned') return;
+  const jobFile = path.join(ticket.jobDir, 'job.json');
+  try {
+    if (!fs.existsSync(jobFile)) return;
+    const raw = fs.readFileSync(jobFile, 'utf8');
+    const job = JSON.parse(raw);
+    if (!job || typeof job !== 'object' || job.schema !== 'leader-job/1' || job.state === 'closed') return;
+    if (ev === 'spawned') {
+      if (!job.spawnError) return;
+      delete job.spawnError;
+      job.updatedAt = Math.max(Number(job.updatedAt) || 0, Number(record.at) || Date.now());
+    } else {
+      const at = Number(record.at) || Date.now();
+      job.spawnError = {
+        event: ev,
+        at,
+        ticketId: record.ticketId ?? ticket.ticketId ?? null,
+        source: record.source ?? ticket.source ?? null,
+        kind: record.kind ?? ticket.kind ?? null,
+        error:
+          typeof record.error === 'string' && record.error.trim()
+            ? record.error.trim()
+            : ev === 'expired'
+              ? 'queued spawn expired before host resources became available'
+              : 'queued spawn failed',
+        waitedMs: Number.isFinite(record.waitedMs) ? record.waitedMs : null,
+      };
+      job.updatedAt = Math.max(Number(job.updatedAt) || 0, at);
+    }
+    const tmp = `${jobFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(job, null, 2)}\n`, 'utf8');
+    try {
+      fs.renameSync(tmp, jobFile);
+    } catch {
+      fs.writeFileSync(jobFile, `${JSON.stringify(job, null, 2)}\n`, 'utf8');
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
+  } catch {
+    // Best-effort durable mirror onto job.json; never break queue drain on unreadable job file.
+  }
+}
+
 class SpawnQueue {
   constructor(options = {}) {
     this.env = options.env ?? process.env;
@@ -565,6 +612,7 @@ class SpawnQueue {
           appendJsonlSafe(path.join(ticket.jobDir, 'queue-events.jsonl'), record);
         }
       } catch {}
+      persistJobSpawnEvent(ticket, record);
     }
     if (ticket?.leaderId && (record.event === 'spawned' || record.event === 'failed' || record.event === 'expired')) {
       const inboxKind =

@@ -820,3 +820,191 @@ describe('anti.theme.await_cdn_sync workspace resolution (themeRoot/cwd, inferen
     }
   });
 });
+
+describe('await_cdn_sync on Sapo .scss assets (maps .scss -> .scss.css and checks expectContains without SHA compare)', () => {
+  const poll = { reloadOnMatch: false, timeoutMs: 200, pollIntervalMs: 50 };
+  const SCSS_SOURCE = '$brand: #111;\n.hero-btn { color: $brand; }\n';
+  const COMPILED_CSS = '.hero-btn{color:#111}';
+
+  function makeSapoThemeDir(files: Record<string, string>): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sapo-scss-'));
+    fs.mkdirSync(path.join(root, 'layouts'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'configs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'layouts', 'theme.bwt'), '<html>{{ content_for_layout }}</html>', 'utf8');
+    fs.writeFileSync(path.join(root, 'configs', 'settings_schema.json'), '[]', 'utf8');
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(root, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, 'utf8');
+    }
+    return root;
+  }
+
+  it('maps assets/*.scss, *.scss.liquid, and *.scss.bwt to *.scss.css on a Sapo workspace and skips SHA-256 matching', async () => {
+    const root = makeSapoThemeDir({
+      'assets/main.scss': SCSS_SOURCE,
+      'assets/header.scss.liquid': SCSS_SOURCE,
+      'assets/footer.scss.bwt': SCSS_SOURCE,
+    });
+    const polledNames: string[] = [];
+    const port = new BrowserControlPort(host({
+      evalJs: async (expr: string) => {
+        const match = expr.match(/const name = ("[^"]+");/);
+        const name = match ? (JSON.parse(match[1]!) as string) : '';
+        polledNames.push(name);
+        return {
+          url: `https://bizweb.dktcdn.net/100/123/456/themes/789/assets/${name}?1700000`,
+          text: COMPILED_CSS,
+        };
+      },
+    }));
+
+    try {
+      const plainScss = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'assets/main.scss',
+        workspaceRoot: root,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(plainScss.synced, true);
+      assert.strictEqual(plainScss.assetPath, 'assets/main.scss');
+      assert.strictEqual(plainScss.compiledAsset, 'main.scss.css');
+      assert.strictEqual(plainScss.localSha256, undefined, 'compiled Sapo .scss must skip raw SHA-256 comparison');
+      assert.strictEqual(polledNames[0], 'main.scss.css');
+
+      const liquidScss = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'assets/header.scss.liquid',
+        workspaceRoot: root,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(liquidScss.synced, true);
+      assert.strictEqual(liquidScss.compiledAsset, 'header.scss.css');
+      assert.strictEqual(polledNames[1], 'header.scss.css');
+
+      const bwtScss = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'assets/footer.scss.bwt',
+        workspaceRoot: root,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(bwtScss.synced, true);
+      assert.strictEqual(bwtScss.compiledAsset, 'footer.scss.css');
+      assert.strictEqual(polledNames[2], 'footer.scss.css');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses Sapo .scss without expectContains/expectNotContains and supports .scss.css URL/path fallback to local .scss', async () => {
+    const root = makeSapoThemeDir({ 'assets/main.scss': SCSS_SOURCE });
+    const port = new BrowserControlPort(host({
+      evalJs: async () => ({
+        url: 'https://bizweb.dktcdn.net/100/123/456/themes/789/assets/main.scss.css?1700000',
+        text: COMPILED_CSS,
+      }),
+    }));
+
+    try {
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'assets/main.scss', workspaceRoot: root, ...poll }),
+        (err: unknown) =>
+          code(err) === 'INVALID_ARGUMENT'
+          && /main\.scss\.css/.test(messageOf(err))
+          && /expectContains/.test(messageOf(err)),
+      );
+
+      // Caller passes compiled CDN URL .../main.scss.css while workspace only holds assets/main.scss
+      const fromUrl = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'https://bizweb.dktcdn.net/100/123/456/themes/789/assets/main.scss.css?v=9',
+        workspaceRoot: root,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(fromUrl.synced, true);
+      assert.strictEqual(fromUrl.assetPath, 'assets/main.scss');
+      assert.strictEqual(fromUrl.compiledAsset, 'main.scss.css');
+      assert.strictEqual(fromUrl.localSha256, undefined);
+
+      // Without expectations, compiled .scss.css fallback explains how to pass expectContains
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), {
+          assetPath: 'assets/main.scss.css',
+          workspaceRoot: root,
+          ...poll,
+        }),
+        (err: unknown) =>
+          code(err) === 'INVALID_ARGUMENT'
+          && /assets\/main\.scss/.test(messageOf(err))
+          && /expectContains/.test(messageOf(err)),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runtime Sapo page probe falls back from main.scss to main.scss.css when workspace lacks Sapo markers and skips SHA check', async () => {
+    const plainRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-nonmarker-scss-'));
+    fs.mkdirSync(path.join(plainRoot, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(plainRoot, 'assets', 'main.scss'), SCSS_SOURCE, 'utf8');
+
+    const runProbeOnMockPage = async (expr: string, opts: { isSapo: boolean; href: string }) => {
+      const mockLink = { getAttribute: (attr: string) => (attr === 'href' ? opts.href : null) };
+      const mockDocument = { querySelectorAll: () => [mockLink] };
+      const mockWindow = opts.isSapo ? { Bizweb: { theme: { id: 789 } } } : {};
+      const mockLocation = { href: opts.isSapo ? 'https://demo.mysapo.net/' : 'https://shop.example.com/', hostname: opts.isSapo ? 'demo.mysapo.net' : 'shop.example.com' };
+      const mockFetch = async () => ({ ok: true, status: 200, text: async () => COMPILED_CSS });
+      const fn = new Function('document', 'window', 'location', 'fetch', `return (${expr});`);
+      return await fn(mockDocument, mockWindow, mockLocation, mockFetch);
+    };
+
+    try {
+      const sapoPort = new BrowserControlPort(host({
+        evalJs: async (expr: string) =>
+          runProbeOnMockPage(expr, {
+            isSapo: true,
+            href: 'https://bizweb.dktcdn.net/100/123/themes/789/assets/main.scss.css?123',
+          }),
+      }));
+
+      const okRes = await sapoPort.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'assets/main.scss',
+        workspaceRoot: plainRoot,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(okRes.synced, true);
+      assert.strictEqual(okRes.compiledAsset, 'main.scss.css');
+      assert.strictEqual(okRes.localSha256, undefined);
+
+      // Without expectContains/expectNotContains, runtime Sapo detection refuses instead of false-failing SHA
+      await assert.rejects(
+        sapoPort.awaitCdnSync(makeTarget('tab-1', 1), {
+          assetPath: 'assets/main.scss',
+          workspaceRoot: plainRoot,
+          ...poll,
+        }),
+        (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /main\.scss\.css/.test(messageOf(err)) && /expectContains/.test(messageOf(err)),
+      );
+
+      // Non-Sapo storefront still reports ASSET_NOT_REFERENCED for an unreferenced .scss file
+      const nonSapoPort = new BrowserControlPort(host({
+        evalJs: async (expr: string) =>
+          runProbeOnMockPage(expr, {
+            isSapo: false,
+            href: 'https://cdn.example.com/assets/main.scss.css',
+          }),
+      }));
+      const missRes = await nonSapoPort.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'assets/main.scss',
+        workspaceRoot: plainRoot,
+        expectContains: ['.hero-btn{color:#111}'],
+        ...poll,
+      });
+      assert.strictEqual(missRes.synced, false);
+      assert.match(String(missRes.lastError ?? ''), /ASSET_NOT_REFERENCED/);
+    } finally {
+      fs.rmSync(plainRoot, { recursive: true, force: true });
+    }
+  });
+});

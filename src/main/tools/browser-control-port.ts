@@ -849,8 +849,73 @@ export interface NormalizedCdnSyncAsset {
   relPath: string;
   relCandidates: string[];
   isLiquidSource: boolean;
+  isSapoScssSource: boolean;
   fileName: string;
   fromUrl: boolean;
+}
+
+const SAPO_ASSET_HOST_RE = /(?:^|\.)(?:bizweb\.dktcdn\.net|mysapo\.net|sapoapps\.vn|sapo\.vn)$/i;
+const SAPO_WORKSPACE_FILE_MARKERS: readonly string[] = [
+  'layouts/theme.bwt',
+  'layout/theme.bwt',
+  'configs/settings_schema.json',
+  'configs/settings_data.json',
+  'configs/settings.html',
+];
+
+function isSapoAssetUrl(rawInput: string): boolean {
+  const trimmed = rawInput.trim();
+  if (!/^https?:\/\//i.test(trimmed) && !/^\/\//.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+    return SAPO_ASSET_HOST_RE.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export async function isSapoWorkspaceDir(workspaceRoot?: string): Promise<boolean> {
+  const root = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : '';
+  if (!root) return false;
+  const resolved = path.resolve(root);
+  for (const marker of SAPO_WORKSPACE_FILE_MARKERS) {
+    try {
+      const st = await fs.stat(path.join(resolved, ...marker.split('/')));
+      if (st.isFile()) return true;
+    } catch {}
+  }
+  try {
+    const hasPluralLayouts = (await fs.stat(path.join(resolved, 'layouts'))).isDirectory();
+    if (hasPluralLayouts) {
+      try {
+        const hasFlatLiquid = (await fs.stat(path.join(resolved, 'layout', 'theme.liquid'))).isFile();
+        if (!hasFlatLiquid) return true;
+      } catch {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+function classifyCompiledCdnAsset(
+  relPath: string,
+  isSapo: boolean
+): { isLiquidSource: boolean; isSapoScssSource: boolean; fileName: string } {
+  const isScssBwt = /\.scss\.bwt$/i.test(relPath);
+  const isScssLiquid = /\.scss\.liquid$/i.test(relPath);
+  const isPlainScss = /\.scss$/i.test(relPath);
+  if (isScssBwt || (isSapo && (isPlainScss || isScssLiquid))) {
+    const stripped = relPath.replace(/\.(?:liquid|bwt)$/i, '');
+    return {
+      isLiquidSource: isScssLiquid,
+      isSapoScssSource: true,
+      fileName: `${path.posix.basename(stripped)}.css`,
+    };
+  }
+  const isLiquidSource = /\.liquid$/i.test(relPath);
+  const fileName = path.posix.basename(isLiquidSource ? relPath.replace(/\.liquid$/i, '') : relPath);
+  return { isLiquidSource, isSapoScssSource: false, fileName };
 }
 
 /**
@@ -859,8 +924,13 @@ export interface NormalizedCdnSyncAsset {
  * absolute/file:// path inside workspaceRoot) into a theme-relative POSIX path.
  * Refuses ambiguous/invalid inputs with actionable examples without leaking workspaceRoot.
  */
-export function normalizeCdnSyncAssetInput(rawInput: string, workspaceRoot?: string): NormalizedCdnSyncAsset {
+export function normalizeCdnSyncAssetInput(
+  rawInput: string,
+  workspaceRoot?: string,
+  options?: { isSapo?: boolean }
+): NormalizedCdnSyncAsset {
   const trimmed = typeof rawInput === 'string' ? rawInput.trim() : '';
+  const isSapo = options?.isSapo === true || isSapoAssetUrl(trimmed);
   if (!trimmed) {
     throw new CapabilityError(
       'INVALID_ARGUMENT',
@@ -911,9 +981,8 @@ export function normalizeCdnSyncAssetInput(rawInput: string, workspaceRoot?: str
       }
       relPath = `assets/${base}`;
     }
-    const isLiquidSource = /\.liquid$/i.test(relPath);
-    const fileName = path.posix.basename(isLiquidSource ? relPath.replace(/\.liquid$/i, '') : relPath);
-    return { relPath, relCandidates: [relPath], isLiquidSource, fileName, fromUrl: true };
+    const classified = classifyCompiledCdnAsset(relPath, isSapo);
+    return { relPath, relCandidates: [relPath], ...classified, fromUrl: true };
   }
 
   // 2. file:// URL or filesystem absolute path
@@ -955,7 +1024,7 @@ export function normalizeCdnSyncAssetInput(rawInput: string, workspaceRoot?: str
       relPath = rel;
     } else {
       const posixAbs = absCandidate.replace(/\\/g, '/');
-      if (/\.liquid$/i.test(posixAbs)) {
+      if (/\.(?:liquid|scss\.bwt)$/i.test(posixAbs)) {
         const m = posixAbs.match(/\/assets\/(.+)$/i);
         const sub = m?.[1] ? path.posix.normalize(m[1]) : '';
         if (!sub || sub === '.' || sub === '..' || sub.startsWith('../')) {
@@ -990,10 +1059,9 @@ export function normalizeCdnSyncAssetInput(rawInput: string, workspaceRoot?: str
     );
   }
 
-  const isLiquidSource = /\.liquid$/i.test(relPath);
-  const fileName = path.posix.basename(isLiquidSource ? relPath.replace(/\.liquid$/i, '') : relPath);
+  const classified = classifyCompiledCdnAsset(relPath, isSapo);
   const relCandidates = relPath.startsWith('assets/') ? [relPath] : [`assets/${relPath}`, relPath];
-  return { relPath, relCandidates, isLiquidSource, fileName, fromUrl: false };
+  return { relPath, relCandidates, ...classified, fromUrl: false };
 }
 
 function normalizeCdnExpectations(value: unknown, name: string): string[] {
@@ -11692,13 +11760,22 @@ export class BrowserControlPort {
     const paneId = params.paneId || 'desktop';
     const root = (params.workspaceRoot && params.workspaceRoot.trim())
       || (this.host.resolveTabWorkspace ? this.host.resolveTabWorkspace(tabId) : '');
-    const normalizedAsset = normalizeCdnSyncAssetInput(params.assetPath, root || undefined);
+    const sapoWorkspace = await isSapoWorkspaceDir(root || undefined);
+    const normalizedAsset = normalizeCdnSyncAssetInput(params.assetPath, root || undefined, { isSapo: sapoWorkspace });
     let isLiquidSource = normalizedAsset.isLiquidSource;
+    let isSapoScssSource = normalizedAsset.isSapoScssSource;
+    let isCompiledSource = isLiquidSource || isSapoScssSource;
     let fileName = normalizedAsset.fileName;
-    if (isLiquidSource && expectContains.length === 0 && expectNotContains.length === 0) {
+    if (isCompiledSource && expectContains.length === 0 && expectNotContains.length === 0) {
       const exampleAsset = normalizedAsset.relPath.startsWith('assets/')
         ? normalizedAsset.relPath
         : `assets/${normalizedAsset.relPath}`;
+      if (isSapoScssSource) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `${params.assetPath} is a Sapo SCSS source compiled to ${fileName} on the CDN, so its compiled CSS bytes never match the source .scss file. Pass expectContains / expectNotContains with strings the compiled ${fileName} must (or must not) contain (e.g. { assetPath: "${exampleAsset}", expectContains: [".my-class"] }).`
+        );
+      }
       throw new CapabilityError(
         'INVALID_ARGUMENT',
         `${params.assetPath} is a Liquid source: the CDN serves its compiled output, which never matches the source bytes. Pass expectContains / expectNotContains with strings the compiled asset must (or must not) contain (e.g. { assetPath: "${exampleAsset}", expectContains: [".my-class"] }), or wait for the whole theme upload with the kit's sync:wait (npm run sync:wait) and run theme.qa_validate after a reload.`
@@ -11707,7 +11784,7 @@ export class BrowserControlPort {
     let localSha256: string | undefined;
     let localNorm = '';
     let resolvedRel = normalizedAsset.relPath;
-    if (!isLiquidSource) {
+    if (!isCompiledSource) {
       const relCandidates = normalizedAsset.relCandidates;
       if (!root) {
         throw new CapabilityError(
@@ -11738,31 +11815,62 @@ export class BrowserControlPort {
       }
       if (!localBytes) {
         // When a static asset (e.g. assets/theme.css or CDN URL .../theme.css) is actually
-        // compiled from a .liquid source in the workspace (assets/theme.css.liquid):
-        // if expectations were supplied, switch cleanly to Liquid mode; otherwise guide the caller.
+        // compiled from a .liquid source (assets/theme.css.liquid) or a Sapo .scss source
+        // (assets/main.scss -> main.scss.css): switch cleanly to compiled mode if expectations
+        // were supplied; otherwise guide the caller.
         let liquidFallbackRel: string | undefined;
+        let sapoScssFallbackRel: string | undefined;
         for (const rel of relCandidates) {
           const candidateLiquid = `${rel}.liquid`;
           const absLiquid = path.resolve(realRoot, candidateLiquid);
           const relToRoot = path.relative(realRoot, absLiquid);
-          if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) continue;
-          try {
-            const st = await fs.stat(absLiquid);
-            if (st.isFile()) {
-              liquidFallbackRel = candidateLiquid;
-              break;
+          if (relToRoot && !relToRoot.startsWith('..') && !path.isAbsolute(relToRoot)) {
+            try {
+              const st = await fs.stat(absLiquid);
+              if (st.isFile()) {
+                liquidFallbackRel = candidateLiquid;
+                break;
+              }
+            } catch {}
+          }
+          if (!sapoScssFallbackRel && /\.scss\.css$/i.test(rel)) {
+            const scssBase = rel.replace(/\.css$/i, '');
+            for (const candidateScss of [scssBase, `${scssBase}.liquid`, `${scssBase}.bwt`]) {
+              const absScss = path.resolve(realRoot, candidateScss);
+              const scssRelToRoot = path.relative(realRoot, absScss);
+              if (!scssRelToRoot || scssRelToRoot.startsWith('..') || path.isAbsolute(scssRelToRoot)) continue;
+              try {
+                const st = await fs.stat(absScss);
+                if (st.isFile()) {
+                  sapoScssFallbackRel = candidateScss;
+                  break;
+                }
+              } catch {}
             }
-          } catch {}
+          }
         }
         if (liquidFallbackRel) {
           if (expectContains.length > 0 || expectNotContains.length > 0) {
             isLiquidSource = true;
+            isCompiledSource = true;
             resolvedRel = liquidFallbackRel;
             fileName = path.posix.basename(liquidFallbackRel.replace(/\.liquid$/i, ''));
           } else {
             throw new CapabilityError(
               'INVALID_ARGUMENT',
               `Local static asset '${relCandidates[0]}' was not found, but Liquid source '${liquidFallbackRel}' exists in the workspace. Pass assetPath: "${liquidFallbackRel}" with expectContains or expectNotContains (e.g. { assetPath: "${liquidFallbackRel}", expectContains: [".my-class"] }).`
+            );
+          }
+        } else if (sapoScssFallbackRel) {
+          if (expectContains.length > 0 || expectNotContains.length > 0) {
+            isSapoScssSource = true;
+            isCompiledSource = true;
+            resolvedRel = sapoScssFallbackRel;
+            fileName = `${path.posix.basename(sapoScssFallbackRel.replace(/\.(?:liquid|bwt)$/i, ''))}.css`;
+          } else {
+            throw new CapabilityError(
+              'INVALID_ARGUMENT',
+              `Local static asset '${relCandidates[0]}' was not found, but Sapo SCSS source '${sapoScssFallbackRel}' exists in the workspace (served as '${fileName}' on Sapo CDN). Pass assetPath: "${sapoScssFallbackRel}" with expectContains or expectNotContains (e.g. { assetPath: "${sapoScssFallbackRel}", expectContains: [".my-class"] }).`
             );
           }
         } else {
@@ -11790,31 +11898,75 @@ export class BrowserControlPort {
       if (typeof this.host.evalJs === 'function') {
         try {
           // Exact file-name match on the URL path (not a substring): "theme.css" must not pick
-          // "custom-theme.css".
+          // "custom-theme.css". On Sapo storefronts, an unmapped ".scss" asset falls back to its
+          // compiled ".scss.css" stylesheet and skips raw SHA-256 comparison.
           const probeExpr = `(async () => {
             const name = ${JSON.stringify(fileName)};
             const nodes = Array.from(document.querySelectorAll('link[rel="stylesheet"][href], script[src]'));
-            let url = '';
-            for (const n of nodes) {
-              const raw = n.getAttribute('href') || n.getAttribute('src') || '';
-              let u;
-              try { u = new URL(raw, location.href); } catch (e) { continue; }
-              const last = decodeURIComponent(u.pathname.split('/').pop() || '');
-              if (last === name) { url = u.href; break; }
+            const findUrl = (targetName) => {
+              for (const n of nodes) {
+                const raw = n.getAttribute('href') || n.getAttribute('src') || '';
+                let u;
+                try { u = new URL(raw, location.href); } catch (e) { continue; }
+                const last = decodeURIComponent(u.pathname.split('/').pop() || '');
+                if (last === targetName) return u.href;
+              }
+              return '';
+            };
+            let url = findUrl(name);
+            let sapoCompiledScss = false;
+            let compiledAsset = '';
+            if (!url && /\\.scss$/i.test(name)) {
+              const isSapoPage = Boolean(
+                (window.Bizweb && window.Bizweb.theme)
+                || (window.bizweb && window.bizweb.theme)
+                || /(?:^|\\.)(?:mysapo\\.net|sapo\\.vn)$/i.test(location.hostname)
+                || nodes.some((n) => /bizweb\\.dktcdn\\.net/i.test(n.getAttribute('href') || n.getAttribute('src') || ''))
+              );
+              if (isSapoPage) {
+                const compiledName = name + '.css';
+                url = findUrl(compiledName);
+                if (url) {
+                  sapoCompiledScss = true;
+                  compiledAsset = compiledName;
+                }
+              }
             }
             if (!url) return { error: 'ASSET_NOT_REFERENCED: no stylesheet or script on the page loads ' + name };
             const bust = (url.includes('?') ? '&' : '?') + '_af_sync=' + Date.now();
             try {
               const res = await fetch(url + bust, { cache: 'no-store' });
               if (!res.ok) return { url, error: 'HTTP_' + res.status };
-              return { url, text: await res.text() };
+              return { url, text: await res.text(), ...(sapoCompiledScss ? { sapoCompiledScss: true, compiledAsset } : {}) };
             } catch (e) {
               return { url, error: 'FETCH_FAILED: ' + (e && e.message ? e.message : String(e)) };
             }
           })()`;
-          const probe = (await this.host.evalJs(probeExpr, tabId, paneId)) as { url?: string; text?: string; error?: string } | null;
+          const probe = (await this.host.evalJs(probeExpr, tabId, paneId)) as {
+            url?: string;
+            text?: string;
+            error?: string;
+            sapoCompiledScss?: boolean;
+            compiledAsset?: string;
+          } | null;
           if (probe && typeof probe.url === 'string') assetUrl = probe.url;
           if (probe && typeof probe.error === 'string') lastError = probe.error;
+          if (probe && probe.sapoCompiledScss === true) {
+            isSapoScssSource = true;
+            isCompiledSource = true;
+            if (typeof probe.compiledAsset === 'string' && probe.compiledAsset) {
+              fileName = probe.compiledAsset;
+            }
+            localSha256 = undefined;
+            localNorm = '';
+            if (expectContains.length === 0 && expectNotContains.length === 0) {
+              const exampleAsset = resolvedRel.startsWith('assets/') ? resolvedRel : `assets/${resolvedRel}`;
+              throw new CapabilityError(
+                'INVALID_ARGUMENT',
+                `${params.assetPath} is compiled to ${fileName} on Sapo CDN, so its compiled CSS bytes never match the source .scss file. Pass expectContains / expectNotContains with strings the compiled ${fileName} must (or must not) contain (e.g. { assetPath: "${exampleAsset}", expectContains: [".my-class"] }).`
+              );
+            }
+          }
           if (probe && typeof probe.text === 'string') {
             lastError = null;
             const cdnSha256 = crypto.createHash('sha256').update(Buffer.from(probe.text, 'utf8')).digest('hex');
@@ -11838,7 +11990,7 @@ export class BrowserControlPort {
                 assetUrl,
                 ...(localSha256 ? { localSha256 } : {}),
                 cdnSha256,
-                ...(isLiquidSource ? { compiledAsset: fileName } : {}),
+                ...(isCompiledSource ? { compiledAsset: fileName } : {}),
                 attempts,
                 durationMs: Date.now() - startTime,
                 reloaded: shouldReload,
@@ -11847,6 +11999,7 @@ export class BrowserControlPort {
             }
           }
         } catch (err) {
+          if (err instanceof CapabilityError) throw err;
           lastError = err instanceof Error ? err.message : String(err);
         }
       }
@@ -11862,7 +12015,7 @@ export class BrowserControlPort {
       assetUrl,
       ...(localSha256 ? { localSha256 } : {}),
       cdnSha256: lastCdnSha256,
-      ...(isLiquidSource ? { compiledAsset: fileName } : {}),
+      ...(isCompiledSource ? { compiledAsset: fileName } : {}),
       ...(unmet ? { unmetExpectations: unmet } : {}),
       attempts,
       durationMs: Date.now() - startTime,

@@ -1442,6 +1442,14 @@ function resolveLeaderJobScript(): string | null {
   return null;
 }
 
+const DEFAULT_LEADER_MAX_LIVE_WORKERS = 8;
+
+function resolveLeaderMaxLiveWorkers(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.LEADER_MAX_LIVE_WORKERS);
+  if (Number.isInteger(raw) && raw >= 1 && raw <= 32) return raw;
+  return DEFAULT_LEADER_MAX_LIVE_WORKERS;
+}
+
 function buildLeaderDispatchCliArgs(payload: Record<string, unknown>): string[] {
   const args: string[] = [];
   const add = (flag: string, value: unknown): void => {
@@ -1677,20 +1685,94 @@ export function registerTerminalCapabilities(
     if (ticket.kind === 'headless' || payload.headless) {
       throw new Error('headless workers were removed; dispatch without --headless');
     }
+    let resolvedWorker =
+      typeof payload.worker === 'string' && payload.worker.trim() ? payload.worker.trim() : '';
+    let workerCreated = false;
+    if (!resolvedWorker && payload.autoCreateWorker === true) {
+      const homeId = String(ticket.leaderId ?? payload.leaderId ?? '').trim();
+      const cwd = String(payload.cwd ?? '').trim();
+      if (!homeId) {
+        throw new Error('queued auto-create-worker leader-dispatch missing leaderId');
+      }
+      if (!cwd) {
+        throw new Error('queued auto-create-worker leader-dispatch missing cwd');
+      }
+      const registry = LeaderRegistry.getInstance();
+      const name =
+        typeof payload.workerTitle === 'string' && payload.workerTitle.trim()
+          ? payload.workerTitle.trim()
+          : typeof ticket.jobName === 'string' && ticket.jobName.trim()
+            ? ticket.jobName.trim()
+            : path.basename(cwd);
+      const nameKey = normalizeNameKey(name);
+      const cwdKey = normalizeFolderKey(cwd);
+      const existingRow = nameKey
+        ? terminal.listSessions(true).find((row) => {
+            if (!row?.id || row.state === 'exited' || row.state === 'closed') return false;
+            const worker = registry.workerOf(row.id);
+            if (!worker || worker.leaderId !== homeId) return false;
+            const assignedAt = typeof worker.assignedAt === 'number' ? worker.assignedAt : 0;
+            if (assignedAt < ticket.createdAt) return false;
+            const rowName = normalizeNameKey(typeof row.name === 'string' ? row.name : worker.title);
+            return rowName === nameKey && normalizeFolderKey(row.cwd) === cwdKey;
+          })
+        : undefined;
+      if (existingRow) {
+        resolvedWorker = existingRow.id;
+      } else {
+        if (payload.allowBusyHost !== true) {
+          const maxLiveWorkers = resolveLeaderMaxLiveWorkers(process.env);
+          const liveWorkerCount = terminal.listSessions(true).filter((row) => {
+            if (!row?.id || row.state === 'exited' || row.state === 'closed' || row.state === 'sleeping') return false;
+            const worker = registry.workerOf(row.id);
+            return Boolean(worker && worker.leaderId === homeId);
+          }).length;
+          if (liveWorkerCount >= maxLiveWorkers) {
+            return {
+              requeue: true,
+              reasons: [`CAPACITY: ${liveWorkerCount} live workers for ${homeId} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`],
+            };
+          }
+        }
+        const burst = checkLeaderBurstWindow(leaderMintPacing);
+        if (!burst.ok) {
+          return { requeue: true, reasons: [burst.reason] };
+        }
+        try {
+          const placed = await executeLeaderWorkerPlacement(terminal, homeId, cwd, name, leaderMintPacing);
+          resolvedWorker = placed.sessionId;
+          workerCreated = true;
+        } catch (err) {
+          if (
+            err instanceof CapabilityError &&
+            (err.code === 'TERMINAL_LIMIT' || err.details?.canQueue === true || err.details?.reason === 'MINT_BURST')
+          ) {
+            return { requeue: true, reasons: [err.message] };
+          }
+          throw err;
+        }
+      }
+    }
+    if (!resolvedWorker) {
+      throw new Error('queued leader-dispatch failed: missing required --worker');
+    }
     const scriptPath = resolveLeaderJobScript();
     if (!scriptPath) {
       throw new Error('scripts/leader/leader-job.mjs not found for queued leader-dispatch execution');
     }
-    const args = ['dispatch', ...buildLeaderDispatchCliArgs(payload)];
+    const effectivePayload: Record<string, unknown> = { ...payload, worker: resolvedWorker };
+    const args = ['dispatch', ...buildLeaderDispatchCliArgs(effectivePayload)];
     const queueDataRoot = boundQueue ? path.resolve(boundQueue.queueDir, '..', '..') : undefined;
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       LEADER_SKIP_LOAD_GATE_FOR_TICKET: ticket.ticketId,
+      ...(workerCreated ? { LEADER_NEWLY_CREATED_PANE: '1' } : {}),
+      ...(workerCreated && payload.noSend !== true ? { LEADER_REQUIRE_SENT: '1' } : {}),
       ...(queueDataRoot ? { ANTIFAN_DATA_ROOT: queueDataRoot } : {}),
       ...(ticket.leaderId ? { ANTIFAN_TERMINAL_SESSION_ID: ticket.leaderId } : {}),
     };
-    return await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const dispatchOutcome = await new Promise<Record<string, unknown>>((resolve, reject) => {
       cp.execFile(
         process.execPath,
         [scriptPath, ...args],
@@ -1707,18 +1789,30 @@ export function registerTerminalCapabilities(
               break;
             } catch {}
           }
-          if (err) {
+          if (err || parsed?.ok === false) {
             const detail =
               (typeof parsed?.error === 'string' && parsed.error) ||
               String(stderr ?? '').trim().slice(0, 300) ||
-              err.message;
-            reject(new Error(`queued leader-dispatch failed: ${detail}`));
+              (err ? err.message : 'dispatch reported ok:false');
+            const paneNote = workerCreated ? ` (pane ${resolvedWorker} created)` : '';
+            reject(new Error(`queued leader-dispatch failed${paneNote}: ${detail}`));
             return;
           }
           resolve(parsed ?? { ok: true, job: ticket.jobName ?? null, jobDir: ticket.jobDir ?? null });
         },
       );
     });
+    if (dispatchOutcome.queued === true) {
+      const reasons = Array.isArray(dispatchOutcome.reasons) && dispatchOutcome.reasons.length
+        ? dispatchOutcome.reasons.map(String)
+        : ['queued dispatch re-queued under pressure/capacity'];
+      return { requeue: true, reasons };
+    }
+    return {
+      ...dispatchOutcome,
+      worker: resolvedWorker,
+      ...(workerCreated ? { workerCreated: true } : {}),
+    };
   };
   const resolveSpawnQueue = (): ISpawnQueue => {
     if (boundQueue) return boundQueue;

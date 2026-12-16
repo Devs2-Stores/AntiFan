@@ -2001,11 +2001,25 @@ export async function drainLeaderDispatchQueue(flags, { silent = false, createWo
     if (!payload.worker && payload.autoCreateWorker) {
       const createCwd = payload.cwd || process.cwd();
       const createName = payload.workerTitle || ticket.jobName || path.basename(createCwd);
-      const info =
-        typeof createWorker === "function"
-          ? await createWorker({ cwd: createCwd, name: createName, title: createName, queue: false, leader: ticket.leaderId ?? null })
-          : await createWorkerPaneLive({ cwd: createCwd, name: createName, queue: false, env: process.env });
-      if (info?.queued === true || !info?.sessionId) {
+      let info;
+      try {
+        info =
+          typeof createWorker === "function"
+            ? await createWorker({ cwd: createCwd, name: createName, title: createName, queue: false, leader: ticket.leaderId ?? null })
+            : await createWorkerPaneLive({ cwd: createCwd, name: createName, queue: false, env: process.env });
+      } catch (err) {
+        const parsedErr = parseMcpToolError(err);
+        if (parsedErr.errorCode === "TERMINAL_LIMIT" || parsedErr.canQueue === true) {
+          const reasons = parsedErr.reasons.length ? parsedErr.reasons : [parsedErr.message];
+          return { requeue: true, reasons };
+        }
+        throw err;
+      }
+      if (info?.queued === true) {
+        const reasons = Array.isArray(info.reasons) && info.reasons.length ? info.reasons : ["worker pane creation queued under pressure"];
+        return { requeue: true, reasons };
+      }
+      if (!info?.sessionId) {
         const reasons = Array.isArray(info?.reasons) ? info.reasons.join("; ") : "worker pane unavailable";
         throw new Error(`auto-create-worker on drain did not return sessionId (${reasons})`);
       }
@@ -2022,6 +2036,10 @@ export async function drainLeaderDispatchQueue(flags, { silent = false, createWo
         captured = obj;
       },
     });
+    if (captured?.queued === true) {
+      const reasons = Array.isArray(captured.reasons) && captured.reasons.length ? captured.reasons : ["dispatch re-queued under pressure/capacity"];
+      return { requeue: true, reasons };
+    }
     return captured ?? { ok: true, job: ticket.jobName, jobDir: ticket.jobDir };
   });
   try {
@@ -3528,9 +3546,11 @@ export async function cmdDispatch(flags, internalOpts = {}) {
   let probedLastSeq = null;
   const hasPaneTestHooks = typeof internalOpts.paneProbe === "function" || typeof internalOpts.sendInput === "function";
   const shouldProbeFreshPane = mode === "fresh" && !resumeTarget && (hasPaneTestHooks || !process.env.NODE_TEST_CONTEXT);
+  const isNewlyCreatedPane = internalOpts.isNewlyCreatedPane === true || process.env.LEADER_NEWLY_CREATED_PANE === "1";
+  const requireSent = internalOpts.requireSent === true || process.env.LEADER_REQUIRE_SENT === "1";
   const freshPaneWaitMs = Number.isFinite(internalOpts.freshPaneWaitMs)
     ? Math.max(0, Number(internalOpts.freshPaneWaitMs))
-    : internalOpts.isNewlyCreatedPane === true
+    : isNewlyCreatedPane
       ? FRESH_PANE_PROMPT_WAIT_NEW_MS
       : FRESH_PANE_PROMPT_WAIT_EXISTING_MS;
   const freshPanePollMs = Number.isFinite(internalOpts.freshPanePollMs)
@@ -3565,7 +3585,7 @@ export async function cmdDispatch(flags, internalOpts = {}) {
         // When a newly created pane is still booting (empty or PowerShell banner), wait bounded until a shell prompt appears.
         if (probeRes.ok) {
           let cls0 = classifyFreshPaneBuffer(probeRes.buffer);
-          const allowBoundedWait = internalOpts.isNewlyCreatedPane === true || Number.isFinite(internalOpts.freshPaneWaitMs);
+          const allowBoundedWait = isNewlyCreatedPane || Number.isFinite(internalOpts.freshPaneWaitMs);
           if (allowBoundedWait && !cls0.isShell && (cls0.kind === "empty" || cls0.kind === "shell-booting") && freshPaneWaitMs > 0) {
             const deadline = Date.now() + freshPaneWaitMs;
             while (Date.now() < deadline && !cls0.isShell && (cls0.kind === "empty" || cls0.kind === "shell-booting")) {
@@ -3909,6 +3929,7 @@ export async function cmdDispatch(flags, internalOpts = {}) {
   const liveThemeWarning = round.liveTheme === true ? `theme ${round.tokenProbe?.themeId ?? job.cwd ?? ""} is LIVE (role main): the worker pushes straight to what customers see now (owner decision 03/11/2026, unchanged), so your QA happens AFTER the push. The report must carry a pre-change backup manifest per pushed file, a smoke after EVERY push and a rollback statement.` : null;
   if (liveThemeWarning) process.stderr.write(`warning: liveTheme: ${liveThemeWarning}\n`);
   job.rounds.push(round);
+  if (job.spawnError) delete job.spawnError;
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: round.dispatchedAt, via: "dispatch", round: n, ...cliApproval }];
   job.state = "dispatched";
   const dispatchNotes = [
@@ -3933,7 +3954,7 @@ export async function cmdDispatch(flags, internalOpts = {}) {
     replacedPanes.length ? "earlier workers of this job are still open and nobody needs them: terminal.close {sessionId, removeMintedProject:true} each one in closeNow now, a replacedStillRunning one once it settles" : null,
     replacedHeadless.length ? `earlier headless worker(s) still active: stop with close-worker.mjs ${replacedHeadless.map((w) => `--headless ${w.runDir}`).join(" ")}` : null,
   ].filter(Boolean);
-  const dispatchDeliveryFailed = internalOpts.requireSent === true && !noSend && (freshSendResult?.sent !== true || freshSendResult?.verified === false);
+  const dispatchDeliveryFailed = requireSent && !noSend && (freshSendResult?.sent !== true || freshSendResult?.verified === false);
   const out = recordRequest(job, reqCtx, {
     cmd: "dispatch",
     ok: !dispatchDeliveryFailed,

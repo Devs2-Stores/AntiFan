@@ -79,9 +79,59 @@ export function jobProgress(job, runsDir, now = Date.now(), jobDir = null) {
   };
 }
 
-function blockingText(job, last) {
+function readActiveSpawnError(dir, job) {
+  const state = typeof job?.state === "string" ? job.state : "open";
+  if (state !== "open") return null;
+  if (job?.spawnError && typeof job.spawnError === "object") {
+    const e = job.spawnError;
+    return {
+      event: typeof e.event === "string" ? e.event : "failed",
+      at: Number.isFinite(e.at) ? e.at : null,
+      ticketId: typeof e.ticketId === "string" ? e.ticketId : null,
+      source: typeof e.source === "string" ? e.source : null,
+      kind: typeof e.kind === "string" ? e.kind : null,
+      error: typeof e.error === "string" && e.error.trim() ? e.error.trim() : "queued spawn failed",
+      waitedMs: Number.isFinite(e.waitedMs) ? e.waitedMs : null,
+    };
+  }
+  if (!dir || (Array.isArray(job?.rounds) && job.rounds.length > 0)) return null;
+  const evFile = path.join(dir, "queue-events.jsonl");
+  try {
+    if (!fs.existsSync(evFile)) return null;
+    const lines = fs.readFileSync(evFile, "utf8").split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const rec = JSON.parse(lines[i]);
+        if (!rec || typeof rec !== "object") continue;
+        if (rec.event === "failed" || rec.event === "expired") {
+          return {
+            event: rec.event,
+            at: Number.isFinite(rec.at) ? rec.at : null,
+            ticketId: typeof rec.ticketId === "string" ? rec.ticketId : null,
+            source: typeof rec.source === "string" ? rec.source : null,
+            kind: typeof rec.kind === "string" ? rec.kind : null,
+            error:
+              typeof rec.error === "string" && rec.error.trim()
+                ? rec.error.trim()
+                : rec.event === "expired"
+                  ? "queued spawn expired"
+                  : "queued spawn failed",
+            waitedMs: Number.isFinite(rec.waitedMs) ? rec.waitedMs : null,
+          };
+        }
+        return null;
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+function blockingText(job, last, spawnError = null) {
   switch (job.state) {
     case "open":
+      if (spawnError) {
+        return `spawn queue ${spawnError.event} (${spawnError.ticketId ?? "?"}): ${spawnError.error} — inspect/re-dispatch`;
+      }
       return "no round dispatched yet";
     case "dispatched":
       if (isHeadlessRound(last)) return `worker ${last?.worker?.terminal ?? "?"} (headless ${last?.worker?.cli ?? "omp"}) running round ${last?.n ?? "?"}`;
@@ -112,7 +162,7 @@ function rankOf(row) {
   if (row.state === "needs_input") return 0;
   if (row.pendingGates?.length) return 0;
   if (row.reportStatus === "NEEDS_INPUT") return 1;
-  if (row.state === "worker_dead" || row.finishedUnseen || row.headlessDead) return 1;
+  if (row.state === "worker_dead" || row.finishedUnseen || row.headlessDead || row.spawnError) return 1;
   if (row.state === "verified" || row.state === "user-approved") return 2;
   if (row.stale) return 3;
   return 4;
@@ -158,6 +208,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const deadWhy = headlessDeadWhy ?? deadRound?.deadWhy ?? null;
     const progress = jobProgress(job, runsDir, now, dir);
     const pendingGates = state === "closed" ? [] : pendingGatesOf(job);
+    const spawnError = readActiveSpawnError(dir, job);
     const baseBlocking =
       (finishedUnseen && lastHeadless
         ? `worker ${last.worker?.terminal} (headless ${progress.cli ?? "omp"}) FINISHED round ${last.n}: run wait or validate-report`
@@ -167,9 +218,9 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
             ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any`
             : headlessDeadWhy
               ? `worker ${last.worker?.terminal} (headless ${progress.cli ?? "omp"}) FAILED/DIED in round ${last.n} (${headlessDeadWhy}): inspect and dispatch a new round`
-              : blockingText(job, last)) + overrideSuffix(job);
+              : blockingText(job, last, spawnError)) + overrideSuffix(job);
     const blocking = pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking;
-    const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
+    const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || Boolean(spawnError) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
     rows.push({
       job: job.job ?? path.basename(dir),
       ...(leader ? {} : { leader: typeof job.leader?.terminal === "string" ? job.leader.terminal : null }),
@@ -184,6 +235,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       deadWhy,
       finishedUnseen,
       ...(pendingGates.length ? { pendingGates } : {}),
+      ...(spawnError ? { spawnError } : {}),
       headlessDead: Boolean(headlessDeadWhy),
     });
   }

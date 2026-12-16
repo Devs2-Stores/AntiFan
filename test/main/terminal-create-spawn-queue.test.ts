@@ -582,4 +582,223 @@ describe('Path B: leader-job.mjs dispatch -> queue -> status/needs-me -> wait-an
       await spawnQueue.dispose();
     }
   });
+
+  it('K3d: main executeQueuedLeaderDispatch auto-creates pane and dispatches queued --auto-create-worker tickets instead of failing with missing required --worker', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const cli = path.join(repoRoot, 'scripts', 'leader', 'leader-job.mjs');
+    const worldDir = fs.mkdtempSync(path.join(SCRATCH, 'k3d-auto-create-'));
+    const jobsDir = path.join(worldDir, 'jobs');
+    const runsDir = path.join(worldDir, 'runtime', 'runs');
+    const cfgDir = path.join(worldDir, 'config');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    const savedEnv = new Map<string, string | undefined>();
+    const envOverrides: Record<string, string> = {
+      ANTIFAN_DATA_ROOT: worldDir,
+      ANTIFAN_CONFIG_DIR: cfgDir,
+      LEADER_JOBS_ROOT: jobsDir,
+      LEADER_RUNS_DIR: runsDir,
+      LEADER_LEARN: 'off',
+      LEADER_MAX_LIVE_WORKERS: '4',
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-leader',
+      LEADER_AGY_BIN: '',
+      OMP_CONFIG_FILE: path.join(worldDir, 'no-omp', 'config.yml'),
+      WORK_ROOT: path.join(worldDir, 'work'),
+      AGY_SETTINGS_PATH: path.join(worldDir, 'agy', 'settings.json'),
+      NODE_TEST_CONTEXT: '1',
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+
+    LeaderRegistry.resetInstance();
+    LeaderRegistry.getInstance().setLeader('terminal-leader', true);
+    const host = { freeMb: 6000 };
+    const { spawnQueue, liveSessions } = makeLeaderHarness(worldDir, host);
+
+    const minted: Array<{ id: string; name?: string; cwd?: string }> = [];
+    const release = registerLeaderPlacementPort({
+      placeTerminal: async (req: LeaderPlacementRequest): Promise<LeaderPlacementResult> => {
+        const id = `terminal-k3d-${minted.length + 1}`;
+        minted.push({ id, name: req.name, cwd: req.cwd });
+        liveSessions.set(id, { id, name: req.name || id, cwd: req.cwd, capsuleId: 'cap-k3d', state: 'running' });
+        return { ok: true, sessionId: id, capsuleId: 'cap-k3d', ownerKey: 'project:k3d' };
+      },
+    });
+    const releaseAdopt = registerLeaderPlacementAdoptPort({
+      adoptTerminal: async () => ({ ownerKey: 'project:k3d', capsuleId: 'cap-k3d' }),
+    });
+
+    try {
+      const init = spawnSync(process.execPath, [cli, 'init', '--slug', 'hestia-k3c-repro', '--kind', 'adhoc', '--title', 'K3d repro'], {
+        encoding: 'utf8',
+        env: process.env,
+      });
+      assert.equal(init.status, 0, init.stderr);
+      const initJson = JSON.parse(init.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)!);
+      const jobDir = initJson.jobDir as string;
+      const fill = spawnSync(process.execPath, [cli, 'fill-task', '--job', jobDir, '--task', 'Reproduce auto-create queue drain.'], {
+        encoding: 'utf8',
+        env: process.env,
+      });
+      assert.equal(fill.status, 0, fill.stderr);
+
+      // Enqueue the exact payload shape produced by quick-dispatch --auto-create-worker --queue
+      const externalQ = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      const enq = externalQ.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir,
+        jobName: initJson.job,
+        label: 'hestia-k3c-repro r1 (work)',
+        reasons: ['TERMINAL_LIMIT: CPU 98.2% > 90% ceiling'],
+        payload: {
+          jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Hestia K3c Repro',
+          promptPath: initJson.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          tier: 'mechanical',
+          noSend: true,
+        },
+      });
+      externalQ.stop();
+
+      // Main process SpawnQueue drains the ticket with its default executeQueuedLeaderDispatch
+      const drain = await spawnQueue.drainOnce();
+      assert.equal(drain.failed.length, 0, `unexpected drain failure: ${JSON.stringify(drain.failed)}`);
+      assert.equal(drain.spawned.length, 1);
+      assert.equal(drain.spawned[0]?.ticketId, enq.ticketId);
+      assert.equal(minted.length, 1);
+      assert.equal(minted[0]?.name, 'Hestia K3c Repro');
+
+      const jobJson = JSON.parse(fs.readFileSync(path.join(jobDir, 'job.json'), 'utf8'));
+      assert.equal(jobJson.state, 'dispatched');
+      assert.equal(jobJson.rounds.length, 1);
+      assert.equal(jobJson.rounds[0].worker.terminal, 'terminal-k3d-1');
+      assert.equal(jobJson.spawnError, undefined);
+    } finally {
+      release();
+      releaseAdopt();
+      await spawnQueue.dispose();
+      LeaderRegistry.resetInstance();
+      for (const [k, v] of savedEnv.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('K3d: main executeQueuedLeaderDispatch persists durable spawnError on job.json and surfaces in needs-me when pane creation fails', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const cli = path.join(repoRoot, 'scripts', 'leader', 'leader-job.mjs');
+    const worldDir = fs.mkdtempSync(path.join(SCRATCH, 'k3d-fail-surface-'));
+    const jobsDir = path.join(worldDir, 'jobs');
+    const runsDir = path.join(worldDir, 'runtime', 'runs');
+    const cfgDir = path.join(worldDir, 'config');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    const savedEnv = new Map<string, string | undefined>();
+    const envOverrides: Record<string, string> = {
+      ANTIFAN_DATA_ROOT: worldDir,
+      ANTIFAN_CONFIG_DIR: cfgDir,
+      LEADER_JOBS_ROOT: jobsDir,
+      LEADER_RUNS_DIR: runsDir,
+      LEADER_LEARN: 'off',
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-leader',
+      NODE_TEST_CONTEXT: '1',
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+
+    LeaderRegistry.resetInstance();
+    LeaderRegistry.getInstance().setLeader('terminal-leader', true);
+    const host = { freeMb: 6000 };
+    const { spawnQueue } = makeLeaderHarness(worldDir, host);
+    const release = registerLeaderPlacementPort({
+      placeTerminal: async (): Promise<LeaderPlacementResult> => ({
+        ok: false,
+        reason: 'PLACEMENT_UNAVAILABLE',
+        message: 'simulated placement failure',
+      }),
+    });
+
+    try {
+      const init = spawnSync(process.execPath, [cli, 'init', '--slug', 'hestia-k3d-fail', '--kind', 'adhoc', '--title', 'K3d fail test'], {
+        encoding: 'utf8',
+        env: process.env,
+      });
+      assert.equal(init.status, 0, init.stderr);
+      const initJson = JSON.parse(init.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)!);
+      const jobDir = initJson.jobDir as string;
+
+      const externalQ = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      const enq = externalQ.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir,
+        jobName: initJson.job,
+        label: 'hestia-k3d-fail r1 (work)',
+        reasons: ['TERMINAL_LIMIT: RAM'],
+        payload: {
+          jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Hestia K3d Fail',
+          promptPath: initJson.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          noSend: true,
+        },
+      });
+      externalQ.stop();
+
+      const drain = await spawnQueue.drainOnce();
+      assert.equal(drain.failed.length, 1);
+      assert.equal(drain.failed[0]?.ticketId, enq.ticketId);
+
+      // 1. Durable error persisted onto job.json
+      const jobJson = JSON.parse(fs.readFileSync(path.join(jobDir, 'job.json'), 'utf8'));
+      assert.equal(jobJson.state, 'open');
+      assert.equal(jobJson.spawnError?.event, 'failed');
+      assert.equal(jobJson.spawnError?.ticketId, enq.ticketId);
+      assert.match(String(jobJson.spawnError?.error ?? ''), /PLACEMENT_UNAVAILABLE|simulated placement failure/);
+
+      // 2. Surfaced prominently in needs-me so Leader cannot miss a failed ticket
+      const nm = spawnSync(process.execPath, [cli, 'needs-me', '--leader', 'terminal-leader'], {
+        encoding: 'utf8',
+        env: process.env,
+      });
+      assert.equal(nm.status, 0, nm.stderr);
+      const nmJson = JSON.parse(nm.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)!);
+      assert.ok(nmJson.needsMe.includes(initJson.job), `expected ${initJson.job} in needsMe, got ${JSON.stringify(nmJson.needsMe)}`);
+      const row = nmJson.rows.find((r: { job: string }) => r.job === initJson.job);
+      assert.ok(row?.spawnError, 'needs-me row must carry spawnError');
+      assert.match(String(row.blocking), /spawn queue failed/);
+      assert.match(String(nmJson.text), /spawn queue failed/);
+    } finally {
+      release();
+      await spawnQueue.dispose();
+      LeaderRegistry.resetInstance();
+      for (const [k, v] of savedEnv.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

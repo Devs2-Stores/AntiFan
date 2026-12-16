@@ -272,7 +272,7 @@ export function findReadyJobs({
 
 function enrichedRankOf(row) {
   if (row.state === "needs_input") return 0;
-  if (row.reportStatus === "NEEDS_INPUT" || row.state === "worker_dead" || /FINISHED round \d+/.test(row.blocking ?? "")) return 1;
+  if (row.reportStatus === "NEEDS_INPUT" || row.state === "worker_dead" || row.spawnError || /FINISHED round \d+/.test(row.blocking ?? "")) return 1;
   if (row.state === "verified" || row.state === "user-approved") return 2;
   if (row.depGroup === "ready") return 3;
   if (row.depGroup !== "blocked-by-deps" && row.depGroup !== "queued" && row.stale) return 4;
@@ -324,12 +324,14 @@ export function enrichNeedsMeBoard(
     if (activeTicket) {
       hasQueuedGroup = true;
       const dc = ev.hasDeps ? depChain(hit.dir) : { chains: [] };
+      const { spawnError: _staleSpawnError, ...rowWithoutSpawnError } = row;
       return {
-        ...row,
+        ...rowWithoutSpawnError,
         depGroup: "queued",
         ...(ev.hasDeps ? { deps: ev.deps } : {}),
         ...(dc.chains.length ? { depChain: dc.chains } : {}),
         queuedTicket: summarizeQueuedTicket(activeTicket),
+        needsMe: Boolean(row.stale || row.pendingGates?.length),
         blocking: formatQueuedBlockingText(activeTicket),
       };
     }
@@ -343,7 +345,9 @@ export function enrichNeedsMeBoard(
         ...(dc.chains.length ? { depChain: dc.chains } : {}),
         dispatch: suggestedDispatchCommand(hit.dir, cliScript),
         needsMe: true,
-        blocking: `ready: all ${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"} done (${ev.deps.map((d) => d.job).join(", ")}): dispatch`,
+        blocking: row.spawnError
+          ? `${row.blocking} | ready: all ${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"} done`
+          : `ready: all ${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"} done (${ev.deps.map((d) => d.job).join(", ")}): dispatch`,
       };
     }
     if (ev.blockedByDeps) {
