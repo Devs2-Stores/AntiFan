@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { agyActivityPath, classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { McpStdio } from "./close-worker.mjs";
+import { isOpenRound } from "./round-fence.mjs";
 import { defaultAgyDataDir } from "./worker-resume.mjs";
 
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
@@ -831,7 +832,7 @@ export function findAgyJobForTerminal(terminal, jobsRoot = null, env = process.e
     for (let i = job.rounds.length - 1; i >= 0; i--) {
       const r = job.rounds[i];
       if (r?.worker?.terminal !== terminal || r?.worker?.cli !== "agy") continue;
-      const open = !r.settledAt && !r.deadAt ? 1 : 0;
+      const open = isOpenRound(job, r) ? 1 : 0;
       const ts = typeof r.dispatchedAt === "number" ? r.dispatchedAt : job.updatedAt ?? 0;
       if (!best || open > best.open || (open === best.open && ts > best.ts)) {
         best = { dir: fwd(dir), job, round: r, open, ts };

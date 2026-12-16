@@ -96,7 +96,11 @@ import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQu
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
 import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
+import { isOpenRound, isSupersededRound, openRoundsOf, supersedingRoundOf } from "./round-fence.mjs";
 import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MIN, inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
+
+export { isOpenRound, isSupersededRound, openRoundsOf, supersedingRoundOf };
+import { AGY_REPORT_WRITE_GRACE_MS, formatInvalidReportReason, inspectAgyReportFile } from "./agy-report-handoff.mjs";
 import { McpStdio } from "./close-worker.mjs";
 import { appendWorkerNote, checkWorkerCloseGuard, DEFAULT_READ_LIMIT, emitInlineWorkerDone, emitWorkerDone, isAdhocInlineShortcutEligible, MAX_READ_LIMIT, readWorkerOutput } from "./worker-protocol.mjs";
 import { assessRound, paneOf } from "./round-assess.mjs";
@@ -468,9 +472,11 @@ Commands
        {reason:"stopped-without-report"} immediately (exit 11) without waiting for --stall-min.
   worker note --job DIR --round N --text "<note <=500 chars>"
        Append a short progress note to <jobDir>/<slug>.progress.log without waking the Leader.
-  worker done --job DIR --round N --outcome succeeded|failed --report FILE [--inbox-file FILE]
+  worker done --job DIR --round N --outcome succeeded|failed --report FILE [--from DRAFT] [--inbox-file FILE]
        [--no-files --summary "<1 sentence>" --evidence "<cmd->result + loc>"... --not-checked "<limit>"...]
        Validate FILE with lint-report rules and append a worker_done wake event to the Leader's inbox.jsonl.
+       When --from DRAFT (or --draft DRAFT) is passed, lint a staged copy of DRAFT and publish it atomically to FILE
+       (round.reportPath) before emitting worker_done so an unlinted draft is never exposed at FILE.
        One-call inline shortcut (active AGY adhoc work/followup round without caps/login/live guards; --outcome succeeded only):
        pass --no-files with one non-empty --summary and repeatable non-empty --evidence and --not-checked to build a
        leader-report/1 file (files: []) atomically with no-clobber at the round's recorded reportPath, lint it, and wake Leader
@@ -922,7 +928,7 @@ export function countLeaderLiveWorkers({ leader, runsDir, jobs = [], excludeTerm
     const j = entry?.job ?? entry;
     if (!j || j.state === "closed" || !Array.isArray(j.rounds)) continue;
     for (const r of j.rounds) {
-      if (r.settledAt || r.deadAt) continue;
+      if (!isOpenRound(j, r)) continue;
       if (isHeadlessRound(r)) {
         const hInfo = headlessLiveInfo(r, { now });
         if (hInfo && hInfo.terminal !== excludeTerminal) liveSet.add(hInfo.terminal);
@@ -1092,7 +1098,7 @@ const deadRounds = (job) => job.rounds.filter((r) => r.deadAt && (r.kind === "wo
  * Another unfinished round keeps it dispatched; otherwise it returns to the state it had before the review was dispatched.
  */
 function stateWithoutReview(job, round) {
-  if (job.rounds.some((r) => r.kind !== "review" && !r.settledAt && !r.deadAt)) return "dispatched";
+  if (job.rounds.some((r) => r.kind !== "review" && isOpenRound(job, r))) return "dispatched";
   return typeof round.stateBefore === "string" && round.stateBefore !== "dispatched" ? round.stateBefore : "settled";
 }
 
@@ -3190,44 +3196,15 @@ export function judgeRound(round, run, live = null, now = Date.now(), undelivere
   return why ? { kind: "undelivered", why } : verdict;
 }
 
-const AGY_REPORT_WRITE_GRACE_MS = 2_000;
-
 /**
  * Inspect an Agy worker's report file (Agy workers write no OMP run file): checks freshness vs dispatchedAt,
- * reads line 1 `STATUS: ...`, and parses the `leader-report/1` JSON block to avoid settling on a half-written file.
+ * reads line 1 `STATUS: ...`, and runs full `validateReportText(..., { strictVerify: true })` via `agy-report-handoff.mjs`
+ * so waiters never settle on a half-written or lint-invalid draft while preserving early `NEEDS_INPUT`.
  */
-export function inspectAgyReport(job, round, now = Date.now()) {
-  const empty = { exists: false, fresh: false, mtimeMs: null, headStatus: null, status: null, complete: false, writing: false };
-  if (typeof round?.reportPath !== "string" || !round.reportPath) return empty;
-  let st;
-  let text;
-  try {
-    st = fs.statSync(round.reportPath);
-    if (!st.isFile()) return empty;
-    text = fs.readFileSync(round.reportPath, "utf8");
-  } catch {
-    return empty;
-  }
-  const fresh = typeof round.dispatchedAt !== "number" || st.mtimeMs >= round.dispatchedAt;
-  if (!fresh) return { ...empty, exists: true, mtimeMs: st.mtimeMs };
-  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const firstLine = clean.split(/\r?\n/, 1)[0] ?? "";
-  const headMatch = /^STATUS:\s*([A-Za-z_]+)/.exec(firstLine);
-  const headStatus = headMatch ? headMatch[1].toUpperCase() : null;
-  const parsed = parseReport(text);
-  const j = parsed.json;
-  const complete =
-    parsed.errors.length === 0 &&
-    parsed.status !== null &&
-    j !== null &&
-    typeof j === "object" &&
-    !Array.isArray(j) &&
-    j.schema === "leader-report/1" &&
-    j.job === job.job &&
-    j.round === round.n &&
-    (j.status === undefined || j.status === parsed.status);
-  const writing = !complete && now - st.mtimeMs < AGY_REPORT_WRITE_GRACE_MS;
-  return { exists: true, fresh: true, mtimeMs: st.mtimeMs, headStatus, status: parsed.status, complete, writing };
+export function inspectAgyReport(job, round, now = Date.now(), opts = {}) {
+  const dir = typeof opts?.dir === "string" && opts.dir ? opts.dir : typeof round?.reportPath === "string" && round.reportPath ? path.dirname(round.reportPath) : null;
+  const ctx = roundReportCtx(job, round, round?.kind ?? "work", dir);
+  return inspectAgyReportFile(job, round, { now, ctx: { ...ctx, strictVerify: true }, writeGraceMs: AGY_REPORT_WRITE_GRACE_MS });
 }
 
 /** Append the Agy progress log & worker protocol block to an Agy round prompt if not already present. */
@@ -3386,12 +3363,12 @@ async function cmdWait(flags, opts = {}) {
   try {
     for (let job = initialJob; !opts.signal?.aborted; job = loadJob(flags).job) {
     const jobDir = dir;
-    const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered).map((r) => r.n));
+    const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered && !isSupersededRound(job, r)).map((r) => r.n));
     if (parked.size) reviveUndelivered(jobDir, job, runsDir);
     for (const r of job.rounds) {
       if (parked.has(r.n) && r.revivedFrom && r.settledAt) emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: r.settleRun?.state ?? null, runSeq: r.settleRun?.runSeq ?? null, settledAt: r.settledAt, revivedFromUndelivered: true });
     }
-    const open = job.rounds.filter((r) => !r.settledAt && !r.deadAt);
+    const open = openRoundsOf(job);
     if (!open.length) {
       const last = job.rounds.at(-1);
       if (last?.deadAt) {
@@ -3503,7 +3480,7 @@ async function cmdWait(flags, opts = {}) {
       }
       if (r.worker?.cli === "agy") {
         const now = Date.now();
-        const info = inspectAgyReport(job, r, now);
+        const info = inspectAgyReport(job, r, now, { dir });
         if (info.fresh && info.headStatus === "NEEDS_INPUT" && r.kind !== "review" && r.earlyNeedsMtime !== info.mtimeMs) {
           r.earlyNeedsMtime = info.mtimeMs;
           saveJob(dir, job);
@@ -3531,7 +3508,9 @@ async function cmdWait(flags, opts = {}) {
         if (info.writing) continue;
         const termState = agyTerminalRegistryState(r.worker.terminal);
         if (termState === "gone") {
-          const deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
+          const deadWhy = info.invalid
+            ? `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed with invalid report: ${formatInvalidReportReason(info.errors, 3)})`
+            : `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
           r.deadAt = now;
           r.deadWhy = deadWhy;
           job.state = stateAfterFailure(job, r);
@@ -3548,6 +3527,7 @@ async function cmdWait(flags, opts = {}) {
             state: "ended",
             next: `inspect output (node ${fwd(path.join(HERE, "leader-job.mjs"))} read --job ${fwd(dir)} --round ${r.n}) and dispatch a fresh round`,
             why: deadWhy,
+            ...(info.invalid ? { reportInvalid: true, reportPath: r.reportPath, reportErrors: info.errors.slice(0, 5) } : {}),
             runState: null,
             lastTool: null,
             jobState: job.state,
@@ -3660,7 +3640,7 @@ async function cmdWait(flags, opts = {}) {
               emit({
                 cmd: "wait",
                 event: "escalation",
-                reason: "stopped-without-report",
+                reason: info.invalid ? "invalid-report" : "stopped-without-report",
                 job: job.job,
                 round: r.n,
                 worker: r.worker.terminal,
@@ -3672,6 +3652,7 @@ async function cmdWait(flags, opts = {}) {
                 lastTool: hookRec.tool ?? null,
                 idleMin: Math.round((idleAfterStop / 60_000) * 10) / 10,
                 escalationMin,
+                ...(info.invalid ? { reportInvalid: true, reportPath: r.reportPath, reportErrors: info.errors.slice(0, 5) } : {}),
                 next: `inspect output (node ${fwd(path.join(HERE, "leader-job.mjs"))} read --job ${fwd(dir)} --round ${r.n}), nudge or recycle worker ${r.worker.terminal}`,
               });
               return EXIT.ESCALATION;
@@ -3876,7 +3857,7 @@ async function cmdWait(flags, opts = {}) {
       }
     }
     if (changed) {
-      const allSettled = job.rounds.every((r) => r.settledAt || r.deadAt);
+      const allSettled = openRoundsOf(job).length === 0;
       if (allSettled) job.state = settledState(job);
       saveJob(dir, job);
       if (allSettled) return settled(job);
@@ -4097,7 +4078,7 @@ function requiredKindsFor(round, json, job) {
 export function reviveUndelivered(dir, job, runsDir, now = Date.now()) {
   let changed = false;
   for (const r of [...job.rounds]) {
-    if (!r.deadAt || !r.undelivered || r.settledAt) continue;
+    if (!r.deadAt || !r.undelivered || r.settledAt || isSupersededRound(job, r)) continue;
     const run = readRun(runsDir, r.worker.terminal);
     if (!run || run.unreadable) continue;
     const need = run.ompSessionId !== r.preOmpSessionId ? 1 : r.preRunSeq + 1;
@@ -4136,7 +4117,7 @@ export function reviveUndelivered(dir, job, runsDir, now = Date.now()) {
         r.supersededBy = r.n + 1;
       }
     }
-    if (r.kind !== "review") job.state = job.rounds.some((x) => !x.settledAt && !x.deadAt) ? "dispatched" : settledState(job);
+    if (r.kind !== "review") job.state = openRoundsOf(job).length > 0 ? "dispatched" : settledState(job);
   }
   if (changed) saveJob(dir, job);
   return changed;
@@ -4153,7 +4134,7 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
   let changed = false;
   let deadHit = null;
   for (const r of job.rounds) {
-    if (r.settledAt || r.deadAt) continue;
+    if (!isOpenRound(job, r)) continue;
     if (isHeadlessRound(r)) {
       const verdict = judgeHeadlessRound(r, { now });
       if (verdict.kind === "settled") {
@@ -4176,7 +4157,7 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
       continue;
     }
     if (r.worker?.cli === "agy") {
-      const info = inspectAgyReport(job, r, now);
+      const info = inspectAgyReport(job, r, now, { dir });
       if (!info.complete) continue;
       r.settledAt = now;
       r.settleRun = { state: "agy-report", cli: "agy", runSeq: null, lastEventAt: info.mtimeMs };
@@ -4193,7 +4174,7 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
   }
   if (changed) {
     if (deadHit) job.state = stateAfterFailure(job, deadHit);
-    else if (job.rounds.every((r) => r.settledAt || r.deadAt)) job.state = settledState(job);
+    else if (openRoundsOf(job).length === 0) job.state = settledState(job);
     saveJob(dir, job);
   }
   return changed;
@@ -4295,7 +4276,7 @@ function cmdValidateReport(flags, expected = null) {
   const round = pickRound(job, flags);
   // Fence: a round replaced by a retry (or adopted away by the report of round n+1) no longer speaks for the job.
   // Accepting its late report would settle a job on the result of a round the Leader already gave up on.
-  const superseding = job.rounds.find((r) => r.retryOf === round.n || r.adoptedFromRound === round.n);
+  const superseding = supersedingRoundOf(job, round);
   if (superseding) {
     const via = superseding.retryOf === round.n ? "retry" : "adopt";
     const msg = `round ${round.n} is fenced by round ${superseding.n} (${via}): its report cannot settle this job`;
@@ -5132,7 +5113,7 @@ function cmdNext(flags) {
  */
 export function finishedUnsettled(job, runsDir) {
   const last = job.rounds.at(-1);
-  if (job.state !== "dispatched" || !last || last.settledAt || last.deadAt) return null;
+  if (job.state !== "dispatched" || !isOpenRound(job, last)) return null;
   if (isHeadlessRound(last)) {
     const verdict = judgeHeadlessRound(last);
     if (verdict.kind === "settled") return `worker ${last.worker.terminal} (headless ${verdict.cli ?? "omp"}) FINISHED round ${last.n}: run validate-report`;
@@ -5427,7 +5408,7 @@ async function cmdClose(flags) {
   if (!keep) {
     const guardedAgy = [];
     for (const r of job.rounds) {
-      if (r.settledAt || r.deadAt || isHeadlessRound(r)) continue;
+      if (!isOpenRound(job, r) || isHeadlessRound(r)) continue;
       const g = checkWorkerCloseGuard({
         terminal: r.worker?.terminal ?? null,
         runsDir,
@@ -5991,9 +5972,13 @@ function cmdWorker(flags) {
   }
   const outcome = req(flags, "outcome");
   const reportArg = req(flags, "report");
+  const draftArg = one(flags, "from") || one(flags, "draft") || null;
   const inboxFile = one(flags, "inbox-file") || null;
   const leader = one(flags, "leader") || job.leader?.terminal || null;
   const inlineFlagsUsed = ["no-files", "summary", "evidence", "not-checked"].some((k) => flags.has(k));
+  if (draftArg && inlineFlagsUsed) {
+    throw new CliError(EXIT.USAGE, "cannot combine --from/--draft with inline report flags (--no-files/--summary/--evidence/--not-checked)");
+  }
   const lintReportFn = (filePath, { kind, job: j, jobDir: jDir, isTemp = false }) => {
     const text = fs.readFileSync(filePath, "utf8");
     const v = validateReportText(text, j, round.n, roundReportCtx(j, round, kind, jDir));
@@ -6029,6 +6014,7 @@ function cmdWorker(flags) {
       round,
       outcome,
       reportPath: reportArg,
+      draftPath: draftArg,
       inboxFile,
       leader,
       lintReportFn,

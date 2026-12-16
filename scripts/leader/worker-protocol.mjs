@@ -19,6 +19,8 @@ import {
   stripAnsi,
 } from "./agy-liveness.mjs";
 import { appendInboxEvents, defaultDirs, inboxFileOf } from "./fleet-watch.mjs";
+import { inspectAgyReportFile } from "./agy-report-handoff.mjs";
+import { isOpenRound } from "./round-fence.mjs";
 import { effectiveRunState, pidAlive } from "./worker-liveness.mjs";
 
 export const WORKER_NOTE_MAX_CHARS = 500;
@@ -106,8 +108,259 @@ export function appendWorkerNote({ jobDir, job, round, text, now = Date.now() })
 }
 
 /**
+ * Validate a staged draft report and publish it atomically to `targetPath` (`round.reportPath`):
+ * - verifies both `draftPath` and `targetPath` resolve inside `jobDir` (rejects symlinks and traversal)
+ * - verifies `draftPath` differs from `targetPath` and is not older than `round.dispatchedAt`
+ * - stages an immutable copy beside `targetPath`, runs `lintReportFn(..., { isTemp: true })`
+ * - publishes via `linkFn` (no-clobber) when `targetPath` is absent, or atomic `renameFn` only when
+ *   `targetPath` is stale, `STATUS: NEEDS_INPUT` (early or full), or an invalid/incomplete draft;
+ *   refuses to clobber an already valid final (`DONE`/`FAILED`) report or a symlink.
+ */
+export function publishReportAtomicFromDraft({
+  jobDir,
+  job,
+  round,
+  draftPath,
+  targetPath,
+  lintReportFn,
+  linkFn = fs.linkSync,
+  renameFn = fs.renameSync,
+}) {
+  const resolvedDraft = path.resolve(draftPath);
+  const resolvedTarget = path.resolve(targetPath);
+  if (path.relative(resolvedDraft, resolvedTarget) === "") {
+    return {
+      ok: false,
+      code: "USAGE",
+      message: "--from draft path must differ from --report target path",
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+  const targetParent = path.dirname(resolvedTarget);
+  const draftParent = path.dirname(resolvedDraft);
+  if (jobDir) {
+    let realJobDir;
+    let realTargetParent;
+    let realDraftParent;
+    try {
+      realJobDir = fs.realpathSync(path.resolve(jobDir));
+      realTargetParent = fs.realpathSync(targetParent);
+      realDraftParent = fs.realpathSync(draftParent);
+    } catch (err) {
+      return {
+        ok: false,
+        code: "REFUSED",
+        message: `cannot resolve draft/report directory inside jobDir: ${err?.message ?? err}`,
+        report: fwd(resolvedTarget),
+        draft: fwd(resolvedDraft),
+      };
+    }
+    for (const [label, dirPath] of [
+      ["report", realTargetParent],
+      ["draft", realDraftParent],
+    ]) {
+      const rel = path.relative(realJobDir, dirPath);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `refusing to use ${label} path outside job directory: ${fwd(label === "draft" ? resolvedDraft : resolvedTarget)}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+    }
+  }
+
+  let draftStat;
+  try {
+    draftStat = fs.lstatSync(resolvedDraft);
+  } catch (err) {
+    return {
+      ok: false,
+      code: err?.code === "ENOENT" ? "USAGE" : "REFUSED",
+      message: err?.code === "ENOENT" ? `draft report file does not exist: ${fwd(resolvedDraft)}` : `cannot inspect draft report: ${err?.message ?? err}`,
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+  if (draftStat.isSymbolicLink() || !draftStat.isFile()) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `draft report must be a regular file (not a symlink or directory): ${fwd(resolvedDraft)}`,
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+  if (typeof round?.dispatchedAt === "number" && draftStat.mtimeMs < round.dispatchedAt) {
+    return {
+      ok: false,
+      code: "CHECK_FAILED",
+      message: `draft report predates this dispatch: ${fwd(resolvedDraft)}`,
+      errors: ["report predates this dispatch"],
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+
+  let draftContent;
+  try {
+    draftContent = fs.readFileSync(resolvedDraft, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `cannot read draft report ${fwd(resolvedDraft)}: ${err?.message ?? err}`,
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+
+  const tmpName = `.${path.basename(resolvedTarget)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const tmpPath = path.join(targetParent, tmpName);
+  try {
+    fs.writeFileSync(tmpPath, draftContent, { encoding: "utf8", flag: "wx" });
+  } catch (err) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `failed to stage temporary report file: ${err?.message ?? err}`,
+      report: fwd(resolvedTarget),
+      draft: fwd(resolvedDraft),
+    };
+  }
+
+  let renamed = false;
+  try {
+    const lint = lintReportFn(tmpPath, { kind: round.kind, job, jobDir, isTemp: true });
+    if (!lint.ok) {
+      return {
+        ok: false,
+        code: "CHECK_FAILED",
+        message: `draft report failed lint-report (${lint.errors.length} error(s)): ${lint.errors.join("; ")}`,
+        errors: lint.errors,
+        warnings: lint.warnings ?? [],
+        report: fwd(resolvedTarget),
+        draft: fwd(resolvedDraft),
+      };
+    }
+
+    let targetStat = null;
+    try {
+      targetStat = fs.lstatSync(resolvedTarget);
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `cannot inspect target report path ${fwd(resolvedTarget)}: ${err?.message ?? err}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+    }
+
+    if (targetStat) {
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `refusing to overwrite non-regular report target (symlink or directory): ${fwd(resolvedTarget)}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+      const existing = inspectAgyReportFile(job, { ...round, reportPath: resolvedTarget });
+      if (existing.complete && existing.status !== "NEEDS_INPUT") {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `report path already contains a valid final report (${existing.status}); refusing to overwrite: ${fwd(resolvedTarget)}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+      try {
+        renameFn(tmpPath, resolvedTarget);
+        renamed = true;
+      } catch (err) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `failed to replace report atomically (${err?.code ?? "ERR"}): ${err?.message ?? err}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+      return {
+        ok: true,
+        status: lint.status ?? null,
+        warnings: lint.warnings ?? [],
+        report: fwd(resolvedTarget),
+        publishedFrom: fwd(resolvedDraft),
+        replaced: existing.handoff,
+      };
+    }
+
+    try {
+      linkFn(tmpPath, resolvedTarget);
+    } catch (err) {
+      if (err?.code === "EEXIST" || lstatExists(resolvedTarget).exists) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `report path appeared concurrently while publishing; refusing to overwrite: ${fwd(resolvedTarget)}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+      if (INLINE_REPORT_UNSUPPORTED_LINK_CODES.has(err?.code)) {
+        try {
+          renameFn(tmpPath, resolvedTarget);
+          renamed = true;
+        } catch (rErr) {
+          return {
+            ok: false,
+            code: "REFUSED",
+            message: `failed to publish report atomically (${rErr?.code ?? "ERR"}): ${rErr?.message ?? rErr}`,
+            report: fwd(resolvedTarget),
+            draft: fwd(resolvedDraft),
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `failed to publish report atomically (${err?.code ?? "ERR"}): ${err?.message ?? err}`,
+          report: fwd(resolvedTarget),
+          draft: fwd(resolvedDraft),
+        };
+      }
+    }
+    return {
+      ok: true,
+      status: lint.status ?? null,
+      warnings: lint.warnings ?? [],
+      report: fwd(resolvedTarget),
+      publishedFrom: fwd(resolvedDraft),
+      replaced: null,
+    };
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  }
+}
+
+/**
  * Validate a worker's report with the same `lint-report` rules and emit a `worker_done` wake event
  * into the Leader's `<leaderDir>/inbox.jsonl`.
+ * When `draftPath` is given, lints a staged copy of the draft and publishes atomically to `round.reportPath`
+ * before emitting `worker_done` (never exposing an unlinted draft at `round.reportPath`).
  */
 export function emitWorkerDone({
   jobDir,
@@ -115,9 +368,12 @@ export function emitWorkerDone({
   round,
   outcome,
   reportPath,
+  draftPath = null,
   inboxFile = null,
   leader = null,
   lintReportFn,
+  linkFn = fs.linkSync,
+  renameFn = fs.renameSync,
   now = Date.now(),
   env = process.env,
 }) {
@@ -133,19 +389,53 @@ export function emitWorkerDone({
   if (!resolvedReport) {
     return { ok: false, code: "USAGE", message: "--report <path> is required" };
   }
-  if (!fs.existsSync(resolvedReport)) {
-    return { ok: false, code: "USAGE", message: `report file does not exist: ${resolvedReport}` };
-  }
-  const lint = lintReportFn(resolvedReport, { kind: round.kind, job, jobDir });
-  if (!lint.ok) {
-    return {
-      ok: false,
-      code: "CHECK_FAILED",
-      message: `report failed lint-report (${lint.errors.length} error(s)): ${lint.errors.join("; ")}`,
-      errors: lint.errors,
-      warnings: lint.warnings ?? [],
-      report: resolvedReport,
-    };
+
+  let lint;
+  let publishedFrom = null;
+  if (draftPath) {
+    const expectedReport = round?.reportPath ? path.resolve(round.reportPath) : null;
+    if (!expectedReport) {
+      return { ok: false, code: "REFUSED", message: `round ${round?.n ?? "?"} has no recorded reportPath in ledger` };
+    }
+    if (path.relative(expectedReport, path.resolve(resolvedReport)) !== "") {
+      return {
+        ok: false,
+        code: "CHECK_FAILED",
+        message: `use the reportPath recorded for this round (${fwd(expectedReport)}), got ${resolvedReport}`,
+        errors: ["use the reportPath recorded for this round"],
+        report: resolvedReport,
+      };
+    }
+    const pub = publishReportAtomicFromDraft({
+      jobDir,
+      job,
+      round,
+      draftPath,
+      targetPath: expectedReport,
+      lintReportFn,
+      linkFn,
+      renameFn,
+    });
+    if (!pub.ok) {
+      return pub;
+    }
+    lint = { ok: true, status: pub.status, warnings: pub.warnings ?? [] };
+    publishedFrom = pub.publishedFrom;
+  } else {
+    if (!fs.existsSync(resolvedReport)) {
+      return { ok: false, code: "USAGE", message: `report file does not exist: ${resolvedReport}` };
+    }
+    lint = lintReportFn(resolvedReport, { kind: round.kind, job, jobDir });
+    if (!lint.ok) {
+      return {
+        ok: false,
+        code: "CHECK_FAILED",
+        message: `report failed lint-report (${lint.errors.length} error(s)): ${lint.errors.join("; ")}`,
+        errors: lint.errors,
+        warnings: lint.warnings ?? [],
+        report: resolvedReport,
+      };
+    }
   }
 
   const resolvedLeader = leader || job?.leader?.terminal || env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
@@ -202,6 +492,7 @@ export function emitWorkerDone({
     outcome: normOutcome,
     status: lint.status ?? null,
     report: resolvedReport,
+    ...(publishedFrom ? { publishedFrom } : {}),
     warnings: lint.warnings ?? [],
     inboxFile: targetInbox,
     event: appended[0] ?? null,
@@ -885,7 +1176,7 @@ function findAnyJobForTerminal(terminal, jobsRoot = null, env = process.env) {
     for (let i = job.rounds.length - 1; i >= 0; i--) {
       const r = job.rounds[i];
       if (r?.worker?.terminal !== terminal) continue;
-      const open = !r.settledAt && !r.deadAt ? 1 : 0;
+      const open = isOpenRound(job, r) ? 1 : 0;
       const ts = typeof r.dispatchedAt === "number" ? r.dispatchedAt : job.updatedAt ?? 0;
       if (!best || open > best.open || (open === best.open && ts > best.ts)) {
         best = { dir: fwd(dir), job, round: r, open, ts };
