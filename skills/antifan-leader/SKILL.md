@@ -80,6 +80,7 @@ Authorized OMP only: `--cli omp --reason "<why>"` + tier or new `--model ID --ef
 | Dead (6), undelivered (7), stalled (9), escalation (11) | Inspect activity, output and artifacts. Resolve prior execution, then `LJ assess` and its command with `--retry-of N`, a new ID and the remaining scope. | Concurrent writers or assuming idle = success. |
 | Overlap (8), capacity (12), refusal (4) | Serialize owners, await ticket/capacity; explain gate. | Force, relabel or borrow panes. |
 | Automations audit | `references/overnight-automation.md` §1. All ids including disabled; match run → ticket → output/stderr. | Equate queued with failed or ok with success; run, enable, delete or reschedule. |
+| Orphan/leaked worker pane (dead Leader or closed job in `LJ status --all` / `LJ needs-me`) | Close ended/idle orphans via `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs T` (prints `adoptedFrom` for dead-Leader panes). | Close panes of a live Leader or running workers, or report "0 worker còn sót" while `orphanCount > 0`. |
 
 ## Independent acceptance and closure
 

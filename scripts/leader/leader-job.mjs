@@ -23,6 +23,7 @@ import { ingestOutcome, listPending } from "./learn.mjs";
 import { wrapUntrusted } from "./untrusted.mjs";
 import { defaultDirs, inboxFileOf, readRegistry } from "./fleet-watch.mjs";
 import { planReap } from "./reap-workers.mjs";
+import { findOrphanWorkerPanes, formatOrphanWorkerLines, indexTerminalSessions, readTerminalSessions } from "./orphan-workers.mjs";
 import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
 import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter, nudgeText } from "./worker-nudge.mjs";
@@ -907,7 +908,7 @@ function inUseElsewhere(peers, selfJob) {
  * when the terminal closes). `current` marks the terminal of the latest round. The same rule is mirrored
  * by `findLeakedWorkers` in src/omp-hooks/leader-guard.ts; test/unit/leader-guard.test.mjs runs both.
  */
-function liveWorkers(job, runsDir, inUse = new Set()) {
+function liveWorkers(job, runsDir, inUse = new Set(), sessionsById = null) {
   const lastTerminal = currentWorkerOf(job);
   const lastRoundN = job.rounds.at(-1)?.n ?? null;
   const roundsOf = new Map();
@@ -925,7 +926,20 @@ function liveWorkers(job, runsDir, inUse = new Set()) {
   }
   for (const [terminal, rounds] of roundsOf) {
     const run = readRun(runsDir, terminal);
-    if (run) live.push({ terminal, rounds, runState: run.unreadable ? "unreadable" : (run.state ?? null), current: terminal === lastTerminal });
+    if (run) {
+      live.push({ terminal, rounds, runState: run.unreadable ? "unreadable" : (run.state ?? null), current: terminal === lastTerminal });
+      continue;
+    }
+    const session = sessionsById?.get(terminal) ?? null;
+    if (session) {
+      const agyRec = readAgyActivity(terminal, { runsDir });
+      const agyState = agyRec ? classifyAgyActivity(agyRec) : null;
+      const runState =
+        (agyState && agyState !== "unknown" ? agyState : null) ??
+        (typeof session.run?.state === "string" ? session.run.state : null) ??
+        (typeof session.state === "string" ? session.state : null);
+      live.push({ terminal, rounds, runState, current: terminal === lastTerminal });
+    }
   }
   return live;
 }
@@ -6733,18 +6747,23 @@ function cmdStatus(flags) {
     jobs.push(...readLeaderJobs(leader));
   }
   const runsDir = runsDirOf(flags);
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const sessions = readTerminalSessions(configDir);
+  const sessionsById = indexTerminalSessions(sessions);
   const statusLeader = one(flags, "job") ? jobs[0]?.job.leader?.terminal ?? null : (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID || null);
   const queueSummary = readLeaderQueueSummary(flags, one(flags, "job") ? null : statusLeader);
   const peers = one(flags, "job") ? readLeaderJobs(jobs[0]?.job.leader?.terminal) : jobs;
   let listed = 0;
   let leaked = 0;
+  const leakedIds = new Set();
   for (const { dir, job } of jobs) {
     reconcileSettled(dir, job, runsDir);
-    const live = liveWorkers(job, runsDir, inUseElsewhere(peers, job));
+    const live = liveWorkers(job, runsDir, inUseElsewhere(peers, job), sessionsById);
     const leaks = leakedWorkers(job, live);
     if (!one(flags, "job") && !one(flags, "all") && (job.state === "closed" || job.state === "parked") && leaks.length === 0) continue;
     listed += 1;
     leaked += leaks.length;
+    for (const w of leaks) leakedIds.add(w.terminal);
     const last = job.rounds.at(-1);
     const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
     const dc = depChain(dir);
@@ -6797,19 +6816,31 @@ function cmdStatus(flags) {
       leakedWorkers: leaks.map((w) => w.terminal),
     });
   }
+  const orphanWorkers = one(flags, "job")
+    ? []
+    : findOrphanWorkerPanes({ configDir, runsDir, jobsRoot: jobsRoot(), leader: statusLeader, sessions, includeOwnClosedJobs: false });
+  const extraOrphans = orphanWorkers.filter((o) => !leakedIds.has(o.terminal)).length;
+  const totalLeaked = leaked + extraOrphans;
+  const statusNote = orphanWorkers.length
+    ? `orphan worker pane(s) detected (${orphanWorkers.length}): ${orphanWorkers.map((o) => `${o.terminal} (${o.reason}${o.ownerLeader ? ` ${o.ownerLeader}` : ""}${o.runState ? `, ${o.runState}` : ""})`).join(", ")} — run node ${fwd(path.join(HERE, "close-worker.mjs"))} ${orphanWorkers.map((o) => o.terminal).join(" ")} (or terminal.close {sessionId})`
+    : totalLeaked
+      ? "terminal.close {sessionId} each leaked worker: a job is not finished while its worker terminals are open"
+      : null;
   const pendingLessons = pendingLessonsReading();
   emit({
     cmd: "status",
     ok: true,
     jobs: listed,
-    leakedWorkers: leaked,
+    leakedWorkers: totalLeaked,
+    orphanWorkers,
+    orphanCount: orphanWorkers.length,
     spawnQueue: {
       count: queueSummary.count,
       inFlightReservedMb: queueSummary.inFlightReservedMb,
       pending: queueSummary.pending,
     },
     pendingLessons,
-    ...(leaked ? { note: "terminal.close {sessionId} each leaked worker: a job is not finished while its worker terminals are open" } : {}),
+    ...(statusNote ? { note: statusNote } : {}),
   });
   if (pendingLessons.message) process.stderr.write(`${pendingLessons.message}\n`);
   return EXIT.OK;
@@ -6979,7 +7010,8 @@ async function cmdClose(flags) {
       );
     }
   }
-  const readLive = () => liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job));
+  const closeConfigDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const readLive = () => liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job), indexTerminalSessions(readTerminalSessions(closeConfigDir)));
   let live = readLive();
   for (const until = Date.now() + settleMs; !keep && live.length && live.every((w) => w.runState === "ended") && Date.now() < until; ) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
@@ -7131,7 +7163,17 @@ function cmdNeedsMe(flags) {
   const enriched = applyQuestionsToBoard(enrichNeedsMeBoard(board, { ...snapshot, queuedTickets: activeLeaderTickets }), snapshot);
   const queueSummary = readLeaderQueueSummary(flags, includeClosed ? null : leader);
   const queueLines = formatSpawnQueueLines(queueSummary);
-  const fullText = queueLines.length ? `${enriched.text}\n${queueLines.join("\n")}` : enriched.text;
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const orphanWorkers = findOrphanWorkerPanes({
+    configDir,
+    runsDir: runsDirOf(flags),
+    jobsRoot: root,
+    leader,
+    includeOwnClosedJobs: true,
+  });
+  const orphanLines = formatOrphanWorkerLines(orphanWorkers, { closeScript: fwd(path.join(HERE, "close-worker.mjs")) });
+  const extraLines = [...queueLines, ...orphanLines];
+  const fullText = extraLines.length ? `${enriched.text}\n${extraLines.join("\n")}` : enriched.text;
   const pendingLessons = pendingLessonsReading();
   if (one(flags, "text") === true) {
     process.stdout.write(`${fullText}\n`);
@@ -7146,6 +7188,8 @@ function cmdNeedsMe(flags) {
     groups: enriched.groups,
     questions: enriched.questions,
     pendingGates: enriched.pendingGates,
+    orphanWorkers,
+    orphanCount: orphanWorkers.length,
     spawnQueue: {
       count: queueSummary.count,
       inFlightReservedMb: queueSummary.inFlightReservedMb,

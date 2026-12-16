@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
 import { closeWorkers, nodeBinary, scopeProblem } from "../../scripts/leader/close-worker.mjs";
+import { inspectOrphanRunState } from "../../scripts/leader/orphan-workers.mjs";
 import { parseArgs, promptPathOf, renderJson, watchFleet } from "../../scripts/leader/fleet-watch.mjs";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-watch-"));
@@ -388,6 +389,89 @@ describe("close-worker verifies instead of trusting the call", () => {
     assert.equal(results[0].result, "refused");
     assert.equal(code, 4);
     assert.equal(h.calls.length, 0);
+  });
+
+  test("(b) dead Leader + ended/idle run is adopted and closed with adoptedFrom", async () => {
+    const deadLeader = "terminal-2047";
+    const regWithDead = {
+      leaders: [LEADER],
+      workers: { "terminal-2351": { leaderId: deadLeader, assignedAt: 100, cli: "agy" } },
+    };
+    const h = harness({
+      registry: regWithDead,
+      open: (_id, calls) => calls < 1,
+      closeCall: () => ({ closed: true }),
+    });
+    h.deps.orphanRunState = async () => ({ safe: true, state: "ended" });
+    const { results, code } = await closeWorkers(["terminal-2351"], h.deps, opts);
+    assert.equal(code, 0);
+    assert.equal(results[0].result, "closed");
+    assert.equal(results[0].adoptedFrom, deadLeader);
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.gone, [["terminal-2351", "terminal-2351@100"]]);
+
+    // Also works when deadLeader still lingers in leaders[] but listOpenIds proves it is not open.
+    const regStaleLeader = {
+      leaders: [LEADER, deadLeader],
+      workers: { "terminal-2352": { leaderId: deadLeader, assignedAt: 101, cli: "agy" } },
+    };
+    const h2 = harness({
+      registry: regStaleLeader,
+      open: (_id, calls) => calls < 1,
+      closeCall: () => ({ closed: true }),
+    });
+    h2.deps.listOpenIds = async () => new Set(["terminal-2352"]);
+    h2.deps.orphanRunState = async () => ({ safe: true, state: "idle" });
+    const r2 = await closeWorkers(["terminal-2352"], h2.deps, opts);
+    assert.equal(r2.code, 0);
+    assert.equal(r2.results[0].result, "closed");
+    assert.equal(r2.results[0].adoptedFrom, deadLeader);
+  });
+
+  test("(c) pane of a still-alive Leader is refused even when ended/idle", async () => {
+    const h = harness({ registry, open: () => true, closeCall: () => ({ closed: true }) });
+    h.deps.listOpenIds = async () => new Set([OTHER_LEADER, "terminal-20"]);
+    h.deps.orphanRunState = async () => ({ safe: true, state: "ended" });
+    const { results, code } = await closeWorkers(["terminal-20"], h.deps, opts);
+    assert.equal(code, 4);
+    assert.equal(results[0].result, "refused");
+    assert.match(results[0].note, new RegExp(`registered under ${OTHER_LEADER}, not under ${LEADER}`));
+    assert.equal(h.calls.length, 0);
+  });
+
+  test("(d) pane of a dead Leader that is still running/busy is refused (never closed)", async () => {
+    const deadLeader = "terminal-2047";
+    const regWithDead = {
+      leaders: [LEADER],
+      workers: { "terminal-2355": { leaderId: deadLeader, assignedAt: 102, cli: "agy" } },
+    };
+    // Case 1: orphanRunState reports active/running.
+    const h1 = harness({ registry: regWithDead, open: () => true, closeCall: () => ({ closed: true }) });
+    h1.deps.orphanRunState = async () => ({ safe: false, code: "WORKER_ACTIVE", state: "running", reason: "orphan OMP worker terminal-2355 is still running" });
+    const r1 = await closeWorkers(["terminal-2355"], h1.deps, opts);
+    assert.equal(r1.code, 4);
+    assert.equal(r1.results[0].result, "refused");
+    assert.equal(r1.results[0].code, "WORKER_ACTIVE");
+    assert.equal(h1.calls.length, 0);
+
+    // Case 2: checkGuard blocks an active/busy orphan even if --force --reason is passed.
+    const h2 = harness({ registry: regWithDead, open: () => true, closeCall: () => ({ closed: true }) });
+    h2.deps.orphanRunState = async () => ({ safe: true, state: "idle" });
+    h2.deps.checkGuard = async () => ({ blocked: true, code: "WORKER_ACTIVE", liveness: "live", state: "working", reason: "worker terminal-2355 is live in state working" });
+    const r2 = await closeWorkers(["terminal-2355"], h2.deps, { ...opts, force: true, reason: "try override" });
+    assert.equal(r2.code, 4);
+    assert.equal(r2.results[0].result, "refused");
+    assert.equal(r2.results[0].code, "WORKER_ACTIVE");
+    assert.equal(h2.calls.length, 0);
+
+    // Case 3: real inspectOrphanRunState classifies ended OMP run as safe and running OMP run as unsafe.
+    const runsDir = fs.mkdtempSync(path.join(TEMP, "orphan-run-"));
+    fs.writeFileSync(path.join(runsDir, "terminal-ended.json"), JSON.stringify({ schema: 1, state: "ended", runSeq: 1, pid: process.pid, lastEventAt: Date.now() }));
+    fs.writeFileSync(path.join(runsDir, "terminal-busy.json"), JSON.stringify({ schema: 1, state: "running", runSeq: 1, pid: process.pid, lastEventAt: Date.now() }));
+    assert.equal(inspectOrphanRunState({ terminal: "terminal-ended", runsDir }).safe, true);
+    const busyRes = inspectOrphanRunState({ terminal: "terminal-busy", runsDir });
+    assert.equal(busyRes.safe, false);
+    assert.equal(busyRes.code, "WORKER_ACTIVE");
   });
 });
 

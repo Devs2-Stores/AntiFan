@@ -32,6 +32,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendEvents, defaultDirs, incarnationOf, ledgerFileOf, readRegistry } from "./fleet-watch.mjs";
 import { isHeadlessRound, stopHeadlessWorker } from "./headless-dispatch.mjs";
+import { inspectOrphanRunState } from "./orphan-workers.mjs";
 import { checkWorkerCloseGuard } from "./worker-protocol.mjs";
 
 const TERMINAL_ID = /^(?:dispatch:)?[A-Za-z0-9_-]+$/;
@@ -81,15 +82,49 @@ export async function closeWorkers(ids, deps, opts) {
       );
       continue;
     }
+    let adoptedFrom = null;
     if (record.leaderId !== opts.leader) {
-      results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: `registered under ${record.leaderId}, not under ${opts.leader}` });
-      continue;
+      const callerIsLeader = Array.isArray(registry.leaders) && registry.leaders.includes(opts.leader);
+      let ownerAlive = true;
+      if (callerIsLeader) {
+        if (typeof deps.isLeaderAlive === "function") {
+          ownerAlive = Boolean(await deps.isLeaderAlive(record.leaderId, registry));
+        } else {
+          const inLeaders = Array.isArray(registry.leaders) && registry.leaders.includes(record.leaderId);
+          if (!inLeaders) {
+            ownerAlive = false;
+          } else if (typeof deps.listOpenIds === "function") {
+            const openIds = await deps.listOpenIds();
+            ownerAlive = openIds instanceof Set ? openIds.has(record.leaderId) : true;
+          }
+        }
+      }
+      if (!callerIsLeader || ownerAlive) {
+        results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: `registered under ${record.leaderId}, not under ${opts.leader}` });
+        continue;
+      }
+      const orphanState = typeof deps.orphanRunState === "function" ? await deps.orphanRunState(id, record) : null;
+      if (!orphanState?.safe) {
+        results.push({
+          type: "close",
+          terminal: id,
+          result: "refused",
+          ...(orphanState?.code ? { code: orphanState.code } : {}),
+          ...(orphanState?.state ? { state: orphanState.state } : {}),
+          attempts: 0,
+          note: orphanState?.reason
+            ? `registered under dead leader ${record.leaderId}: ${orphanState.reason}`
+            : `registered under ${record.leaderId}, not under ${opts.leader} (cannot prove orphan worker is ended or idle)`,
+        });
+        continue;
+      }
+      adoptedFrom = record.leaderId;
     }
     const guard = deps.checkGuard ? await deps.checkGuard(id) : { blocked: false };
     let forcedMeta = null;
     if (guard?.blocked) {
       const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
-      if (!opts.force || !reason) {
+      if (adoptedFrom || !opts.force || !reason) {
         results.push({
           type: "close",
           terminal: id,
@@ -98,8 +133,11 @@ export async function closeWorkers(ids, deps, opts) {
           liveness: guard.liveness ?? "live",
           state: guard.state ?? "working",
           ...(guard.worktreeRecent ? { worktreeRecent: guard.worktreeRecent } : {}),
+          ...(adoptedFrom ? { adoptedFrom } : {}),
           attempts: 0,
-          note: `${guard.reason}; wait for it to finish or pass --force --reason "<why>" to override`,
+          note: adoptedFrom
+            ? `orphan worker of dead leader ${adoptedFrom} is still active (${guard.reason}): only ended/idle orphan panes may be closed`
+            : `${guard.reason}; wait for it to finish or pass --force --reason "<why>" to override`,
         });
         continue;
       }
@@ -144,13 +182,14 @@ export async function closeWorkers(ids, deps, opts) {
       }
       if (nonRetryable) break;
     }
-    if (gone || lingering) deps.recordGone?.(id, incarnation, forcedMeta);
+    const goneMeta = forcedMeta || adoptedFrom ? { ...(forcedMeta ?? {}), ...(adoptedFrom ? { adoptedFrom } : {}) } : null;
+    if (gone || lingering) deps.recordGone?.(id, incarnation, goneMeta);
     if (lingering) {
-      results.push({ type: "close", terminal: id, result: "run-file-lingering", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), note: `terminal.list and the registry no longer show it but its run file is still there after ${Math.round(settleMs / 1000)} s: the Manager has not removed it yet (leader-job status counts the worker as open until then); read status again in a few seconds` });
+      results.push({ type: "close", terminal: id, result: "run-file-lingering", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), note: `terminal.list and the registry no longer show it but its run file is still there after ${Math.round(settleMs / 1000)} s: the Manager has not removed it yet (leader-job status counts the worker as open until then); read status again in a few seconds` });
     } else if (gone) {
-      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), ...(lastError ? { lastError } : {}) });
+      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), ...(lastError ? { lastError } : {}) });
     } else {
-      results.push({ type: "close", terminal: id, result: "still-open", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(lastError ? { error: lastError } : {}), note: "terminal.list still shows it after every attempt: close it again or report it" });
+      results.push({ type: "close", terminal: id, result: "still-open", attempts, ...(adoptedFrom ? { adoptedFrom } : {}), ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(lastError ? { error: lastError } : {}), note: "terminal.list still shows it after every attempt: close it again or report it" });
     }
   }
   const refused = results.filter((r) => r.result === "refused").length;
@@ -372,6 +411,17 @@ export async function main(argv, env = process.env) {
       return 2;
     }
     const registry = () => readRegistry(opts.configDir);
+    let cachedSessions = undefined;
+    const listSessionsSnapshot = async () => {
+      if (cachedSessions !== undefined) return cachedSessions;
+      try {
+        const answer = await mcp.call("terminal.list", { includeBuffer: false });
+        cachedSessions = Array.isArray(answer?.sessions) ? answer.sessions : null;
+      } catch {
+        cachedSessions = null;
+      }
+      return cachedSessions;
+    };
     const deps = {
       registry,
       now: Date.now,
@@ -387,6 +437,22 @@ export async function main(argv, env = process.env) {
           return Boolean(registry()?.workers?.[id]);
         }
       },
+      listOpenIds: async () => {
+        const sessions = await listSessionsSnapshot();
+        return Array.isArray(sessions) ? new Set(sessions.filter((r) => r && typeof r.id === "string").map((r) => r.id)) : null;
+      },
+      orphanRunState: async (id, record) => {
+        const sessions = await listSessionsSnapshot();
+        const session = Array.isArray(sessions) ? sessions.find((r) => r && r.id === id) ?? null : null;
+        return inspectOrphanRunState({
+          terminal: id,
+          record,
+          runsDir: opts.runsDir,
+          jobsRoot: opts.jobsRoot,
+          session,
+          env,
+        });
+      },
       runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
       checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
       recordGone: (id, incarnation, meta = null) => {
@@ -400,6 +466,7 @@ export async function main(argv, env = process.env) {
                 terminal: id,
                 incarnation,
                 by: "close-worker",
+                ...(meta?.adoptedFrom ? { adoptedFrom: meta.adoptedFrom } : {}),
                 ...(meta?.forced ? { forced: true, reason: meta.reason, blockedBy: meta.blockedBy } : {}),
               },
             ],
