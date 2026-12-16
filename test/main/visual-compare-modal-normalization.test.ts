@@ -24,7 +24,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 // @ts-ignore jsdom ships no type declarations (same as tab-preload-mutation-report.test.ts)
 import { JSDOM } from 'jsdom';
-import { BrowserControlPort } from '../../src/main/tools/browser-control-port';
+import { BrowserControlPort, OWNED_DOM_WRITE_BEGIN_EVENT, OWNED_DOM_WRITE_END_EVENT } from '../../src/main/tools/browser-control-port';
 import type { BrowserHostPort } from '../../src/main/tools/browser-control-port';
 import { ArtifactStore } from '../../src/main/tools/artifact-store';
 import {
@@ -63,6 +63,7 @@ function createTestPng(width: number, height: number): Buffer {
 interface HarnessOptions {
   html: string;
   captureDelayMs?: number;
+  ipcLatencyMs?: number;
   onCaptureStart?: (dom: { window: any }, attemptIndex: number) => void;
   onScrollCascade?: (dom: { window: any }, arg?: { top?: number; left?: number }) => void;
   scrollHeight?: number;
@@ -109,16 +110,52 @@ function createPreloadCompareHarness(opts: HarnessOptions) {
     realClearTimeout(id);
   };
 
+  const ipcListeners = new Map<string, Array<(event: unknown, payload: unknown) => void>>();
+  const pendingAcks = new Map<string, (payload: Record<string, unknown>) => void>();
+  let ipcSeq = 0;
+  // Serialize renderer -> main IPC delivery with optional latency to model real FIFO Electron IPC under CPU load.
+  let rendererToMainChain = Promise.resolve();
+  const deliverToMain = (fn: () => void) => {
+    const delayMs = opts.ipcLatencyMs ?? 0;
+    rendererToMainChain = rendererToMainChain.then(async () => {
+      if (delayMs > 0) await new Promise((r) => realSetTimeout(r, delayMs));
+      fn();
+    });
+  };
+  const sendToPreloadAndAwaitAck = (channel: string, body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const requestId = `req-${++ipcSeq}`;
+    return new Promise((resolve) => {
+      pendingAcks.set(requestId, resolve);
+      const list = ipcListeners.get(channel) ?? [];
+      for (const fn of list) fn({}, { ...body, requestId });
+    });
+  };
+
   const electron = {
     ipcRenderer: {
-      send: (channel: string, payload?: { sample?: string }) => {
-        if (channel === 'antifan:dom-mutation') {
-          mutationRevision += 1;
-          if (typeof payload?.sample === 'string') mutationSamples.push(payload.sample);
-        }
+      send: (channel: string, payload?: any) => {
+        deliverToMain(() => {
+          if (channel === 'antifan:dom-mutation') {
+            mutationRevision += 1;
+            if (typeof payload?.sample === 'string') mutationSamples.push(payload.sample);
+            return;
+          }
+          if (channel === 'antifan:owned-dom-write:ack' || channel === 'antifan:dom-mutation:flush-ack') {
+            const reqId = typeof payload?.requestId === 'string' ? payload.requestId : '';
+            const resolver = pendingAcks.get(reqId);
+            if (resolver) {
+              pendingAcks.delete(reqId);
+              resolver(payload ?? {});
+            }
+          }
+        });
       },
       invoke: async () => undefined,
-      on: () => undefined,
+      on: (channel: string, listener: (event: unknown, payload: unknown) => void) => {
+        const list = ipcListeners.get(channel) ?? [];
+        list.push(listener);
+        ipcListeners.set(channel, list);
+      },
     },
   };
 
@@ -151,6 +188,17 @@ function createPreloadCompareHarness(opts: HarnessOptions) {
     getDocumentGeneration: () => 1,
     getMutationRevision: () => mutationRevision,
     getMutationSamples: () => [...mutationSamples],
+    grantOwnedDomWriteTokens: async (_tabId: string, _paneId: 'desktop' | 'mobile' | undefined, tokens: string[]) => {
+      const ack = await sendToPreloadAndAwaitAck('antifan:owned-dom-write:control', { action: 'grant', tokens });
+      return ack.ok === true;
+    },
+    revokeOwnedDomWriteTokens: async (_tabId: string, _paneId: 'desktop' | 'mobile' | undefined, tokens: string[]) => {
+      await sendToPreloadAndAwaitAck('antifan:owned-dom-write:control', { action: 'revoke', tokens });
+    },
+    flushDomMutations: async () => {
+      const ack = await sendToPreloadAndAwaitAck('antifan:dom-mutation:flush', {});
+      return { flushed: ack.flushed === true, acked: true };
+    },
     getNetworkTracker: () => ({
       isAttached: () => true,
       awaitQuiescence: async () => ({ settled: true, timedOut: false, durationMs: 0 }),
@@ -369,17 +417,18 @@ describe('visual_compare modal normalization & mutation window (K3e)', () => {
     );
   });
 
-  it('flushes a real pre-window scroll-cascade mutation before openMutationWindow so a static post-cascade page passes', async () => {
+  it('flushes a real pre-window scroll-cascade mutation via IPC ack even when IPC latency exceeds 20ms (no fixed sleep race)', async () => {
     let cascaded = false;
     const harness = createPreloadCompareHarness({
       scrollHeight: 1200,
+      ipcLatencyMs: 60,
       html: `<!doctype html><html><head><style>.modal { display: none; }</style></head><body class="page">
         <main><img id="lazy-hero" class="lazyload" /></main>
         <div id="shop-modal-contact" class="modal fade"></div>
       </body></html>`,
       onScrollCascade: (dom, arg) => {
         // Mutate on the final return-to-origin step (right before apply returns),
-        // so without DOM_MUTATION_FLUSH_EVENT the 150ms debounce would fire during capture.
+        // with 60ms IPC latency (> old 20ms sleep): deterministic flush-ack must wait for it before openMutationWindow.
         if (!cascaded && arg && arg.top === 0) {
           cascaded = true;
           dom.window.document.getElementById('lazy-hero')?.classList.add('lazyloaded');
@@ -397,7 +446,40 @@ describe('visual_compare modal normalization & mutation window (K3e)', () => {
       useDefaultWidgetMasks: false,
     });
 
-    assert.equal(result.status, 'PASS', `expected PASS after flushing pre-window cascade mutation, got ${JSON.stringify({ status: result.status, reason: result.reason, coherence: result.coherence })}`);
+    assert.equal(result.status, 'PASS', `expected PASS after deterministic IPC flush ack under 60ms latency, got ${JSON.stringify({ status: result.status, reason: result.reason, coherence: result.coherence })}`);
     assert.equal(result.match, true);
+  });
+
+  it('K3f: page script attempting to spoof OWNED_DOM_WRITE_BEGIN_EVENT during capture still trips INCONCLUSIVE RESAMPLE_EXHAUSTED', async () => {
+    const harness = createPreloadCompareHarness({
+      html: `<!doctype html><html><head><style>.modal { display: none; }</style></head><body class="page">
+        <main><section id="spoof-target" class="promo">Initial</section></main>
+      </body></html>`,
+      onCaptureStart: (dom, attemptIdx) => {
+        if (attemptIdx >= 2) {
+          setTimeout(() => {
+            const doc = dom.window.document;
+            doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_BEGIN_EVENT));
+            doc.getElementById('spoof-target')?.classList.add(`spoof-${attemptIdx}`);
+            doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_END_EVENT));
+          }, 10);
+        }
+      },
+    });
+    activeCleanup = harness.cleanup;
+    const port = new BrowserControlPort(harness.host, artifactStore);
+
+    const baseline = await port.promoteBaseline(ctx, { tabId: 'tab-hestia' });
+
+    const result = await port.visualCompare(target, 'k3e-run', 'k3e-att-5', {
+      baselineRef: baseline.id,
+      expectedTargetUrl: ROUTE_URL,
+      useDefaultWidgetMasks: false,
+    });
+
+    assert.equal(result.status, 'INCONCLUSIVE');
+    assert.equal((result.maskResolution as { status?: string })?.status, 'RESAMPLE_EXHAUSTED');
+    const trip = (result.coherence as { trip?: { samples?: string[] } })?.trip;
+    assert.ok(trip?.samples?.some((s) => s.includes('#spoof-target')));
   });
 });

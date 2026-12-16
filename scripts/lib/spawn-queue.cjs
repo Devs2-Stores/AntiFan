@@ -439,22 +439,25 @@ function readSpawnQueueSnapshot(options = {}) {
 function persistJobSpawnEvent(ticket, record) {
   if (!ticket || !ticket.jobDir || !record) return;
   const ev = record.event;
-  if (ev !== 'failed' && ev !== 'expired' && ev !== 'spawned') return;
+  if (ev !== 'failed' && ev !== 'expired' && ev !== 'spawned' && ev !== 'cancelled') return;
   const jobFile = path.join(ticket.jobDir, 'job.json');
   try {
     if (!fs.existsSync(jobFile)) return;
     const raw = fs.readFileSync(jobFile, 'utf8');
     const job = JSON.parse(raw);
     if (!job || typeof job !== 'object' || job.schema !== 'leader-job/1' || job.state === 'closed') return;
-    if (ev === 'spawned') {
+    const recordAt = Number(record.at) || Date.now();
+    const prevAt = Number.isFinite(job.spawnError?.at) ? Number(job.spawnError.at) : null;
+    if (ev === 'spawned' || ev === 'cancelled') {
       if (!job.spawnError) return;
+      if (prevAt !== null && recordAt < prevAt) return;
       delete job.spawnError;
-      job.updatedAt = Math.max(Number(job.updatedAt) || 0, Number(record.at) || Date.now());
+      job.updatedAt = Math.max(Number(job.updatedAt) || 0, recordAt);
     } else {
-      const at = Number(record.at) || Date.now();
+      if (prevAt !== null && recordAt < prevAt) return;
       job.spawnError = {
         event: ev,
-        at,
+        at: recordAt,
         ticketId: record.ticketId ?? ticket.ticketId ?? null,
         source: record.source ?? ticket.source ?? null,
         kind: record.kind ?? ticket.kind ?? null,
@@ -466,7 +469,7 @@ function persistJobSpawnEvent(ticket, record) {
               : 'queued spawn failed',
         waitedMs: Number.isFinite(record.waitedMs) ? record.waitedMs : null,
       };
-      job.updatedAt = Math.max(Number(job.updatedAt) || 0, at);
+      job.updatedAt = Math.max(Number(job.updatedAt) || 0, recordAt);
     }
     const tmp = `${jobFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(tmp, `${JSON.stringify(job, null, 2)}\n`, 'utf8');

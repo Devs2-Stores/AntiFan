@@ -31,9 +31,16 @@ const PRELOAD = path.join(__dirname, '..', '..', 'src', 'preload', 'tab-preload.
 
 let dom: { window: any; getInternalVMContext(): vm.Context };
 let sent: string[];
+let sentEvents: Array<{ channel: string; payload: any }>;
 let invoked: string[];
 let samples: Array<{ sample?: string }>;
 let timers: Map<number, () => void>;
+let ipcListeners: Map<string, Array<(event: unknown, payload: unknown) => void>>;
+
+function emitFromMain(channel: string, payload: unknown): void {
+  const list = ipcListeners.get(channel) ?? [];
+  for (const fn of list) fn({}, payload);
+}
 
 /** Deliver pending MutationObserver records, then run every queued timer until none remain. */
 async function drain(): Promise<void> {
@@ -54,9 +61,11 @@ beforeEach(async () => {
     runScripts: 'outside-only',
   });
   sent = [];
+  sentEvents = [];
   invoked = [];
   samples = [];
   timers = new Map();
+  ipcListeners = new Map();
   let nextTimer = 1;
   dom.window.setTimeout = (fn: () => void) => {
     const id = nextTimer++;
@@ -68,15 +77,20 @@ beforeEach(async () => {
   };
   const electron = {
     ipcRenderer: {
-      send: (channel: string, payload?: { sample?: string }) => {
+      send: (channel: string, payload?: any) => {
         sent.push(channel);
+        sentEvents.push({ channel, payload });
         if (channel === 'antifan:dom-mutation') samples.push(payload ?? {});
       },
       invoke: async (channel: string) => {
         invoked.push(channel);
         return undefined;
       },
-      on: () => undefined,
+      on: (channel: string, listener: (event: unknown, payload: unknown) => void) => {
+        const list = ipcListeners.get(channel) ?? [];
+        list.push(listener);
+        ipcListeners.set(channel, list);
+      },
     },
   };
   const wrapped = vm.runInContext(`(function (require, exports, module) {\n${fs.readFileSync(PRELOAD, 'utf8')}\n})`, dom.getInternalVMContext());
@@ -87,6 +101,7 @@ beforeEach(async () => {
   }, mod.exports, mod);
   await drain();
   sent.length = 0;
+  sentEvents.length = 0;
   invoked.length = 0;
   samples.length = 0;
 });
@@ -341,7 +356,7 @@ describe('tab preload DOM mutation report', () => {
     }
   });
 
-  it('ignores AntiFan-owned reversible normalization apply/restore on .modal while preserving real page mutations before and after', async () => {
+  it('ignores AntiFan-owned reversible normalization apply/restore with IPC-granted single-use tokens, rejects main-world spoofs/replays, and flushes via IPC ack', async () => {
     const doc = dom.window.document;
     dom.window.MessageChannel = MessageChannel;
     const styleTag = doc.createElement('style');
@@ -358,53 +373,100 @@ describe('tab preload DOM mutation report', () => {
     doc.body.appendChild(visibleModal);
     await drain();
     sent.length = 0;
+    sentEvents.length = 0;
     samples.length = 0;
 
-    // 1. Reversible normalization apply + restore must emit 0 dom-mutation reports.
-    await vm.runInContext(buildReversibleNormalizationApplyScript('txn-preload-1'), dom.getInternalVMContext());
+    // 1. Reversible normalization apply + restore with IPC-granted single-use nonces emit 0 dom-mutation reports.
+    emitFromMain('antifan:owned-dom-write:control', { action: 'grant', tokens: ['tok-apply-1', 'tok-apply-2'], requestId: 'req-g1' });
+    assert.ok(sentEvents.some((e) => e.channel === 'antifan:owned-dom-write:ack' && e.payload?.requestId === 'req-g1' && e.payload?.ok === true));
+    await vm.runInContext(
+      buildReversibleNormalizationApplyScript('txn-preload-1', 10_000, ['tok-apply-1', 'tok-apply-2']),
+      dom.getInternalVMContext()
+    );
     assert.strictEqual(hiddenModal.getAttribute('style'), null, 'already-hidden modal must not be written');
     assert.ok(visibleModal.getAttribute('style')?.includes('display: none'), 'visible modal must be hidden');
     assert.strictEqual(doc.body.classList.contains('modal-open'), false, 'body modal-open must be removed');
     await drain();
     assert.strictEqual(mutationReports(), 0, 'normalization apply must not report dom-mutation');
 
-    vm.runInContext(buildReversibleNormalizationRestoreScript('txn-preload-1'), dom.getInternalVMContext());
+    emitFromMain('antifan:owned-dom-write:control', { action: 'grant', tokens: ['tok-restore-1'], requestId: 'req-g2' });
+    vm.runInContext(buildReversibleNormalizationRestoreScript('txn-preload-1', 'tok-restore-1'), dom.getInternalVMContext());
     assert.strictEqual(visibleModal.getAttribute('style'), null, 'visible modal style must be restored');
     assert.strictEqual(doc.body.classList.contains('modal-open'), true, 'body modal-open must be restored');
     await drain();
     assert.strictEqual(mutationReports(), 0, 'normalization restore must not report dom-mutation');
 
-    // 2. A real page mutation queued immediately before begin must be preserved (never swallowed).
-    doc.querySelector('header').classList.add('real-before');
+    // 2. Negative (spoofing & replay): bare static event names, unknown tokens, consumed single-use tokens,
+    //    and explicitly revoked tokens MUST NOT silence the MutationObserver.
     doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_BEGIN_EVENT));
-    visibleModal.style.setProperty('display', 'none', 'important');
+    doc.querySelector('header').classList.add('spoof-static');
     doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_END_EVENT));
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'bare static event name from main world must not suppress mutation');
+
+    sent.length = 0;
+    samples.length = 0;
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_BEGIN_EVENT}:tok-apply-1`));
+    doc.querySelector('header').classList.add('spoof-replay');
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_END_EVENT}:tok-apply-1`));
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'replaying an already-consumed single-use token must not suppress mutation');
+
+    sent.length = 0;
+    samples.length = 0;
+    emitFromMain('antifan:owned-dom-write:control', { action: 'grant', tokens: ['tok-revoked'], requestId: 'req-g3' });
+    emitFromMain('antifan:owned-dom-write:control', { action: 'revoke', tokens: ['tok-revoked'], requestId: 'req-r3' });
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_BEGIN_EVENT}:tok-revoked`));
+    doc.querySelector('header').classList.add('spoof-revoked');
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_END_EVENT}:tok-revoked`));
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'a revoked token must not suppress mutation');
+
+    // 3. A real page mutation queued immediately before an IPC-granted begin must be preserved (never swallowed).
+    doc.querySelector('header').className = 'site-header';
+    await drain();
+    sent.length = 0;
+    samples.length = 0;
+    emitFromMain('antifan:owned-dom-write:control', { action: 'grant', tokens: ['tok-before'], requestId: 'req-g4' });
+    doc.querySelector('header').classList.add('real-before');
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_BEGIN_EVENT}:tok-before`));
+    visibleModal.style.setProperty('display', 'none', 'important');
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_END_EVENT}:tok-before`));
     await drain();
     assert.strictEqual(mutationReports(), 1, 'real mutation before owned write must still be reported');
     assert.ok(samples[0]?.sample?.includes('header.site-header.real-before'));
 
-    // 3. An unmatched begin fails closed at the microtask boundary and never silences subsequent page mutations.
+    // 4. An unmatched begin fails closed at the microtask boundary and burns the token.
     sent.length = 0;
     samples.length = 0;
-    doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_BEGIN_EVENT));
+    emitFromMain('antifan:owned-dom-write:control', { action: 'grant', tokens: ['tok-unmatched'], requestId: 'req-g5' });
+    doc.dispatchEvent(new dom.window.Event(`${OWNED_DOM_WRITE_BEGIN_EVENT}:tok-unmatched`));
     await new Promise<void>((r) => queueMicrotask(r));
     await new Promise<void>((r) => queueMicrotask(r));
     doc.querySelector('header').classList.add('after-unmatched-begin');
     await drain();
     assert.strictEqual(mutationReports(), 1, 'observer must recover after an unmatched begin');
 
-    // 4. DOM_MUTATION_FLUSH_EVENT immediately flushes a pending debounced report and cancels the event.
+    // 5. Trusted IPC flush delivers pending debounced mutation BEFORE its flush-ack (FIFO order) and ignores main-world flush spoofs.
     sent.length = 0;
+    sentEvents.length = 0;
     samples.length = 0;
-    const noopFlush = new dom.window.Event(DOM_MUTATION_FLUSH_EVENT, { cancelable: true });
-    assert.strictEqual(doc.dispatchEvent(noopFlush), true, 'flush with nothing pending must not cancel');
+    emitFromMain('antifan:dom-mutation:flush', { requestId: 'flush-noop' });
+    const noopAck = sentEvents.find((e) => e.channel === 'antifan:dom-mutation:flush-ack' && e.payload?.requestId === 'flush-noop');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(noopAck?.payload)), { requestId: 'flush-noop', flushed: false });
     assert.strictEqual(mutationReports(), 0);
 
     doc.querySelector('header').classList.add('pending-flush');
-    // Flush without advancing setTimeout queue — must send immediately.
-    const activeFlush = new dom.window.Event(DOM_MUTATION_FLUSH_EVENT, { cancelable: true });
-    assert.strictEqual(doc.dispatchEvent(activeFlush), false, 'flush with pending mutation must cancel event');
-    assert.strictEqual(mutationReports(), 1, 'flush must deliver pending mutation immediately without waiting on debounce timer');
+    // Main-world static DOM_MUTATION_FLUSH_EVENT must NOT flush or interfere.
+    doc.dispatchEvent(new dom.window.Event(DOM_MUTATION_FLUSH_EVENT, { cancelable: true }));
+    assert.strictEqual(mutationReports(), 0, 'main-world DOM_MUTATION_FLUSH_EVENT must not trigger preload flush');
+
+    sentEvents.length = 0;
+    emitFromMain('antifan:dom-mutation:flush', { requestId: 'flush-active' });
+    const mutIdx = sentEvents.findIndex((e) => e.channel === 'antifan:dom-mutation');
+    const ackIdx = sentEvents.findIndex((e) => e.channel === 'antifan:dom-mutation:flush-ack' && e.payload?.requestId === 'flush-active');
+    assert.ok(mutIdx >= 0 && ackIdx > mutIdx, `expected antifan:dom-mutation before flush-ack, got ${JSON.stringify(sentEvents)}`);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(sentEvents[ackIdx]?.payload)), { requestId: 'flush-active', flushed: true });
     await drain();
     assert.strictEqual(mutationReports(), 1, 'flushed timer must not fire a second time');
   });

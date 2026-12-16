@@ -528,6 +528,12 @@ export interface BrowserHostPort {
   /** Newest-last short descriptions (`tag#id.class`, at most 8) of the page mutations that moved the tab's mutation revision. */
   getMutationSamples?(tabId?: string): string[];
   bumpMutationRevision?(tabId?: string): number;
+  /** Grant single-use ephemeral nonces to the isolated-world tab preload for owned DOM writes. */
+  grantOwnedDomWriteTokens?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, tokens: string[], timeoutMs?: number): Promise<boolean>;
+  /** Revoke previously granted owned DOM write nonces in the isolated-world tab preload. */
+  revokeOwnedDomWriteTokens?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, tokens: string[], timeoutMs?: number): Promise<void>;
+  /** Flush any pending debounced DOM mutation in the tab preload and await its FIFO IPC ack. */
+  flushDomMutations?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, timeoutMs?: number): Promise<{ flushed: boolean; acked: boolean }>;
   noteVisualActivity?(tabId?: string, at?: number): void;
   uploadFileInput?(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; uploadedCount: number; reason?: string }>;
   dropFiles?(params: { refOrSelector: string; filePaths: string[]; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; droppedCount: number; reason?: string }>;
@@ -2850,7 +2856,13 @@ export const DOM_MUTATION_FLUSH_EVENT = '__antifan:dom-mutation-flush';
 const SCROLL_CASCADE_DWELL_MS = 60;
 const SCROLL_CASCADE_STEP_PX = 800;
 
-export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBudgetMs: number = NORMALIZATION_SCROLL_CASCADE_BUDGET_MS): string {
+export function buildReversibleNormalizationApplyScript(
+  txnId: string,
+  cascadeBudgetMs: number = NORMALIZATION_SCROLL_CASCADE_BUDGET_MS,
+  ownedWriteTokens?: readonly [string, string] | string
+): string {
+  const tokenA = Array.isArray(ownedWriteTokens) ? ownedWriteTokens[0] : typeof ownedWriteTokens === 'string' ? ownedWriteTokens : null;
+  const tokenB = Array.isArray(ownedWriteTokens) ? ownedWriteTokens[1] : typeof ownedWriteTokens === 'string' ? ownedWriteTokens : null;
   return `(async () => {
     const TXN = ${JSON.stringify(txnId)};
     const registry = (window.${REVERSIBLE_DOM_TXN_GLOBAL} = window.${REVERSIBLE_DOM_TXN_GLOBAL} || {});
@@ -2866,11 +2878,13 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
         }
       } catch {}
     };
-    // Synchronous DOM writes owned by AntiFan are bracketed so the tab preload's
-    // MutationObserver discards only these records via takeRecords(), never page mutations.
-    const withOwnedDomWrite = (fn) => {
-      dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)});
-      try { fn(); } finally { dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)}); }
+    // Synchronous DOM writes owned by AntiFan are bracketed with a per-bracket
+    // single-use nonce granted via isolated-world IPC so main-world page code cannot
+    // forge or replay the boundary.
+    const withOwnedDomWrite = (token, fn) => {
+      if (!token) { fn(); return; }
+      dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)} + ':' + token);
+      try { fn(); } finally { dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)} + ':' + token); }
     };
     // MessageChannel yields are not subject to background-tab timer clamping, so
     // the dwell between scroll steps stays wall-clock short where setTimeout
@@ -2888,7 +2902,7 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
     let scrollCascadeComplete = true;
     let scrollCascadeReused = false;
     try {
-      withOwnedDomWrite(() => {
+      withOwnedDomWrite(${JSON.stringify(tokenA)}, () => {
         // 1. Dismiss visible backdrop / modal / popups with inline display only.
         //    Skip elements that are already display:none so static hidden Bootstrap
         //    modals are never mutated at all.
@@ -2956,7 +2970,7 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
         if (document.documentElement) { document.documentElement.scrollTop = 0; document.documentElement.scrollLeft = 0; }
         if (document.body) { document.body.scrollTop = 0; document.body.scrollLeft = 0; }
       } catch {}
-      withOwnedDomWrite(() => {
+      withOwnedDomWrite(${JSON.stringify(tokenB)}, () => {
         // 4. Carousel/slider tracks: inline transform/transition only.
         const carouselClasses = ['s-content', 'swiper-wrapper', 'slick-track', 'owl-stage', 'flickity-slider', 'carousel-inner'];
         for (let c = 0; c < carouselClasses.length; c++) {
@@ -2995,7 +3009,6 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
         }
       });
     } catch {}
-    dispatchOwnedEvent(${JSON.stringify(DOM_MUTATION_FLUSH_EVENT)});
     try { channel.port1.close(); channel.port2.close(); } catch {}
     registry[TXN] = records;
     return { applied: true, recorded: records.length, scrollCascadeComplete, scrollCascadeReused };
@@ -3003,7 +3016,8 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
 }
 
 /** Replay this transaction's normalization records in reverse order. */
-export function buildReversibleNormalizationRestoreScript(txnId: string): string {
+export function buildReversibleNormalizationRestoreScript(txnId: string, ownedWriteToken?: string): string {
+  const token = typeof ownedWriteToken === 'string' && ownedWriteToken.trim() ? ownedWriteToken.trim() : null;
   return `(() => {
     const TXN = ${JSON.stringify(txnId)};
     const registry = window.${REVERSIBLE_DOM_TXN_GLOBAL};
@@ -3016,8 +3030,9 @@ export function buildReversibleNormalizationRestoreScript(txnId: string): string
         }
       } catch {}
     };
+    const token = ${JSON.stringify(token)};
     let failed = 0;
-    dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)});
+    if (token) dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)} + ':' + token);
     try {
       for (let i = records.length - 1; i >= 0; i--) {
         const r = records[i];
@@ -3028,7 +3043,7 @@ export function buildReversibleNormalizationRestoreScript(txnId: string): string
         } catch { failed++; }
       }
     } finally {
-      dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)});
+      if (token) dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)} + ':' + token);
     }
     if (failed === 0) delete registry[TXN];
     return { restored: true, alreadyRestored: false, failed };
@@ -9604,10 +9619,20 @@ export class BrowserControlPort {
   private async applyReversibleNormalization(txn: CompareTransaction, tabId: string): Promise<{ ok: boolean; recorded: number; error?: string }> {
     if (txn.domTransactions.has(tabId)) return { ok: true, recorded: 0 };
     const txnId = `${txn.token}:${tabId}`;
+    let ownedTokens: [string, string] | undefined;
     try {
+      if (typeof this.host.grantOwnedDomWriteTokens === 'function') {
+        const candidate: [string, string] = [crypto.randomBytes(16).toString('hex'), crypto.randomBytes(16).toString('hex')];
+        const granted = await txn.budget.run(
+          `normalization token grant (${tabId})`,
+          () => this.host.grantOwnedDomWriteTokens!(tabId, txn.paneId, candidate),
+          EVAL_BOUND_MS
+        ).catch(() => false);
+        if (granted) ownedTokens = candidate;
+      }
       const raw = await txn.budget.run(
         `normalization apply (${tabId})`,
-        () => this.host.evalJs(buildReversibleNormalizationApplyScript(txnId), tabId, txn.paneId),
+        () => this.host.evalJs(buildReversibleNormalizationApplyScript(txnId, NORMALIZATION_SCROLL_CASCADE_BUDGET_MS, ownedTokens), tabId, txn.paneId),
         NORMALIZATION_BOUND_MS
       );
       const applyResult = raw && typeof raw === 'object' ? (raw as { recorded?: unknown; scrollCascadeComplete?: unknown }) : null;
@@ -9621,6 +9646,14 @@ export class BrowserControlPort {
       return { ok: true, recorded };
     } catch (err) {
       return { ok: false, recorded: 0, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (ownedTokens && typeof this.host.revokeOwnedDomWriteTokens === 'function') {
+        await txn.budget.cleanup(
+          `normalization token revoke (${tabId})`,
+          () => this.host.revokeOwnedDomWriteTokens!(tabId, txn.paneId, ownedTokens!),
+          1_000
+        );
+      }
     }
   }
 
@@ -9636,11 +9669,23 @@ export class BrowserControlPort {
     await txn.budget.cleanup(
       `normalization restore (${tabId})`,
       async () => {
-        const raw = await this.host.evalJs(buildReversibleNormalizationRestoreScript(txnId), tabId, txn.paneId);
-        const failed = raw && typeof raw === 'object' && typeof (raw as { failed?: unknown }).failed === 'number'
-          ? (raw as { failed: number }).failed
-          : 1;
-        result = failed === 0 ? { ok: true } : { ok: false, error: `${failed} normalization records could not be restored` };
+        let ownedToken: string | undefined;
+        try {
+          if (typeof this.host.grantOwnedDomWriteTokens === 'function') {
+            const candidate = crypto.randomBytes(16).toString('hex');
+            const granted = await this.host.grantOwnedDomWriteTokens(tabId, txn.paneId, [candidate], 1_000).catch(() => false);
+            if (granted) ownedToken = candidate;
+          }
+          const raw = await this.host.evalJs(buildReversibleNormalizationRestoreScript(txnId, ownedToken), tabId, txn.paneId);
+          const failed = raw && typeof raw === 'object' && typeof (raw as { failed?: unknown }).failed === 'number'
+            ? (raw as { failed: number }).failed
+            : 1;
+          result = failed === 0 ? { ok: true } : { ok: false, error: `${failed} normalization records could not be restored` };
+        } finally {
+          if (ownedToken && typeof this.host.revokeOwnedDomWriteTokens === 'function') {
+            await this.host.revokeOwnedDomWriteTokens(tabId, txn.paneId, [ownedToken], 1_000).catch(() => {});
+          }
+        }
       },
       NORMALIZATION_RESTORE_BOUND_MS
     );
@@ -9714,33 +9759,28 @@ export class BrowserControlPort {
         `css metrics (${tabId})`,
         () =>
           this.host.evalJs(
-            `(() => {
-              let flushed = false;
-              try {
-                if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
-                  flushed = !document.dispatchEvent(new Event(${JSON.stringify(DOM_MUTATION_FLUSH_EVENT)}, { cancelable: true }));
-                }
-              } catch {}
-              return {
-                vw: window.innerWidth || document.documentElement.clientWidth || 0,
-                vh: window.innerHeight || document.documentElement.clientHeight || 0,
-                dh: document.documentElement.scrollHeight || document.body.scrollHeight || 0,
-                sx: window.scrollX || window.pageXOffset || 0,
-                sy: window.scrollY || window.pageYOffset || 0,
-                flushed,
-              };
-            })()`,
+            `({
+              vw: window.innerWidth || document.documentElement.clientWidth || 0,
+              vh: window.innerHeight || document.documentElement.clientHeight || 0,
+              dh: document.documentElement.scrollHeight || document.body.scrollHeight || 0,
+              sx: window.scrollX || window.pageXOffset || 0,
+              sy: window.scrollY || window.pageYOffset || 0,
+            })`,
             tabId,
             txn.paneId
           ),
         EVAL_BOUND_MS
       );
-      const o = raw as { vw?: unknown; vh?: unknown; dh?: unknown; sx?: unknown; sy?: unknown; flushed?: unknown };
-      // If a pre-window debounced mutation was just flushed to IPC, give the
-      // main-process handler one brief beat to land before openMutationWindow.
-      if (o?.flushed === true) {
-        await txn.budget.sleep(20, `mutation flush settle (${tabId})`).catch(() => {});
+      // Flush any pre-window debounced mutation directly through the isolated-world
+      // preload IPC and await its FIFO ack right before openMutationWindow reads revision.
+      if (typeof this.host.flushDomMutations === 'function') {
+        await txn.budget.run(
+          `mutation flush (${tabId})`,
+          () => this.host.flushDomMutations!(tabId, txn.paneId, 1_500),
+          EVAL_BOUND_MS
+        ).catch(() => null);
       }
+      const o = raw as { vw?: unknown; vh?: unknown; dh?: unknown; sx?: unknown; sy?: unknown };
       if (typeof o.vw === 'number' && Number.isFinite(o.vw) && o.vw > 0) {
         return {
           vw: o.vw,

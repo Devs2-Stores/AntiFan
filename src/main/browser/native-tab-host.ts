@@ -1760,6 +1760,12 @@ export class NativeTabHost extends EventEmitter {
   private mutationLastChangedAt: Map<string, number> = new Map();
   /** Last few page-reported mutation sources per tab (`tag#id.class`), newest last. */
   private mutationSamples: Map<string, string[]> = new Map();
+  private pendingPreloadAcks: Map<string, {
+    kind: 'owned-dom-write' | 'dom-mutation-flush';
+    wc: Electron.WebContents;
+    resolve: (payload: Record<string, unknown> | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = new Map();
   private browserEpoch: number = 1;
   private tabPreviewUnsubscribers: Map<string, () => void> = new Map();
   private recentlyClosedTabs: Array<{ url: string; title: string; cookieJar?: string }> = [];
@@ -3432,6 +3438,22 @@ export class NativeTabHost extends EventEmitter {
           break;
         }
       }
+    },
+  },
+  {
+    channel: 'antifan:owned-dom-write:ack',
+    kind: 'on',
+    surface: 'tab',
+    run: ({ host }, event, args) => {
+      host.handlePreloadAck('owned-dom-write', event?.sender, args[0]);
+    },
+  },
+  {
+    channel: 'antifan:dom-mutation:flush-ack',
+    kind: 'on',
+    surface: 'tab',
+    run: ({ host }, event, args) => {
+      host.handlePreloadAck('dom-mutation-flush', event?.sender, args[0]);
     },
   },
   {
@@ -20157,6 +20179,104 @@ export class NativeTabHost extends EventEmitter {
   /** The last (up to 8) mutation sources the tab's page reported, oldest first. */
   public getMutationSamples(tabId?: string): string[] {
     return [...(this.mutationSamples?.get(tabId || this.activeTabId) ?? [])];
+  }
+
+  public handlePreloadAck(
+    kind: 'owned-dom-write' | 'dom-mutation-flush',
+    senderWc: Electron.WebContents | undefined,
+    raw: unknown
+  ): void {
+    if (!this.pendingPreloadAcks || !senderWc || !raw || typeof raw !== 'object') return;
+    const payload = raw as Record<string, unknown>;
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+    if (!requestId) return;
+    const entry = this.pendingPreloadAcks.get(requestId);
+    if (!entry || entry.kind !== kind || entry.wc !== senderWc) return;
+    clearTimeout(entry.timer);
+    this.pendingPreloadAcks.delete(requestId);
+    entry.resolve(payload);
+  }
+
+  private sendPreloadControlAndAwaitAck(
+    kind: 'owned-dom-write' | 'dom-mutation-flush',
+    channel: 'antifan:owned-dom-write:control' | 'antifan:dom-mutation:flush',
+    tabId: string,
+    paneId: SplitPaneId | undefined,
+    body: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<Record<string, unknown> | null> {
+    const wc = this.getTabWebContents(tabId, paneId);
+    if (!wc || wc.isDestroyed()) return Promise.resolve(null);
+    if (!this.pendingPreloadAcks) this.pendingPreloadAcks = new Map();
+    const requestId = randomUUID();
+    const boundMs = Math.max(50, Math.min(5_000, Math.round(timeoutMs)));
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingPreloadAcks.delete(requestId);
+        resolve(null);
+      }, boundMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.pendingPreloadAcks.set(requestId, { kind, wc, resolve, timer });
+      try {
+        wc.send(channel, { ...body, requestId });
+      } catch {
+        clearTimeout(timer);
+        this.pendingPreloadAcks.delete(requestId);
+        resolve(null);
+      }
+    });
+  }
+
+  public async grantOwnedDomWriteTokens(
+    tabId: string,
+    paneId: SplitPaneId | undefined,
+    tokens: string[],
+    timeoutMs = 1500
+  ): Promise<boolean> {
+    if (!Array.isArray(tokens) || tokens.length === 0) return false;
+    const ack = await this.sendPreloadControlAndAwaitAck(
+      'owned-dom-write',
+      'antifan:owned-dom-write:control',
+      tabId,
+      paneId,
+      { action: 'grant', tokens },
+      timeoutMs
+    );
+    return ack?.ok === true;
+  }
+
+  public async revokeOwnedDomWriteTokens(
+    tabId: string,
+    paneId: SplitPaneId | undefined,
+    tokens: string[],
+    timeoutMs = 1000
+  ): Promise<void> {
+    if (!Array.isArray(tokens) || tokens.length === 0) return;
+    await this.sendPreloadControlAndAwaitAck(
+      'owned-dom-write',
+      'antifan:owned-dom-write:control',
+      tabId,
+      paneId,
+      { action: 'revoke', tokens },
+      timeoutMs
+    );
+  }
+
+  public async flushDomMutations(
+    tabId: string,
+    paneId: SplitPaneId | undefined,
+    timeoutMs = 1500
+  ): Promise<{ flushed: boolean; acked: boolean }> {
+    const ack = await this.sendPreloadControlAndAwaitAck(
+      'dom-mutation-flush',
+      'antifan:dom-mutation:flush',
+      tabId,
+      paneId,
+      {},
+      timeoutMs
+    );
+    if (!ack) return { flushed: false, acked: false };
+    return { flushed: ack.flushed === true, acked: true };
   }
 
   public toggleFullScreen(): void {

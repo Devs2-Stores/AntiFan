@@ -138,6 +138,40 @@ describe("a member page's own reports route to that page", () => {
       'a sender no host owns was allowed to invoke a route',
     );
   });
+
+  it('K3f: owned-dom-write and dom-mutation-flush ack routes only resolve for the exact requesting webContents', async () => {
+    const ownedRoute = NativeTabHost.CHROME_ROUTES.find((entry: IpcRoute) => entry.channel === 'antifan:owned-dom-write:ack');
+    const flushRoute = NativeTabHost.CHROME_ROUTES.find((entry: IpcRoute) => entry.channel === 'antifan:dom-mutation:flush-ack');
+    assert.strictEqual(ownedRoute?.surface, 'tab');
+    assert.strictEqual(flushRoute?.surface, 'tab');
+
+    const sentControl: Array<{ channel: string; payload: any }> = [];
+    desktopPage.send = (channel: string, payload: any) => {
+      sentControl.push({ channel, payload });
+    };
+    host.getTabWebContents = (tabId?: string) => (tabId === 'tab-a' ? desktopPage : otherPage);
+
+    const flushListener = registrations.get('antifan:dom-mutation:flush-ack')?.listener;
+    const ownedListener = registrations.get('antifan:owned-dom-write:ack')?.listener;
+    assert.ok(flushListener && ownedListener);
+
+    // 1. Grant ack from another tab's webContents MUST be ignored; ack from the exact sender resolves true.
+    const grantPromise = NativeTabHost.prototype.grantOwnedDomWriteTokens.call(host, 'tab-a', 'desktop', ['tok-1'], 500);
+    const grantReqId = sentControl.at(-1)?.payload?.requestId;
+    assert.ok(typeof grantReqId === 'string' && grantReqId.length > 0);
+    // Forged ack from tab-b must NOT settle tab-a's pending request.
+    ownedListener(topLevelFrameEvent(otherPage), { requestId: grantReqId, ok: false });
+    ownedListener(topLevelFrameEvent(desktopPage), { requestId: grantReqId, ok: true });
+    assert.strictEqual(await grantPromise, true);
+
+    // 2. Flush ack resolves flushed + acked only for the exact sender.
+    const flushPromise = NativeTabHost.prototype.flushDomMutations.call(host, 'tab-a', 'desktop', 500);
+    const flushReqId = sentControl.at(-1)?.payload?.requestId;
+    assert.ok(typeof flushReqId === 'string' && flushReqId.length > 0);
+    flushListener(topLevelFrameEvent(otherPage), { requestId: flushReqId, flushed: false });
+    flushListener(topLevelFrameEvent(desktopPage), { requestId: flushReqId, flushed: true });
+    assert.deepStrictEqual(await flushPromise, { flushed: true, acked: true });
+  });
 });
 
 describe('the host keeps a short ring of the sources a page reported', () => {

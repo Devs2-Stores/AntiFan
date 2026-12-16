@@ -215,4 +215,90 @@ describe("K3d: durable spawnError on job.json + board/needs-me surfacing", () =>
       }
     }
   });
+
+  test("K3f: cancelling a follow-up ticket reconciles stale spawnError on job.json and buildBoard, while older cancel never clears a newer failure", async () => {
+    const root = makeTmp("antifan-k3f-cancel-");
+    const jobsRoot = path.join(root, "jobs");
+    const { dir: jobDir } = writeJob(jobsRoot, "261216-2130-k3f-cancel");
+
+    let nowMs = 1_797_430_000_000;
+    const q = new SpawnQueue({
+      dataRoot: root,
+      pollMs: 60_000,
+      now: () => nowMs,
+      probe: async () => ({ ok: true, reasons: [], sampledAt: nowMs }),
+    });
+    q.registerExecutor("leader-dispatch", async () => {
+      throw new Error("queued leader-dispatch failed: initial crash");
+    });
+
+    try {
+      // 1. Ticket #1 fails -> durable spawnError written onto job.json
+      const t1 = q.enqueue({
+        source: "leader-dispatch",
+        kind: "agy",
+        leaderId: "terminal-lead-1",
+        jobDir,
+        jobName: "261216-2130-k3f-cancel",
+        reasons: ["CPU 95%"],
+        payload: { jobDir, worker: null, autoCreateWorker: true },
+      });
+      nowMs += 2_000;
+      await q.drainOnce();
+      const afterFail = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
+      assert.equal(afterFail.spawnError?.ticketId, t1.ticketId);
+
+      // 2. Ticket #2 is enqueued then cancelled -> job.json.spawnError MUST be cleared and board shows no stale error.
+      nowMs += 2_000;
+      const t2 = q.enqueue({
+        source: "leader-dispatch",
+        kind: "agy",
+        leaderId: "terminal-lead-1",
+        jobDir,
+        jobName: "261216-2130-k3f-cancel",
+        reasons: ["retry"],
+        payload: { jobDir, worker: null, autoCreateWorker: true },
+      });
+      nowMs += 1_000;
+      const cancelRes = q.cancel(t2.ticketId, "operator aborted retry");
+      assert.equal(cancelRes.cancelled, true);
+
+      const afterCancel = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
+      assert.equal(afterCancel.spawnError, undefined, "cancelled ticket must clear stale spawnError on job.json");
+      const boardAfterCancel = buildBoard({ jobsRoot, leader: "terminal-lead-1", now: nowMs });
+      assert.equal(boardAfterCancel.rows[0].spawnError, undefined);
+      assert.equal(boardAfterCancel.needsMe.includes("261216-2130-k3f-cancel"), false);
+
+      // 3. Legacy job.json that still carries a stale spawnError older than a cancelled event in queue-events.jsonl
+      //    must also be reconciled by buildBoard.
+      const { dir: legacyDir } = writeJob(jobsRoot, "261216-2131-k3f-legacy-cancel", {
+        spawnError: { event: "failed", at: nowMs - 5_000, ticketId: "sq-old-fail", error: "old error" },
+      });
+      fs.writeFileSync(
+        path.join(legacyDir, "queue-events.jsonl"),
+        `${JSON.stringify({ schema: "spawn-queue-event/1", at: nowMs - 5_000, event: "failed", ticketId: "sq-old-fail", error: "old error" })}\n` +
+          `${JSON.stringify({ schema: "spawn-queue-event/1", at: nowMs - 1_000, event: "cancelled", ticketId: "sq-later-cancel", reason: "cancelled" })}\n`,
+        "utf8",
+      );
+      const boardLegacy = buildBoard({ jobsRoot, leader: "terminal-lead-1", now: nowMs });
+      const legacyRow = boardLegacy.rows.find((r) => r.job === "261216-2131-k3f-legacy-cancel");
+      assert.equal(legacyRow?.spawnError, undefined, "buildBoard must reconcile stale job.spawnError against newer cancelled event");
+
+      // 4. Negative: a cancellation OLDER than a newer failed spawnError must NOT suppress the newer error.
+      const { dir: newerFailDir } = writeJob(jobsRoot, "261216-2132-k3f-newer-fail", {
+        spawnError: { event: "failed", at: nowMs, ticketId: "sq-newer-fail", error: "fresh failure" },
+      });
+      fs.writeFileSync(
+        path.join(newerFailDir, "queue-events.jsonl"),
+        `${JSON.stringify({ schema: "spawn-queue-event/1", at: nowMs - 4_000, event: "cancelled", ticketId: "sq-earlier-cancel", reason: "cancelled" })}\n`,
+        "utf8",
+      );
+      const boardNewer = buildBoard({ jobsRoot, leader: "terminal-lead-1", now: nowMs });
+      const newerRow = boardNewer.rows.find((r) => r.job === "261216-2132-k3f-newer-fail");
+      assert.equal(newerRow?.spawnError?.ticketId, "sq-newer-fail", "older cancel event must not hide a newer spawnError");
+      assert.ok(boardNewer.needsMe.includes("261216-2132-k3f-newer-fail"));
+    } finally {
+      await q.dispose();
+    }
+  });
 });

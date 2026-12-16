@@ -320,8 +320,11 @@ export function scanWorktreeMtime(dirs, opts = {}) {
       for (const f of opts.hintFiles) {
         if (typeof f !== "string" || !f.trim()) continue;
         const rel = path.isAbsolute(f) ? null : f;
-        const target = rel ? path.join(rootAbs, rel) : null;
+        const target = rel ? path.resolve(rootAbs, rel) : null;
         if (!target) continue;
+        const within = path.relative(rootAbs, target);
+        if (!within || within.startsWith("..") || path.isAbsolute(within)) continue;
+        if (ignoreFile && ignoreFile(rootAbs, target)) continue;
         try {
           const st = fs.statSync(target);
           if (st.isFile()) {

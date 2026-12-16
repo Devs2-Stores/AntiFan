@@ -230,6 +230,30 @@ describe("K3-2: WORKTREE_RECENT_EDIT skips theme CLI state files & edits at/befo
     const scan = scanWorktreeMtime([wtCliOnly], { ignoreFile: (root, file) => isThemeCliStateFile(root, file) });
     assert.match(String(scan.latestFile), /sections\/header\.liquid$/);
 
+    // K3f: hintFiles pre-pass MUST also obey ignoreFile (positive: CLI state hint ignored; negative: real hint kept).
+    const scanWithIgnoredHint = scanWorktreeMtime([wtCliOnly], {
+      hintFiles: [".sapo-cli_remote.json", ".shopify/project.json", "sections/header.liquid"],
+      ignoreFile: (root, file) => isThemeCliStateFile(root, file),
+    });
+    assert.match(String(scanWithIgnoredHint.latestFile), /sections\/header\.liquid$/);
+
+    const wtHintOnlyIgnored = fs.mkdtempSync(path.join(TEMP, "wt-hint-ignored-"));
+    touch(path.join(wtHintOnlyIgnored, ".sapo-cli_remote.json"), recentDate);
+    const scanOnlyIgnoredHint = scanWorktreeMtime([wtHintOnlyIgnored], {
+      hintFiles: [".sapo-cli_remote.json", "../outside.txt"],
+      ignoreFile: (root, file) => isThemeCliStateFile(root, file),
+    });
+    assert.equal(scanOnlyIgnoredHint.mtimeMs, null);
+    assert.equal(scanOnlyIgnoredHint.latestFile, null);
+    assert.equal(scanOnlyIgnoredHint.scannedFiles, 0);
+
+    const scanRealHint = scanWorktreeMtime([wtCliOnly], {
+      hintFiles: [".sapo-cli_remote.json", "sections/header.liquid"],
+      maxDepth: 0,
+      ignoreFile: (root, file) => isThemeCliStateFile(root, file),
+    });
+    assert.match(String(scanRealHint.latestFile), /sections\/header\.liquid$/);
+
     const guardAllowed = checkWorkerCloseGuard({
       terminal: "terminal-2370",
       runsDir: w.runs,

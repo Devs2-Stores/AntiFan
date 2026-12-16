@@ -17,6 +17,7 @@ import type { TerminalRunSnapshot } from '../../shared/contracts';
 import { createLegacyPrivateLockedError, isLegacyPrivatePath } from '../security/legacy-private-partition-guard';
 import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 import { LeaderRegistry, type LeaderMintedRecord } from '../leader/leader-registry';
+import { leaderJobsRoot } from '../leader/leader-jobs-board';
 import {
   adoptLeaderWorkerProject,
   clearRunFilesOf,
@@ -1559,6 +1560,199 @@ export function registerTerminalCapabilities(
   };
   const normalizeNameKey = (name: string | undefined): string =>
     typeof name === 'string' ? name.trim().toLowerCase() : '';
+  // Tracks panes newly minted/assigned by queued leader-dispatch in this process so a
+  // second queued ticket with the same workerTitle + cwd cannot mistakenly reuse them.
+  const queuedDispatchPaneOwner = new Map<string, { ticketId: string; jobDirKey: string; assignedAt: number }>();
+  const collectActiveJobPanes = (
+    targetJobDir?: string,
+    opts: { requireTargetJobReadable?: boolean } = {}
+  ): { ok: boolean; allPanes: Set<string>; panesByJobDir: Map<string, Set<string>> } => {
+    const allPanes = new Set<string>();
+    const panesByJobDir = new Map<string, Set<string>>();
+    const roots = new Map<string, string>();
+    const addRoot = (dir: string | undefined): void => {
+      if (!dir || !dir.trim()) return;
+      const key = normalizeFolderKey(dir);
+      if (key && !roots.has(key)) roots.set(key, path.resolve(dir));
+    };
+    const resolvedTargetDir = typeof targetJobDir === 'string' && targetJobDir.trim() ? path.resolve(targetJobDir) : '';
+    if (resolvedTargetDir) addRoot(path.dirname(resolvedTargetDir));
+    try {
+      addRoot(leaderJobsRoot(process.env));
+    } catch {}
+    const recordJobFile = (jobDirPath: string): boolean => {
+      const jobFile = path.join(jobDirPath, 'job.json');
+      try {
+        const parsed = JSON.parse(fs.readFileSync(jobFile, 'utf8')) as {
+          state?: unknown;
+          rounds?: Array<{ deadAt?: unknown; worker?: { terminal?: unknown } }>;
+        };
+        if (!parsed || typeof parsed !== 'object') return false;
+        if (parsed.state === 'closed') return true;
+        const rounds = Array.isArray(parsed.rounds) ? parsed.rounds : [];
+        const dirKey = normalizeFolderKey(jobDirPath);
+        for (const r of rounds) {
+          if (!r || typeof r !== 'object' || r.deadAt) continue;
+          const termId = typeof r.worker?.terminal === 'string' ? r.worker.terminal.trim() : '';
+          if (!termId) continue;
+          allPanes.add(termId);
+          let set = panesByJobDir.get(dirKey);
+          if (!set) {
+            set = new Set<string>();
+            panesByJobDir.set(dirKey, set);
+          }
+          set.add(termId);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let targetReadable = true;
+    if (resolvedTargetDir) {
+      targetReadable = recordJobFile(resolvedTargetDir);
+    }
+    for (const root of roots.values()) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = path.join(root, entry.name);
+        if (resolvedTargetDir && normalizeFolderKey(dirPath) === normalizeFolderKey(resolvedTargetDir)) continue;
+        recordJobFile(dirPath);
+      }
+    }
+    return {
+      ok: opts.requireTargetJobReadable ? targetReadable : true,
+      allPanes,
+      panesByJobDir,
+    };
+  };
+  const hasLiveAgentRun = (sessionId: string): boolean => {
+    const omp = leaderRunSnapshot(sessionId);
+    if (omp && omp.state !== 'ended' && omp.stale !== true) return true;
+    const agy = leaderAgyRunSnapshot(sessionId);
+    if (agy && agy.state !== 'ended' && agy.stale !== true) return true;
+    return false;
+  };
+  const hasAnyAgentRunFile = (sessionId: string): boolean =>
+    leaderRunSnapshot(sessionId) !== undefined || leaderAgyRunSnapshot(sessionId) !== undefined;
+  const isCandidatePaneReusableForTicket = async (
+    row: SessionSummary,
+    ticket: SpawnTicket,
+    homeId: string,
+    nameKey: string,
+    cwdKey: string,
+    currentJobDirKey: string,
+    activeJobs: { allPanes: Set<string>; panesByJobDir: Map<string, Set<string>> },
+    registry: LeaderRegistry,
+    getProcesses: () => Promise<readonly ProcessPidPair[] | null>
+  ): Promise<boolean> => {
+    if (!row?.id || row.state !== 'running' || row.altScreen) return false;
+    const worker = registry.workerOf(row.id);
+    if (!worker || worker.leaderId !== homeId) return false;
+    const assignedAt = typeof worker.assignedAt === 'number' ? worker.assignedAt : 0;
+    if (assignedAt < ticket.createdAt) return false;
+    const rowName = normalizeNameKey(typeof row.name === 'string' ? row.name : worker.title);
+    if (rowName !== nameKey || normalizeFolderKey(row.cwd) !== cwdKey) return false;
+    const now = (deps.now ?? Date.now)();
+    const until = claimedUntil.get(row.id);
+    if (until !== undefined && until > now) return false;
+    const owner = queuedDispatchPaneOwner.get(row.id);
+    if (owner) {
+      const sameTicket = owner.ticketId === ticket.ticketId;
+      const sameJob = Boolean(currentJobDirKey) && owner.jobDirKey === currentJobDirKey;
+      if (!sameTicket && !sameJob) return false;
+    }
+    // Never reuse a pane referenced by any active job (including a different job or an already-dispatched round).
+    if (activeJobs.allPanes.has(row.id)) return false;
+    if (hasLiveAgentRun(row.id)) return false;
+    if (typeof row.shellPid === 'number') {
+      const processes = await getProcesses();
+      if (!processes) return false;
+      const hasChild = processes.some((p) => p.ppid === row.shellPid);
+      if (hasChild) return false;
+    }
+    return true;
+  };
+  const tryCloseLeakedDispatchPane = async (opts: {
+    resolvedWorker: string;
+    homeId: string;
+    createdAssignedAt: number | undefined;
+    ticket: SpawnTicket;
+    timedOutOrKilled: boolean;
+    registry: LeaderRegistry;
+  }): Promise<{ closed: boolean; reason: string }> => {
+    const { resolvedWorker, homeId, createdAssignedAt, ticket, timedOutOrKilled, registry } = opts;
+    if (timedOutOrKilled) {
+      return { closed: false, reason: 'dispatch timed out or killed (ambiguous)' };
+    }
+    if (registry.isLeader(resolvedWorker)) {
+      return { closed: false, reason: 'pane is marked Leader' };
+    }
+    const workerRec = registry.workerOf(resolvedWorker);
+    if (!workerRec || workerRec.leaderId !== homeId) {
+      return { closed: false, reason: 'worker registry ownership missing or changed' };
+    }
+    if (createdAssignedAt === undefined || workerRec.assignedAt !== createdAssignedAt) {
+      return { closed: false, reason: 'worker assignment timestamp changed (ambiguous)' };
+    }
+    const owner = queuedDispatchPaneOwner.get(resolvedWorker);
+    if (!owner || owner.ticketId !== ticket.ticketId) {
+      return { closed: false, reason: 'pane owner does not match failed ticket' };
+    }
+    const row = terminal.listSessions(true).find((r) => r.id === resolvedWorker);
+    if (!row || row.state === 'exited' || row.state === 'closed') {
+      queuedDispatchPaneOwner.delete(resolvedWorker);
+      return { closed: true, reason: 'already closed' };
+    }
+    if (row.state !== 'running') {
+      return { closed: false, reason: `pane state is ${row.state} (ambiguous)` };
+    }
+    if (row.altScreen) {
+      return { closed: false, reason: 'pane is in altScreen' };
+    }
+    if (hasAnyAgentRunFile(resolvedWorker)) {
+      return { closed: false, reason: 'agent run state already present' };
+    }
+    const activeJobs = collectActiveJobPanes(ticket.jobDir ?? undefined, {
+      requireTargetJobReadable: Boolean(ticket.jobDir),
+    });
+    if (!activeJobs.ok) {
+      return { closed: false, reason: 'job ledger unreadable (ambiguous)' };
+    }
+    if (activeJobs.allPanes.has(resolvedWorker)) {
+      return { closed: false, reason: 'pane is already referenced by an active job' };
+    }
+    if (typeof row.shellPid === 'number') {
+      const processes = await readProcesses();
+      if (!processes) {
+        return { closed: false, reason: 'process table unreadable (ambiguous)' };
+      }
+      if (processes.some((p) => p.ppid === row.shellPid)) {
+        return { closed: false, reason: 'pane has a running child process' };
+      }
+    }
+    const minted = registry.mintedOf(resolvedWorker);
+    const isSplit = typeof probeTerminalLifecycle(terminal, resolvedWorker)?.splitOf === 'string';
+    const closed = await closeUnrecordedTerminal(() =>
+      isSplit ? terminal.closeSplitSession(resolvedWorker) : terminal.closeSession(resolvedWorker)
+    );
+    if (!closed) {
+      return { closed: false, reason: 'terminal close returned false' };
+    }
+    registry.forget(resolvedWorker);
+    workerInputGate.forget(resolvedWorker);
+    queuedDispatchPaneOwner.delete(resolvedWorker);
+    if (minted) {
+      await removeMintedProjectOf(registry, minted, homeId).catch(() => {});
+    }
+    return { closed: true, reason: 'verified idle and owned by failed ticket' };
+  };
   const findPendingNamedLeaderTicket = (q: ISpawnQueue, leaderId: string, name: string, cwd: string): SpawnTicket | undefined => {
     const nameKey = normalizeNameKey(name);
     if (!nameKey) return undefined;
@@ -1600,15 +1794,17 @@ export function registerTerminalCapabilities(
       if (nameKey) {
         const cwdKey = normalizeFolderKey(cwd);
         const registry = LeaderRegistry.getInstance();
-        const existingRow = terminal.listSessions(true).find((row) => {
-          if (!row?.id || row.state === 'exited' || row.state === 'closed') return false;
-          const worker = registry.workerOf(row.id);
-          if (!worker || worker.leaderId !== homeId) return false;
-          const assignedAt = typeof worker.assignedAt === 'number' ? worker.assignedAt : 0;
-          if (assignedAt < ticket.createdAt) return false;
-          const rowName = normalizeNameKey(typeof row.name === 'string' ? row.name : worker.title);
-          return rowName === nameKey && normalizeFolderKey(row.cwd) === cwdKey;
-        });
+        const activeJobs = collectActiveJobPanes(ticket.jobDir ?? undefined);
+        let cachedProcesses: Promise<readonly ProcessPidPair[] | null> | null = null;
+        const getProcesses = () => (cachedProcesses ??= readProcesses());
+        const currentJobDirKey = normalizeFolderKey(ticket.jobDir ?? undefined);
+        let existingRow: SessionSummary | undefined;
+        for (const row of terminal.listSessions(true)) {
+          if (await isCandidatePaneReusableForTicket(row, ticket, homeId, nameKey, cwdKey, currentJobDirKey, activeJobs, registry, getProcesses)) {
+            existingRow = row;
+            break;
+          }
+        }
         if (existingRow) {
           return {
             sessionId: existingRow.id,
@@ -1688,8 +1884,17 @@ export function registerTerminalCapabilities(
     let resolvedWorker =
       typeof payload.worker === 'string' && payload.worker.trim() ? payload.worker.trim() : '';
     let workerCreated = false;
+    let createdAssignedAt: number | undefined;
+    const homeId = String(ticket.leaderId ?? payload.leaderId ?? '').trim();
+    const currentJobDirKey = normalizeFolderKey(
+      typeof ticket.jobDir === 'string' && ticket.jobDir.trim()
+        ? ticket.jobDir
+        : typeof payload.jobDir === 'string'
+          ? payload.jobDir
+          : undefined
+    );
+    const registry = LeaderRegistry.getInstance();
     if (!resolvedWorker && payload.autoCreateWorker === true) {
-      const homeId = String(ticket.leaderId ?? payload.leaderId ?? '').trim();
       const cwd = String(payload.cwd ?? '').trim();
       if (!homeId) {
         throw new Error('queued auto-create-worker leader-dispatch missing leaderId');
@@ -1697,7 +1902,6 @@ export function registerTerminalCapabilities(
       if (!cwd) {
         throw new Error('queued auto-create-worker leader-dispatch missing cwd');
       }
-      const registry = LeaderRegistry.getInstance();
       const name =
         typeof payload.workerTitle === 'string' && payload.workerTitle.trim()
           ? payload.workerTitle.trim()
@@ -1706,17 +1910,18 @@ export function registerTerminalCapabilities(
             : path.basename(cwd);
       const nameKey = normalizeNameKey(name);
       const cwdKey = normalizeFolderKey(cwd);
-      const existingRow = nameKey
-        ? terminal.listSessions(true).find((row) => {
-            if (!row?.id || row.state === 'exited' || row.state === 'closed') return false;
-            const worker = registry.workerOf(row.id);
-            if (!worker || worker.leaderId !== homeId) return false;
-            const assignedAt = typeof worker.assignedAt === 'number' ? worker.assignedAt : 0;
-            if (assignedAt < ticket.createdAt) return false;
-            const rowName = normalizeNameKey(typeof row.name === 'string' ? row.name : worker.title);
-            return rowName === nameKey && normalizeFolderKey(row.cwd) === cwdKey;
-          })
-        : undefined;
+      let existingRow: SessionSummary | undefined;
+      if (nameKey) {
+        const activeJobs = collectActiveJobPanes(ticket.jobDir ?? (typeof payload.jobDir === 'string' ? payload.jobDir : undefined));
+        let cachedProcesses: Promise<readonly ProcessPidPair[] | null> | null = null;
+        const getProcesses = () => (cachedProcesses ??= readProcesses());
+        for (const row of terminal.listSessions(true)) {
+          if (await isCandidatePaneReusableForTicket(row, ticket, homeId, nameKey, cwdKey, currentJobDirKey, activeJobs, registry, getProcesses)) {
+            existingRow = row;
+            break;
+          }
+        }
+      }
       if (existingRow) {
         resolvedWorker = existingRow.id;
       } else {
@@ -1742,6 +1947,12 @@ export function registerTerminalCapabilities(
           const placed = await executeLeaderWorkerPlacement(terminal, homeId, cwd, name, leaderMintPacing);
           resolvedWorker = placed.sessionId;
           workerCreated = true;
+          createdAssignedAt = registry.workerOf(resolvedWorker)?.assignedAt;
+          queuedDispatchPaneOwner.set(resolvedWorker, {
+            ticketId: ticket.ticketId,
+            jobDirKey: currentJobDirKey,
+            assignedAt: createdAssignedAt ?? (deps.now ?? Date.now)(),
+          });
         } catch (err) {
           if (
             err instanceof CapabilityError &&
@@ -1758,7 +1969,21 @@ export function registerTerminalCapabilities(
     }
     const scriptPath = resolveLeaderJobScript();
     if (!scriptPath) {
-      throw new Error('scripts/leader/leader-job.mjs not found for queued leader-dispatch execution');
+      let paneNote = '';
+      if (workerCreated) {
+        const cleanup = await tryCloseLeakedDispatchPane({
+          resolvedWorker,
+          homeId,
+          createdAssignedAt,
+          ticket,
+          timedOutOrKilled: false,
+          registry,
+        });
+        paneNote = cleanup.closed
+          ? ` (pane ${resolvedWorker} closed)`
+          : ` (pane ${resolvedWorker} kept open: ${cleanup.reason})`;
+      }
+      throw new Error(`scripts/leader/leader-job.mjs not found for queued leader-dispatch execution${paneNote}`);
     }
     const effectivePayload: Record<string, unknown> = { ...payload, worker: resolvedWorker };
     const args = ['dispatch', ...buildLeaderDispatchCliArgs(effectivePayload)];
@@ -1772,7 +1997,12 @@ export function registerTerminalCapabilities(
       ...(queueDataRoot ? { ANTIFAN_DATA_ROOT: queueDataRoot } : {}),
       ...(ticket.leaderId ? { ANTIFAN_TERMINAL_SESSION_ID: ticket.leaderId } : {}),
     };
-    const dispatchOutcome = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const execRes = await new Promise<{
+      ok: boolean;
+      parsed: Record<string, unknown> | null;
+      detail: string;
+      timedOutOrKilled: boolean;
+    }>((resolve) => {
       cp.execFile(
         process.execPath,
         [scriptPath, ...args],
@@ -1790,18 +2020,44 @@ export function registerTerminalCapabilities(
             } catch {}
           }
           if (err || parsed?.ok === false) {
+            const execErr = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }) | null;
+            const timedOutOrKilled = Boolean(
+              execErr && (execErr.killed === true || execErr.code === 'ETIMEDOUT' || Boolean(execErr.signal))
+            );
             const detail =
               (typeof parsed?.error === 'string' && parsed.error) ||
               String(stderr ?? '').trim().slice(0, 300) ||
               (err ? err.message : 'dispatch reported ok:false');
-            const paneNote = workerCreated ? ` (pane ${resolvedWorker} created)` : '';
-            reject(new Error(`queued leader-dispatch failed${paneNote}: ${detail}`));
+            resolve({ ok: false, parsed, detail, timedOutOrKilled });
             return;
           }
-          resolve(parsed ?? { ok: true, job: ticket.jobName ?? null, jobDir: ticket.jobDir ?? null });
+          resolve({
+            ok: true,
+            parsed: parsed ?? { ok: true, job: ticket.jobName ?? null, jobDir: ticket.jobDir ?? null },
+            detail: '',
+            timedOutOrKilled: false,
+          });
         },
       );
     });
+    if (!execRes.ok) {
+      let paneNote = '';
+      if (workerCreated) {
+        const cleanup = await tryCloseLeakedDispatchPane({
+          resolvedWorker,
+          homeId,
+          createdAssignedAt,
+          ticket,
+          timedOutOrKilled: execRes.timedOutOrKilled,
+          registry,
+        });
+        paneNote = cleanup.closed
+          ? ` (pane ${resolvedWorker} closed)`
+          : ` (pane ${resolvedWorker} kept open: ${cleanup.reason})`;
+      }
+      throw new Error(`queued leader-dispatch failed${paneNote}: ${execRes.detail}`);
+    }
+    const dispatchOutcome = execRes.parsed ?? { ok: true, job: ticket.jobName ?? null, jobDir: ticket.jobDir ?? null };
     if (dispatchOutcome.queued === true) {
       const reasons = Array.isArray(dispatchOutcome.reasons) && dispatchOutcome.reasons.length
         ? dispatchOutcome.reasons.map(String)
@@ -2901,6 +3157,7 @@ export function registerTerminalCapabilities(
         : await terminal.closeSession(params.sessionId);
       if (closed !== false) {
         workerInputGate.forget(params.sessionId);
+        queuedDispatchPaneOwner.delete(params.sessionId);
         // Closing a terminal frees memory: kick the spawn queue immediately if anything is queued.
         if (boundQueue && boundQueue.list().count > 0) {
           void boundQueue.kick().catch(() => {});

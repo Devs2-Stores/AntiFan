@@ -6699,6 +6699,12 @@ async function createWindow(): Promise<void> {
     bumpDocumentGeneration: (tabId) => hostForTabOrBootstrap(tabId).bumpDocumentGeneration(tabId),
     getMutationRevision: (tabId) => hostForTabOrBootstrap(tabId).getMutationRevision(tabId),
     bumpMutationRevision: (tabId) => hostForTabOrBootstrap(tabId).bumpMutationRevision(tabId),
+    grantOwnedDomWriteTokens: (tabId, paneId, tokens, timeoutMs) =>
+      hostForTabOrBootstrap(tabId).grantOwnedDomWriteTokens(tabId, paneId, tokens, timeoutMs),
+    revokeOwnedDomWriteTokens: (tabId, paneId, tokens, timeoutMs) =>
+      hostForTabOrBootstrap(tabId).revokeOwnedDomWriteTokens(tabId, paneId, tokens, timeoutMs),
+    flushDomMutations: (tabId, paneId, timeoutMs) =>
+      hostForTabOrBootstrap(tabId).flushDomMutations(tabId, paneId, timeoutMs),
     noteVisualActivity: (tabId, at) => hostForTabOrBootstrap(tabId).noteVisualActivity(tabId, at),
     uploadFileInput: (params) => {
       const host = hostForTabOrBootstrap(params.tabId);

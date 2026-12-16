@@ -566,10 +566,22 @@ window.addEventListener(
 
   const OWNED_DOM_WRITE_BEGIN_EVENT = '__antifan:owned-dom-write-begin';
   const OWNED_DOM_WRITE_END_EVENT = '__antifan:owned-dom-write-end';
-  const DOM_MUTATION_FLUSH_EVENT = '__antifan:dom-mutation-flush';
+  const OWNED_DOM_WRITE_TOKEN_TTL_MS = 30_000;
+  const MAX_ACTIVE_OWNED_TOKENS = 16;
 
   try {
     let ownedDomWriteDepth = 0;
+    const activeOwnedTokens = new Map<string, { cleanup: () => void; expiresAt: number }>();
+    const pruneExpiredOwnedTokens = (now: number) => {
+      for (const [tok, entry] of activeOwnedTokens.entries()) {
+        if (now > entry.expiresAt) entry.cleanup();
+      }
+      while (activeOwnedTokens.size >= MAX_ACTIVE_OWNED_TOKENS) {
+        const oldest = activeOwnedTokens.keys().next().value;
+        if (!oldest) break;
+        activeOwnedTokens.get(oldest)?.cleanup();
+      }
+    };
     const processRecords = (mutations: MutationRecord[]) => {
       if (!mutations.length) return;
       if (document.visibilityState === 'hidden') {
@@ -586,28 +598,93 @@ window.addEventListener(
       if (ownedDomWriteDepth > 0) return;
       processRecords(mutations);
     });
-    document.addEventListener(OWNED_DOM_WRITE_BEGIN_EVENT, () => {
-      // Preserve any real page mutations queued before our synchronous owned write.
-      if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
-      ownedDomWriteDepth += 1;
-      // Fail closed: an unmatched begin must never silence the observer past this turn.
-      queueMicrotask(() => { ownedDomWriteDepth = 0; });
-    });
-    document.addEventListener(OWNED_DOM_WRITE_END_EVENT, () => {
-      if (ownedDomWriteDepth > 0) {
-        // Discard only the records produced synchronously inside our owned write.
-        observer.takeRecords();
-        ownedDomWriteDepth -= 1;
-      }
-    });
-    document.addEventListener(DOM_MUTATION_FLUSH_EVENT, (ev) => {
-      if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
-      if (mutationDebounceTimer) {
-        clearTimeout(mutationDebounceTimer);
-        flushMutation();
-        if (ev && ev.cancelable) ev.preventDefault();
-      }
-    });
+    const grantOwnedToken = (rawToken: unknown) => {
+      if (typeof rawToken !== 'string') return;
+      const token = rawToken.trim();
+      if (!token || token.length > 128) return;
+      const now = Date.now();
+      pruneExpiredOwnedTokens(now);
+      activeOwnedTokens.get(token)?.cleanup();
+      const beginName = `${OWNED_DOM_WRITE_BEGIN_EVENT}:${token}`;
+      const endName = `${OWNED_DOM_WRITE_END_EVENT}:${token}`;
+      const expiresAt = now + OWNED_DOM_WRITE_TOKEN_TTL_MS;
+      let beginConsumed = false;
+      let active = true;
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        activeOwnedTokens.delete(token);
+        document.removeEventListener(beginName, onBegin);
+        document.removeEventListener(endName, onEnd);
+      };
+      const onBegin = () => {
+        if (!active || beginConsumed) return;
+        if (Date.now() > expiresAt) {
+          cleanup();
+          return;
+        }
+        beginConsumed = true;
+        // Preserve any real page mutations queued before our synchronous owned write.
+        if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
+        ownedDomWriteDepth += 1;
+        // Fail closed: an unmatched begin must never silence the observer past this turn.
+        queueMicrotask(() => {
+          ownedDomWriteDepth = 0;
+          cleanup();
+        });
+      };
+      const onEnd = () => {
+        if (!active || !beginConsumed) return;
+        if (ownedDomWriteDepth > 0) {
+          // Discard only the records produced synchronously inside our owned write.
+          observer.takeRecords();
+          ownedDomWriteDepth -= 1;
+        }
+        // Single-use token: immediately burn after its bracket closes so it cannot be replayed.
+        cleanup();
+      };
+      document.addEventListener(beginName, onBegin);
+      document.addEventListener(endName, onEnd);
+      activeOwnedTokens.set(token, { cleanup, expiresAt });
+    };
+    const revokeOwnedToken = (rawToken: unknown) => {
+      if (typeof rawToken !== 'string') return;
+      const entry = activeOwnedTokens.get(rawToken.trim());
+      if (entry) entry.cleanup();
+    };
+    if (typeof ipcRenderer.on === 'function') {
+      ipcRenderer.on('antifan:owned-dom-write:control', (_ev, raw: unknown) => {
+        const msg = raw && typeof raw === 'object' ? (raw as { action?: unknown; token?: unknown; tokens?: unknown; requestId?: unknown }) : null;
+        if (!msg) return;
+        const list = Array.isArray(msg.tokens) ? msg.tokens : msg.token !== undefined ? [msg.token] : [];
+        if (msg.action === 'grant') {
+          for (const tok of list) grantOwnedToken(tok);
+        } else if (msg.action === 'revoke') {
+          for (const tok of list) revokeOwnedToken(tok);
+          if (activeOwnedTokens.size === 0) ownedDomWriteDepth = 0;
+        }
+        if (typeof msg.requestId === 'string' && msg.requestId) {
+          try {
+            ipcRenderer.send('antifan:owned-dom-write:ack', { requestId: msg.requestId, ok: true });
+          } catch {}
+        }
+      });
+      ipcRenderer.on('antifan:dom-mutation:flush', (_ev, raw: unknown) => {
+        const msg = raw && typeof raw === 'object' ? (raw as { requestId?: unknown }) : null;
+        if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
+        let flushed = false;
+        if (mutationDebounceTimer) {
+          clearTimeout(mutationDebounceTimer);
+          flushMutation();
+          flushed = true;
+        }
+        if (msg && typeof msg.requestId === 'string' && msg.requestId) {
+          try {
+            ipcRenderer.send('antifan:dom-mutation:flush-ack', { requestId: msg.requestId, flushed });
+          } catch {}
+        }
+      });
+    }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && dirtyWhileHidden) {
         dirtyWhileHidden = false;

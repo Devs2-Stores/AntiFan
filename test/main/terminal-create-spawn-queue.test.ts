@@ -82,7 +82,11 @@ function makeSyntheticProbe(host: { freeMb: number }) {
     });
 }
 
-function makeLeaderHarness(dataRoot: string, host: { freeMb: number }) {
+function makeLeaderHarness(
+  dataRoot: string,
+  host: { freeMb: number },
+  extraDeps: Partial<TerminalCapabilityDeps> = {}
+) {
   const projectId = makeControlPlaneId('project');
   const workspaceId = makeControlPlaneId('workspace');
   const lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
@@ -97,7 +101,17 @@ function makeLeaderHarness(dataRoot: string, host: { freeMb: number }) {
 
   const liveSessions = new Map<
     string,
-    { id: string; name: string; cwd: string; capsuleId: string; state: string; splitOf?: string; isSplit?: boolean }
+    {
+      id: string;
+      name: string;
+      cwd: string;
+      capsuleId: string;
+      state: string;
+      splitOf?: string;
+      isSplit?: boolean;
+      shellPid?: number;
+      altScreen?: boolean;
+    }
   >();
   liveSessions.set('terminal-leader', { id: 'terminal-leader', name: 'Leader', cwd: 'E:/Work', capsuleId: 'cap-lead', state: 'running' });
 
@@ -152,6 +166,7 @@ function makeLeaderHarness(dataRoot: string, host: { freeMb: number }) {
     installedHooksStale: () => [],
     freeMemoryBytes: () => host.freeMb * 1024 * 1024,
     probePressure: syntheticProbe,
+    ...extraDeps,
   };
 
   registerTerminalCapabilities(catalogue, fakeManager, ownership, deps);
@@ -793,6 +808,348 @@ describe('Path B: leader-job.mjs dispatch -> queue -> status/needs-me -> wait-an
       assert.match(String(nmJson.text), /spawn queue failed/);
     } finally {
       release();
+      await spawnQueue.dispose();
+      LeaderRegistry.resetInstance();
+      for (const [k, v] of savedEnv.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('K3f: queued auto-create-worker tickets with the same title+cwd never reuse a pane from another job, a sleeping pane, or a busy pane', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const cli = path.join(repoRoot, 'scripts', 'leader', 'leader-job.mjs');
+    const worldDir = fs.mkdtempSync(path.join(SCRATCH, 'k3f-no-misreuse-'));
+    const jobsDir = path.join(worldDir, 'jobs');
+    const runsDir = path.join(worldDir, 'runtime', 'runs');
+    const cfgDir = path.join(worldDir, 'config');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    const savedEnv = new Map<string, string | undefined>();
+    const envOverrides: Record<string, string> = {
+      ANTIFAN_DATA_ROOT: worldDir,
+      ANTIFAN_CONFIG_DIR: cfgDir,
+      LEADER_JOBS_ROOT: jobsDir,
+      LEADER_RUNS_DIR: runsDir,
+      LEADER_LEARN: 'off',
+      LEADER_MAX_LIVE_WORKERS: '8',
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-leader',
+      LEADER_AGY_BIN: '',
+      OMP_CONFIG_FILE: path.join(worldDir, 'no-omp', 'config.yml'),
+      WORK_ROOT: path.join(worldDir, 'work'),
+      AGY_SETTINGS_PATH: path.join(worldDir, 'agy', 'settings.json'),
+      NODE_TEST_CONTEXT: '1',
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+
+    LeaderRegistry.resetInstance();
+    LeaderRegistry.getInstance().setLeader('terminal-leader', true);
+    const host = { freeMb: 6000 };
+    const processes: Array<{ pid: number; ppid: number }> = [
+      { pid: 5001, ppid: 1 },
+      { pid: 5002, ppid: 5001 }, // child process making shellPid 5001 busy
+    ];
+    const { spawnQueue, liveSessions } = makeLeaderHarness(worldDir, host, {
+      readProcesses: async () => processes,
+    });
+
+    const minted: string[] = [];
+    const release = registerLeaderPlacementPort({
+      placeTerminal: async (req: LeaderPlacementRequest): Promise<LeaderPlacementResult> => {
+        const id = `terminal-k3f-mint-${minted.length + 1}`;
+        minted.push(id);
+        liveSessions.set(id, { id, name: req.name || id, cwd: req.cwd, capsuleId: 'cap-k3f', state: 'running' });
+        return { ok: true, sessionId: id, capsuleId: 'cap-k3f', ownerKey: 'project:k3f' };
+      },
+    });
+    const releaseAdopt = registerLeaderPlacementAdoptPort({
+      adoptTerminal: async () => ({ ownerKey: 'project:k3f', capsuleId: 'cap-k3f' }),
+    });
+
+    try {
+      const mkJob = (slug: string) => {
+        const init = spawnSync(process.execPath, [cli, 'init', '--slug', slug, '--kind', 'adhoc', '--title', slug], {
+          encoding: 'utf8',
+          env: process.env,
+        });
+        assert.equal(init.status, 0, init.stderr);
+        const json = JSON.parse(init.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)!);
+        const fill = spawnSync(process.execPath, [cli, 'fill-task', '--job', json.jobDir, '--task', `Task ${slug}.`], {
+          encoding: 'utf8',
+          env: process.env,
+        });
+        assert.equal(fill.status, 0, fill.stderr);
+        return json as { job: string; jobDir: string; promptPath: string };
+      };
+      const job1 = mkJob('k3f-same-name-1');
+      const job2 = mkJob('k3f-same-name-2');
+
+      const externalQ = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      const t1 = externalQ.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir: job1.jobDir,
+        jobName: job1.job,
+        reasons: ['CPU 95%'],
+        payload: {
+          jobDir: job1.jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Shared Worker',
+          promptPath: job1.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          tier: 'mechanical',
+          noSend: true,
+        },
+      });
+      const t2 = externalQ.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir: job2.jobDir,
+        jobName: job2.job,
+        reasons: ['CPU 95%'],
+        payload: {
+          jobDir: job2.jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Shared Worker',
+          promptPath: job2.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          tier: 'mechanical',
+          noSend: true,
+        },
+      });
+      externalQ.stop();
+
+      // Seed two tempting trap panes created AFTER ticket enqueue with exact matching title+cwd:
+      // one is sleeping, one has a busy child process. Neither may be reused.
+      liveSessions.set('terminal-trap-sleeping', {
+        id: 'terminal-trap-sleeping',
+        name: 'Shared Worker',
+        cwd: worldDir,
+        capsuleId: 'cap-k3f',
+        state: 'sleeping',
+      });
+      LeaderRegistry.getInstance().assignWorker('terminal-trap-sleeping', 'terminal-leader', 'Shared Worker', 'project:k3f');
+
+      liveSessions.set('terminal-trap-busy', {
+        id: 'terminal-trap-busy',
+        name: 'Shared Worker',
+        cwd: worldDir,
+        capsuleId: 'cap-k3f',
+        state: 'running',
+        shellPid: 5001,
+      });
+      LeaderRegistry.getInstance().assignWorker('terminal-trap-busy', 'terminal-leader', 'Shared Worker', 'project:k3f');
+
+      const drain = await spawnQueue.drainOnce();
+      assert.equal(drain.failed.length, 0, `unexpected drain failure: ${JSON.stringify(drain.failed)}`);
+      assert.equal(drain.spawned.length, 2);
+      assert.deepEqual(minted, ['terminal-k3f-mint-1', 'terminal-k3f-mint-2']);
+
+      const j1 = JSON.parse(fs.readFileSync(path.join(job1.jobDir, 'job.json'), 'utf8'));
+      const j2 = JSON.parse(fs.readFileSync(path.join(job2.jobDir, 'job.json'), 'utf8'));
+      assert.equal(j1.rounds[0]?.worker?.terminal, 'terminal-k3f-mint-1');
+      assert.equal(j2.rounds[0]?.worker?.terminal, 'terminal-k3f-mint-2');
+      assert.notEqual(t1.ticketId, t2.ticketId);
+    } finally {
+      release();
+      releaseAdopt();
+      await spawnQueue.dispose();
+      LeaderRegistry.resetInstance();
+      for (const [k, v] of savedEnv.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('K3f: closes a newly minted idle pane when dispatch fails, but keeps it open when busy or ambiguous', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const cli = path.join(repoRoot, 'scripts', 'leader', 'leader-job.mjs');
+    const worldDir = fs.mkdtempSync(path.join(SCRATCH, 'k3f-leak-cleanup-'));
+    const jobsDir = path.join(worldDir, 'jobs');
+    const runsDir = path.join(worldDir, 'runtime', 'runs');
+    const cfgDir = path.join(worldDir, 'config');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    const savedEnv = new Map<string, string | undefined>();
+    const envOverrides: Record<string, string> = {
+      ANTIFAN_DATA_ROOT: worldDir,
+      ANTIFAN_CONFIG_DIR: cfgDir,
+      LEADER_JOBS_ROOT: jobsDir,
+      LEADER_RUNS_DIR: runsDir,
+      LEADER_LEARN: 'off',
+      LEADER_MAX_LIVE_WORKERS: '8',
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-leader',
+      NODE_TEST_CONTEXT: '1',
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+
+    LeaderRegistry.resetInstance();
+    LeaderRegistry.getInstance().setLeader('terminal-leader', true);
+    const host = { freeMb: 6000 };
+    let procTable: Array<{ pid: number; ppid: number }> | null = [
+      { pid: 6101, ppid: 1 }, // idle shell (no child)
+      { pid: 6201, ppid: 1 },
+      { pid: 6202, ppid: 6201 }, // busy shell (has child process)
+    ];
+    const { spawnQueue, liveSessions } = makeLeaderHarness(worldDir, host, {
+      readProcesses: async () => procTable,
+    });
+
+    let nextShellPid = 6101;
+    const minted: string[] = [];
+    const release = registerLeaderPlacementPort({
+      placeTerminal: async (req: LeaderPlacementRequest): Promise<LeaderPlacementResult> => {
+        const id = `terminal-k3f-leak-${minted.length + 1}`;
+        minted.push(id);
+        liveSessions.set(id, {
+          id,
+          name: req.name || id,
+          cwd: req.cwd,
+          capsuleId: 'cap-k3f',
+          state: 'running',
+          shellPid: nextShellPid,
+        });
+        return { ok: true, sessionId: id, capsuleId: 'cap-k3f', ownerKey: 'project:k3f' };
+      },
+    });
+    const releaseAdopt = registerLeaderPlacementAdoptPort({
+      adoptTerminal: async () => ({ ownerKey: 'project:k3f', capsuleId: 'cap-k3f' }),
+    });
+
+    try {
+      const mkUnfilledJob = (slug: string) => {
+        const init = spawnSync(process.execPath, [cli, 'init', '--slug', slug, '--kind', 'adhoc', '--title', slug], {
+          encoding: 'utf8',
+          env: process.env,
+        });
+        assert.equal(init.status, 0, init.stderr);
+        // Deliberately leave {{TASK}} unfilled so `leader-job.mjs dispatch` fails immediately without touching the pane.
+        return JSON.parse(init.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)!) as {
+          job: string;
+          jobDir: string;
+          promptPath: string;
+        };
+      };
+
+      // Case 1 (positive): newly created pane is proven idle (shellPid 6101 has 0 children) -> auto-closed on dispatch failure.
+      const jIdle = mkUnfilledJob('k3f-leak-idle');
+      nextShellPid = 6101;
+      const q1 = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      q1.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir: jIdle.jobDir,
+        jobName: jIdle.job,
+        reasons: ['CPU 95%'],
+        payload: {
+          jobDir: jIdle.jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Leak Idle',
+          promptPath: jIdle.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          noSend: true,
+        },
+      });
+      q1.stop();
+
+      const d1 = await spawnQueue.drainOnce();
+      assert.equal(d1.failed.length, 1);
+      assert.match(String(d1.failed[0]?.error ?? ''), /pane terminal-k3f-leak-1 closed/);
+      assert.equal(liveSessions.has('terminal-k3f-leak-1'), false, 'verified idle leaked pane must be closed');
+      assert.equal(LeaderRegistry.getInstance().workerOf('terminal-k3f-leak-1'), undefined);
+
+      // Case 2 (negative — running child): newly created pane has a child process (shellPid 6201 -> 6202) -> MUST stay open!
+      const jBusy = mkUnfilledJob('k3f-leak-busy');
+      nextShellPid = 6201;
+      const q2 = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      q2.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir: jBusy.jobDir,
+        jobName: jBusy.job,
+        reasons: ['CPU 95%'],
+        payload: {
+          jobDir: jBusy.jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Leak Busy',
+          promptPath: jBusy.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          noSend: true,
+        },
+      });
+      q2.stop();
+
+      const d2 = await spawnQueue.drainOnce();
+      assert.equal(d2.failed.length, 1);
+      assert.match(String(d2.failed[0]?.error ?? ''), /pane terminal-k3f-leak-2 kept open: pane has a running child process/);
+      assert.equal(liveSessions.has('terminal-k3f-leak-2'), true, 'pane with running child process must NOT be closed');
+
+      // Case 3 (negative — ambiguous process table): readProcesses returns null -> MUST stay open (fail-closed)!
+      const jAmb = mkUnfilledJob('k3f-leak-ambiguous');
+      nextShellPid = 6101;
+      procTable = null;
+      const q3 = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      q3.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-leader',
+        jobDir: jAmb.jobDir,
+        jobName: jAmb.job,
+        reasons: ['CPU 95%'],
+        payload: {
+          jobDir: jAmb.jobDir,
+          worker: null,
+          autoCreateWorker: true,
+          workerTitle: 'Leak Ambiguous',
+          promptPath: jAmb.promptPath,
+          kind: 'work',
+          explicitCli: 'agy',
+          cli: 'agy',
+          cwd: worldDir,
+          noSend: true,
+        },
+      });
+      q3.stop();
+
+      const d3 = await spawnQueue.drainOnce();
+      assert.equal(d3.failed.length, 1);
+      assert.match(String(d3.failed[0]?.error ?? ''), /pane terminal-k3f-leak-3 kept open: process table unreadable/);
+      assert.equal(liveSessions.has('terminal-k3f-leak-3'), true, 'ambiguous pane must NOT be closed');
+    } finally {
+      release();
+      releaseAdopt();
       await spawnQueue.dispose();
       LeaderRegistry.resetInstance();
       for (const [k, v] of savedEnv.entries()) {

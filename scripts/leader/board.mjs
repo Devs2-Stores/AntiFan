@@ -79,14 +79,46 @@ export function jobProgress(job, runsDir, now = Date.now(), jobDir = null) {
   };
 }
 
+function readLatestQueueTerminalEvent(dir) {
+  if (!dir) return null;
+  const evFile = path.join(dir, "queue-events.jsonl");
+  try {
+    if (!fs.existsSync(evFile)) return null;
+    const lines = fs.readFileSync(evFile, "utf8").split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
+    let latestTerminal = null;
+    let latestAny = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const rec = JSON.parse(lines[i]);
+        if (!rec || typeof rec !== "object" || typeof rec.event !== "string") continue;
+        if (!latestAny) latestAny = rec;
+        if (rec.event === "failed" || rec.event === "expired" || rec.event === "spawned" || rec.event === "cancelled") {
+          latestTerminal = rec;
+          break;
+        }
+      } catch {}
+    }
+    return { latestAny, latestTerminal };
+  } catch {
+    return null;
+  }
+}
+
 function readActiveSpawnError(dir, job) {
   const state = typeof job?.state === "string" ? job.state : "open";
   if (state !== "open") return null;
+  const events = readLatestQueueTerminalEvent(dir);
   if (job?.spawnError && typeof job.spawnError === "object") {
     const e = job.spawnError;
+    const errAt = Number.isFinite(e.at) ? Number(e.at) : null;
+    const term = events?.latestTerminal;
+    if (term && (term.event === "spawned" || term.event === "cancelled")) {
+      const termAt = Number.isFinite(term.at) ? Number(term.at) : null;
+      if (errAt === null || termAt === null || termAt >= errAt) return null;
+    }
     return {
       event: typeof e.event === "string" ? e.event : "failed",
-      at: Number.isFinite(e.at) ? e.at : null,
+      at: errAt,
       ticketId: typeof e.ticketId === "string" ? e.ticketId : null,
       source: typeof e.source === "string" ? e.source : null,
       kind: typeof e.kind === "string" ? e.kind : null,
@@ -95,34 +127,23 @@ function readActiveSpawnError(dir, job) {
     };
   }
   if (!dir || (Array.isArray(job?.rounds) && job.rounds.length > 0)) return null;
-  const evFile = path.join(dir, "queue-events.jsonl");
-  try {
-    if (!fs.existsSync(evFile)) return null;
-    const lines = fs.readFileSync(evFile, "utf8").split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const rec = JSON.parse(lines[i]);
-        if (!rec || typeof rec !== "object") continue;
-        if (rec.event === "failed" || rec.event === "expired") {
-          return {
-            event: rec.event,
-            at: Number.isFinite(rec.at) ? rec.at : null,
-            ticketId: typeof rec.ticketId === "string" ? rec.ticketId : null,
-            source: typeof rec.source === "string" ? rec.source : null,
-            kind: typeof rec.kind === "string" ? rec.kind : null,
-            error:
-              typeof rec.error === "string" && rec.error.trim()
-                ? rec.error.trim()
-                : rec.event === "expired"
-                  ? "queued spawn expired"
-                  : "queued spawn failed",
-            waitedMs: Number.isFinite(rec.waitedMs) ? rec.waitedMs : null,
-          };
-        }
-        return null;
-      } catch {}
-    }
-  } catch {}
+  const rec = events?.latestAny;
+  if (rec && (rec.event === "failed" || rec.event === "expired")) {
+    return {
+      event: rec.event,
+      at: Number.isFinite(rec.at) ? rec.at : null,
+      ticketId: typeof rec.ticketId === "string" ? rec.ticketId : null,
+      source: typeof rec.source === "string" ? rec.source : null,
+      kind: typeof rec.kind === "string" ? rec.kind : null,
+      error:
+        typeof rec.error === "string" && rec.error.trim()
+          ? rec.error.trim()
+          : rec.event === "expired"
+            ? "queued spawn expired"
+            : "queued spawn failed",
+      waitedMs: Number.isFinite(rec.waitedMs) ? rec.waitedMs : null,
+    };
+  }
   return null;
 }
 

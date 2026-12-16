@@ -300,6 +300,8 @@ describe('Chrome IPC Routes Table Audit', () => {
       'antifan:focus-omnibox',
       'antifan:show-shortcuts',
       'antifan:screenshot-captured',
+      'antifan:owned-dom-write:control',
+      'antifan:dom-mutation:flush',
       TOOLBAR_CHANNELS.STATE_UPDATED,
       TOOLBAR_CHANNELS.ELEMENT_PICKED,
       TOOLBAR_CHANNELS.FIND_RESULT,
