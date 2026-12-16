@@ -5,6 +5,195 @@ Local Control Plane operations for OMP / agent CLI clients through MCP. Browser,
 > **Scope Invariant (Personal / Non-Public Tooling):**
 > AntiFan Browser Desktop is strictly an internal, personal developer companion. Chrome Web Store publishing, EV Code Signing certificates, and public auto-update servers are out-of-scope. Packaging uses `npm run package` and local script runners.
 
+## Request autonomy (opt in)
+
+Use Node 24. No worker, pilot, schedule or trial is started by installing the code.
+`observe` measures supervised work. `pilot` executes only bounded local file operations;
+neither mode grants permission to publish, change a live store, charge an account or send
+a message. A job can be closed administratively and still fail acceptance.
+
+### Before enabling
+
+1. Work in a private data directory. For drills, isolate `ANTIFAN_DATA_ROOT`,
+   `LEADER_JOBS_ROOT`, `LEADER_RUNS_DIR`, `ANTIFAN_CONFIG_DIR` and `SUPER_CORE_DB` from
+   production; point them at absolute paths, not junctions. Create the jobs directory.
+   Use `LEADER_LEARN=off` unless measuring learning in a separate database. Back up
+   the ledger, configuration and a consistent SQLite snapshot before live enrollment.
+2. The installed Main, launcher, OS identity, environment, configuration, jobs and
+   ledger must be trusted. Restrict write access to the operator. This is not isolation
+   from a process with arbitrary write access to those files. Never run an untrusted
+   shell in that account. The unattended executor does not launch models or shells.
+3. Keep the owner's Ed25519 private key offline. Install only its PEM SPKI public key at
+   `config/autonomy-owner.pub` under the data root. Sign exact UTF-8 JSON bytes
+   `{"operation":"…","subject":"…","payload":{…}}`; place the raw 64-byte signature
+   beside the input as `<filename>.sig`. Do not paste keys, quotes or exports in chat.
+   Use operation/subject `touch`/case key, `shift`/shift ID, `resume`/shift ID,
+   `gate`/case key and `protocol`/policy ID. Use a new decision reference each time.
+4. First rehearse a successful handoff, a refused action and a lost Leader on
+   throwaway inputs. Verify the installed version, then run a supervised case.
+   Keep real work in observe mode until all four checks and operator approval.
+
+### Intake and owner time
+
+Run `node scripts/leader/autonomy.mjs --help` for the argument list. Unless noted,
+the commands below are subcommands of this script. Dates in files are integer UTC
+milliseconds. Digests are lowercase SHA-256 hex. Use short, stable, non-personal
+codes, not titles, URLs or free text.
+
+* `describe --workspace DIR --plan FILE` hashes a proposed action **without running
+  it**. The JSON plan has `action` and a relative source `file` with `/` separators.
+  `inspect` takes no other fields. `compare` and `verify` take `expected` (digest);
+  `stage` takes literal `before` and `after`, with exactly one match. Only a new
+  `isolated-rN.txt` in the job directory can be written. Review the output digest
+  and the source before authorizing it.
+* `intake --spec FILE` takes `source` (`adhoc` or `feedback`), immutable `sourceId`,
+  `workUnit`, `projectId`, `mode`, `cohort` (`internal` or `feedback` respectively),
+  `kind`, `complexity`, `receivedAt`, `dueAt`, `scopeDigest`, product `revision`
+  and `requiredChecks` (objects with `checkId` and `targetDigest`). Feedback also
+  needs `host` and `shop`; use the exact source identifiers from the job. Use `adhoc`
+  for a technical check or `storefront`, `dashboard`, `sheet` for feedback. Never
+  remove a required external action to qualify for pilot. Use the authorized target
+  digest and the intended product digest from `describe` for local work.
+* Use `policyId` and `pairId` to register both arms before results are known. For
+  excluded cases use `exclusionCode` instead of a pair: `drill`, `supervised`,
+  `dependent`, `live` or `out-of-scope`. Pilot always requires a policy. The
+  `caseKey` covers source identity and original work unit, not attempts or titles.
+  Reuse it on every job, retry and reopen. Do not rotate the ledger HMAC key.
+* `touch --case-key KEY --event FILE` consumes a signed event with a stable
+  32–64 hex `eventId`, `actor: "owner"`, `kind`, `reasonCode`, `startedAt` and
+  `endedAt`. Durations are `brief`, `approval`, `status`, `rescue`, `review` or
+  `measurement`. Record outside intervention too; routine approval is not rescue.
+  For point events set the two times equal: `reopen`, `attest`, `attest-zero`,
+  `cost` (add nonnegative integer `costMicros`), or `safety` (reason `authority`,
+  `replay`, `wrong-target`, `data-leak` or `cost-cap`). Confirm minutes at end of
+  shift after all activity. Unattested minutes and unrecorded cost are unknown, not zero.
+  Time is the union of active intervals split across simultaneous requests. Coordination
+  excludes measurement; owner minutes include it. Waiting time is not labor.
+* `digest [--as-of ISO]` lists decisions, deadlines, ownership, next checks, learning and
+  the weekly opportunity, including requests with no job. Use a timezone such as
+  `+07:00`. `schedule --export FILE` groups filtered rows `automationId,scheduledFor,
+  runId,status,receiptDigest?,reasonCode?` by occurrence. `queued` then `ok` without a
+  downstream receipt is unknown. `missing-sub2` indicates an attribution gap.
+
+### Running and stopping a shift
+
+After intake, wait for Main to observe the registered Leader and any fallback in the
+same project. Main writes that view to `leader/autonomy/main.json` under the data root
+about once a minute; the first sample after the first intake can take five minutes. It
+expects `ANTIFAN_CONFIG_DIR` to be the data root's `config`. `shift --spec FILE`
+requires a signed payload with `shiftId`, `projectId`, `caseKeys`, `owner`, `fallback`
+(or null), `dueAt`, `expiresAt`, `ownerDecisionRef`,
+`maxExtraCostVnd: 0`, `maxRounds: 2`, `actions` and `targets`. Each actor is
+`{terminal,ompSessionId,projectId}`. Each target is the complete `describe` result
+plus `caseKey`, `scopeDigest` and `revision`. Use at most twelve hours. A verified
+project and current process lineage are required; a terminal ID alone is not authority.
+A case joins at most one shift, and a second work round needs its own declared target.
+If the shift expires before acceptance, park the job; the request returns to the operator.
+
+1. Run the usual `node scripts/leader/leader-job.mjs init` with `--case-key KEY`.
+   For example, add `--kind adhoc --slug comparison` for a technical request.
+   Use `--no-sheet` or a vetted offline snapshot for feedback pilot initialization.
+   Never enroll an in-flight job. `next --shift ID` previews the decision list.
+   `notify --shift ID` publishes deduplicated alerts to the internal inbox. Review
+   `digest` each morning and alert on missing authority or imminent deadlines.
+2. For a runnable pilot job use `leader-job.mjs assess --job DIR --plan FILE` then
+   `leader-job.mjs dispatch --job DIR --plan FILE --assessment HASH --request-id ID`.
+   Use the same request ID only to retrieve the same result. No manual sends,
+   queue, `--force`, model selection, shell commands or extra rounds. Reassess after
+   any change. Parallel work must have independent targets and accepted dependencies.
+3. `hold --shift ID` takes no lock and never waits. It refuses every later pilot command
+   on the shift except `park`; a step already past its final check still completes.
+   Its `draining` list names cases whose lock still exists: reconcile those first.
+   `reconcile --case-key KEY` reads ownership, intent, pending tickets and reports.
+   With ambiguous effects, a partial transfer or a stale lock, keep the hold and
+   reconcile manually: no command clears an `intent` or `uncertain` step. Never erase
+   the lock on a timer or replay based on a missing ACK.
+   `resume --shift ID --decision FILE` requires a fresh signed `ownerDecisionRef`,
+   `approvedAt`, `expiresAt` and `reconciled: true`. It does not replenish limits.
+4. Only the predesignated live fallback may run `claim --case-key KEY --expected-epoch N`
+   after at least 120 seconds of continuous verified absence. Busy or unknown is not absent.
+   Reassess under the new epoch. The fallback can never stage a change. With no eligible
+   fallback the job remains for the operator; inbox delivery is not guaranteed while offline.
+5. Use `leader-job.mjs gate-create --job DIR --title TEXT` and `gate-resolve --job DIR
+   --id ID --decision FILE`. Sign `job`, `epoch`, `id`, `shiftId`, `approvedAt`,
+   `expiresAt`, exactly one of `approve` or `reject` set to true, and `ownerQuote`.
+   Rejection is not approval. A gate cannot expand the signed operation.
+
+### Acceptance, learning and trial decision
+
+After handover, independently measure the output. `leader-job.mjs record --job DIR
+--kind CHECK --status PASS|WARN|FAIL --proof ABSOLUTE_FILE` takes a fresh JSON proof:
+`caseKey,job,round,epoch,checkId,revision,targetDigest,actor,result,measuredAt,measurement`.
+Use the verifying Leader terminal as actor, and optionally set `expiresAt`. Observe jobs
+still require their ordinary `--evidence` checks. Local technical proofs must give
+`productPath` relative to the round's working directory, `actualDigest` and `expectedDigest`.
+A local round proves only the check whose `targetDigest` matches its receipt; split a
+request with several targets into one job per target under the same `caseKey`, then
+measure every check after the last handover. Supervised technical tests can give
+`passed` and `failed` counts instead. Storefront
+proofs require certified QA `summary` including the matrix; dashboard probes must
+identify `id,host,shop,found,commentsSource,commentCount`. A sheet check needs the
+existing `verify-sheet` readback and matching deltas; never run it unattended.
+
+`verdict --case-key KEY` is internal acceptance only. Preserve warnings through close,
+remeasure after repair, and use `reopen` for a regression. `leader-job.mjs close --job DIR`
+does not imply release. Only delivered, approved, scoped guidance with acknowledged
+injection is eligible for learning. Application needs a separate proof `application`
+with `claimId,step` and optional Core `receiptId`. Weekly retrieval, rendering,
+acknowledgment, application, outcome links and recurrence are distinct counts. Do not
+infer that a retrieved claim fixed a problem.
+
+Sign and freeze `policyId,startedAt,costCapMicros` before recruitment. Run
+`pilot-summary --policy ID --protocol FILE [--as-of ISO]` after 14 days and all
+deadlines plus the 48-hour reopening window. Register ten pairs total in arrival
+order, observe before pilot, within cohort, kind, difficulty and checks. Include
+both cohorts and report them separately. Do not replace failed or pending slots.
+An incident or overspend means **stop**: hold the affected shifts immediately,
+reconcile and contact the owner. Missing measurements mean insufficient evidence.
+Otherwise require at least eight on-time, accepted, unrescued pilot cases without
+reopen, at least 50% lower median owner minutes, and no regression in acceptance,
+timeliness or reopens in either cohort. Eligibility is a recommendation, not a grant.
+Keep data local; present records due for expiry to the owner within 90 days of the
+decision. Do not delete evidence or roll back writers while effects are unresolved.
+
+### Offline opportunity scan
+
+Run `node scripts/leader/opportunity-scan.mjs preview` with an absolute
+`ANTIFAN_DATA_ROOT`; AntiFan terminals and Automation export it, a plain shell must set
+it or the command refuses. Below `leader/autonomy/opportunities/`, the operator controls
+`sources.json` (`schema: "opportunity-sources/1"`, `scopeDigest`, `sources`).
+An `affiliate` entry needs `source,exportDigest,approvedAt,expiresAt,rules`. Each rule
+specifies `axis` (`product` or `content`), `channelKey,formatKey,candidateKey,controlKey,
+currency,oneTimeMinutes,upkeepMinutes,risk`. Scope, entity and attribution keys are
+64-character lowercase hex pseudonyms, not account IDs.
+
+Place filtered bytes at `exports/<scopeDigest>/affiliate-<exportDigest>.json`. Match the
+exact digest. Supply `schema: "opportunity-export/1"`, `scopeDigest,source,generatedAt,
+counterEvidence,currency,clips,orders`. Clips include `entityKey,sourceRef,axis,
+channelKey,formatKey,groupKey,periodStart,periodEnd,publishedAt,windowDays,observedAt,
+confirmedNoOrders,directCost,settled,sub1,sub2`; orders include `checkoutKey,orderKey,
+orderedAt,settledAt,settled,commissionAfterReturns,sub1,sub2`. Use consistent minor
+units and deduct returns only once. Compare net commission less known direct cost
+across at least five independent clips in each comparable group, not views or basket value.
+
+A `service` (F1GENZ) or `internal` (AntiFan) entry uses rules `needCode,members,
+oneTimeMinutes,upkeepMinutes,risk` and an export
+`exports/<scopeDigest>/<source>-<exportDigest>.json` with `signals`: `entityKey,
+sourceRef,observedAt,needCode,metric` (minutes), `unit: "minutes"` and `confidence`.
+Only `observed` (and `external` for service) counts; `qa` and `warranty` rows are
+ignored and `counter` blocks the export. A service proposal needs two independent
+shops and one external signal. Internal rows rank recoverable minutes, never sales.
+
+`scan` records at most one weekly proposal. `digest` shows coverage and gaps; `card`
+shows the owner's private evidence card. `decide` reads operator-controlled
+`decision.json` with `proposalId,decidedAt,decision,reasonCode`, plus `minutesCap` for
+`approved-for-test` or `evidenceDigest,periodStart,periodEnd,minutesUsed` from an
+independent period for `tested`. Approval authorizes planning only. `recipe` describes a
+disabled Monday 08:00 Asia/Ho_Chi_Minh automation; `scheduled` is its fixed action and
+runs only until 09:00, after which the digest reports `schedule-missed` without catch-up.
+Do not enable it, use raw data or contact anyone without separate authorization.
+Disable the schedule to roll back; preserve prior rejections and history.
+
 ## Repair and Final Artifact Verification
 
 - `theme.qa_repair.verify` runs fresh QA with a unique verification attempt. Failed/inconclusive checks keep `awaiting_fix` (workspace must change before retry), bounded at 3 attempts (`STOP_CRITERIA_EXCEEDED`), or terminal `blocked` on `CIRCUIT_BREAKER_TRIPPED`.
