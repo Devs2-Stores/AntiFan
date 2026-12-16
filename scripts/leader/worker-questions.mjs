@@ -9,7 +9,7 @@ import { scanLeaderJobs } from "./job-ready.mjs";
 const QUESTIONS_DIR = "questions";
 const QUESTION_FILE_RE = /^q-(\d+)\.json$/;
 const MAX_BOARD_LINES = 40;
-const COALESCE_MS = 100;
+const COALESCE_MS = 50;
 
 export const EXIT_QUESTION = 10;
 export const QUESTION_ID_RE = /^q-(\d+)$/;
@@ -223,8 +223,8 @@ export function formatQuestionEvent(job, jobDir, pendingQs, cliDir) {
   };
 }
 
-/** Wait for a run-file/job change or a new `<job>/questions/q-<n>.json` file, whichever comes first. */
-export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null, agyOnly = false, reports = null, signal } = {}) {
+/** Wait for a run-file/job/inbox change or a new `<job>/questions/q-<n>.json` file, whichever comes first. */
+export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null, agyOnly = false, reports = null, inboxFile = null, signal } = {}) {
   return new Promise((resolve) => {
     const watchers = [];
     let coalesce = null;
@@ -279,6 +279,13 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
     const qDir = questionsDirOf(jobDir);
     if (fs.existsSync(qDir)) {
       watchDir(qDir, (f) => QUESTION_FILE_RE.test(f));
+    }
+    if (typeof inboxFile === "string" && inboxFile) {
+      const inboxDir = path.dirname(inboxFile);
+      const inboxName = path.basename(inboxFile);
+      if (fs.existsSync(inboxDir)) {
+        watchDir(inboxDir, (f) => f === inboxName);
+      }
     }
   });
 }

@@ -356,6 +356,25 @@ export function publishReportAtomicFromDraft({
   }
 }
 
+function appendWorkerLintFailLog({ jobDir, job, round, errors, now = Date.now() }) {
+  const slug = inferSlug(job, round) || job?.slug || "job";
+  const logPath = progressLogPathFor(jobDir, slug);
+  if (!logPath) return;
+  const errSummary = (Array.isArray(errors) ? errors : [])
+    .map((e) => String(e).replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .slice(0, 5)
+    .join("; ")
+    .slice(0, 400);
+  const iso = new Date(now).toISOString();
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `${iso} r${round?.n ?? "?"} lint-fail ${errSummary || "lint-report failed"}\n`, "utf8");
+  } catch {
+    // progress log is best-effort
+  }
+}
+
 /**
  * Validate a worker's report with the same `lint-report` rules and emit a `worker_done` wake event
  * into the Leader's `<leaderDir>/inbox.jsonl`.
@@ -417,6 +436,7 @@ export function emitWorkerDone({
       renameFn,
     });
     if (!pub.ok) {
+      if (pub.code === "CHECK_FAILED") appendWorkerLintFailLog({ jobDir, job, round, errors: pub.errors ?? [pub.message], now });
       return pub;
     }
     lint = { ok: true, status: pub.status, warnings: pub.warnings ?? [] };
@@ -427,6 +447,7 @@ export function emitWorkerDone({
     }
     lint = lintReportFn(resolvedReport, { kind: round.kind, job, jobDir });
     if (!lint.ok) {
+      appendWorkerLintFailLog({ jobDir, job, round, errors: lint.errors, now });
       return {
         ok: false,
         code: "CHECK_FAILED",
@@ -659,12 +680,38 @@ export function checkInlineReportEligibility({ job, round, outcome }) {
 }
 
 /** Validate explicit inline report arguments (never synthesizes missing values). */
-export function validateInlineReportArgs({ noFiles, summary, evidence, notChecked }) {
-  if (noFiles !== true) {
+export function validateInlineReportArgs({ noFiles, files, summary, evidence, notChecked }) {
+  const rawFilesList = Array.isArray(files) ? files : files === undefined ? [] : [files];
+  const hasFilesFlag = rawFilesList.length > 0;
+  if (noFiles === true && hasFilesFlag) {
     return {
       ok: false,
       code: "USAGE",
-      message: "inline worker done shortcut requires --no-files (only for read-only work that edited no files)",
+      message: "cannot combine --no-files with --files (use --no-files for read-only work, or --files '<path>' for edited files)",
+    };
+  }
+  const cleanFiles = [];
+  if (hasFilesFlag) {
+    const seen = new Set();
+    for (let i = 0; i < rawFilesList.length; i++) {
+      const raw = typeof rawFilesList[i] === "string" ? rawFilesList[i] : "";
+      const parts = raw.split(",").map((s) => s.trim());
+      if (parts.length === 0 || parts.some((p) => !p)) {
+        return { ok: false, code: "USAGE", message: `--files[${i}] must be a non-empty path (or comma-separated paths)` };
+      }
+      for (const p of parts) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          cleanFiles.push(p);
+        }
+      }
+    }
+  }
+  if (noFiles !== true && cleanFiles.length === 0) {
+    return {
+      ok: false,
+      code: "USAGE",
+      message: "inline worker done shortcut requires --no-files (for read-only work) or --files '<path>' (for edited files)",
     };
   }
   const summaryList = Array.isArray(summary) ? summary : summary === undefined ? [] : [summary];
@@ -707,14 +754,15 @@ export function validateInlineReportArgs({ noFiles, summary, evidence, notChecke
 
   return {
     ok: true,
+    files: cleanFiles,
     summary: cleanSummary,
     evidence: cleanEvidence,
     notChecked: cleanNotChecked,
   };
 }
 
-/** Build a compact leader-report/1 markdown envelope for a read-only adhoc DONE round (files: []). */
-export function buildInlineAdhocReport({ job, round, summary, evidence, notChecked }) {
+/** Build a compact leader-report/1 markdown envelope for an eligible adhoc DONE round. */
+export function buildInlineAdhocReport({ job, round, files = [], summary, evidence, notChecked }) {
   const payload = {
     schema: "leader-report/1",
     status: "DONE",
@@ -722,7 +770,7 @@ export function buildInlineAdhocReport({ job, round, summary, evidence, notCheck
     ...(typeof job.slug === "string" && job.slug ? { key: job.slug } : {}),
     round: round.n,
     summary,
-    files: [],
+    files: Array.isArray(files) ? files : [],
     evidence,
     notChecked,
   };
@@ -887,6 +935,7 @@ export function emitInlineWorkerDone({
   const reportText = buildInlineAdhocReport({
     job,
     round,
+    files: parsedArgs.files,
     summary: parsedArgs.summary,
     evidence: parsedArgs.evidence,
     notChecked: parsedArgs.notChecked,
@@ -910,6 +959,7 @@ export function emitInlineWorkerDone({
     },
   });
   if (!pub.ok) {
+    if (pub.code === "CHECK_FAILED") appendWorkerLintFailLog({ jobDir, job, round, errors: pub.errors ?? [pub.message], now });
     return { ...pub, report: fwd(expectedReport) };
   }
 

@@ -6,6 +6,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - Tên tool MCP của AntiFan không bao giờ có hậu tố `_ide`. `TARGET_MISMATCH` nêu tab sống trong lỗi -> dùng đúng id đó; `TARGET_STALE` -> gọi `anti.browser.tabs.list` rồi `anti.browser.rebind_target` trước khi thử lại.
 - Mỗi lệnh CLI ghi / `hrv` chạy một dòng riêng (không `&&`, `;`, `|`, `>`), `cwd` phải tồn tại. Typecheck AntiFan bằng `node scripts/tsc-gate.mjs -p ./ --noEmit` (không chạy `npx tsc` trần).
 - Cấm đặt `schedule` timer dài để ngủ chờ command: dùng `NotificationTimeoutSeconds` / reactive wakeup. Gộp các lệnh read-only/verify ngắn (trừ `hrv`) vào 1 `run_command` với `WaitMsBeforeAsync: 10000`. QA Haravan nhanh dùng `_abv=0`, desktop `1152x648` và `multiBreakpoint` chuẩn.
+- **Cấm quét đệ quy `C:\Users\Admin\.gemini` hoặc `C:\Users\Admin\.omp`** (`Get-ChildItem -Recurse` quét hàng vạn file phiên/blob gây treo nền >2 phút): đọc skill `X` trực tiếp tại `C:\Users\Admin\.gemini\config\skills\X\SKILL.md`, `C:\Users\Admin\.omp\agent\skills\X\SKILL.md` hoặc `C:\Users\Admin\.omp\agent\managed-skills\X\SKILL.md`.
 
 # Việc (tiêu đề): {{TITLE}}
 

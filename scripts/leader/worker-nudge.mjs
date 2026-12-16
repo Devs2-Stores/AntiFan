@@ -36,5 +36,6 @@ export function nudgeEnter(terminal, env = process.env, deps = {}) {
 }
 
 export function nudgeText(terminal, text, env = process.env, deps = {}) {
-  return writeToWorker(terminal, { input: `${text}\r` }, env, deps);
+  const normalized = String(text ?? "").replace(/[\r\n]+$/g, "");
+  return writeToWorker(terminal, { input: `${normalized}\r` }, env, deps);
 }

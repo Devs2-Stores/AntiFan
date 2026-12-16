@@ -12,7 +12,7 @@ export const DEP_DONE_STATES = new Set(["verified", "user-approved", "closed"]);
 
 const DEFAULT_CLI_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "leader-job.mjs");
 const MAX_BOARD_LINES = 40;
-const COALESCE_MS = 80;
+const COALESCE_MS = 50;
 const MAX_WATCHERS = 64;
 
 const fwd = (p) => String(p).replace(/\\/g, "/");
@@ -149,10 +149,75 @@ export function scanLeaderJobs({ jobsRoot, leader = null } = {}) {
 const byCreatedAndName = (a, b) =>
   (a.createdAt ?? 0) - (b.createdAt ?? 0) || (a.job < b.job ? -1 : a.job > b.job ? 1 : 0);
 
-/** Partition open jobs into `ready` (all deps done or no deps) and `blocked` (pending deps). */
-export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
+const ACTIVE_QUEUE_STATUSES = new Set(["queued", "spawning"]);
+
+function indexActiveQueueTickets(queuedTickets, { leader = null } = {}) {
+  const byDir = new Map();
+  const byJob = new Map();
+  if (!Array.isArray(queuedTickets)) return { byDir, byJob };
+  for (const t of queuedTickets) {
+    if (!t || typeof t !== "object") continue;
+    const status = typeof t.status === "string" ? t.status : "queued";
+    if (!ACTIVE_QUEUE_STATUSES.has(status)) continue;
+    if (leader && t.leaderId !== leader) continue;
+    const norm = normDir(t.jobDir);
+    if (norm) {
+      const key = dirKey(norm);
+      if (!byDir.has(key)) byDir.set(key, t);
+      continue;
+    }
+    const jName = typeof t.jobName === "string" && t.jobName ? t.jobName : typeof t.job === "string" && t.job ? t.job : null;
+    if (jName && !byJob.has(jName)) byJob.set(jName, t);
+  }
+  return { byDir, byJob };
+}
+
+function matchQueuedTicket(index, dir, jobName) {
+  if (!index) return null;
+  const norm = normDir(dir);
+  if (norm) {
+    const hit = index.byDir.get(dirKey(norm));
+    if (hit) return hit;
+  }
+  if (jobName && index.byJob.has(jobName)) return index.byJob.get(jobName);
+  return null;
+}
+
+function summarizeQueuedTicket(t) {
+  return {
+    ticketId: typeof t.ticketId === "string" ? t.ticketId : null,
+    status: typeof t.status === "string" ? t.status : "queued",
+    ...(Number.isInteger(t.position) ? { position: t.position } : {}),
+    ...(typeof t.source === "string" ? { source: t.source } : {}),
+    ...(typeof t.kind === "string" ? { kind: t.kind } : {}),
+    reasons: Array.isArray(t.reasons) ? t.reasons : [],
+    ...(Number.isFinite(t.waitedSec) ? { waitedSec: t.waitedSec } : {}),
+    ...(Number.isFinite(t.expiresAt) ? { expiresAt: t.expiresAt } : {}),
+  };
+}
+
+function formatQueuedBlockingText(t) {
+  const reasons = Array.isArray(t.reasons) && t.reasons.length ? t.reasons.join("; ") : "waiting for host CPU/RAM";
+  const idPart = typeof t.ticketId === "string" && t.ticketId ? ` ${t.ticketId}` : "";
+  if (t.status === "spawning") {
+    return `spawning from FIFO queue (${(t.ticketId || "ticket").trim()}, starting worker): ${reasons}`;
+  }
+  const posPart = Number.isInteger(t.position) ? `#${t.position}` : "queued";
+  return `queued for CPU/RAM (${posPart}${idPart}, not running yet): ${reasons}`;
+}
+
+/** Partition open jobs into `ready` (all deps done or no deps, not queued), `queued` (active FIFO ticket), and `blocked` (pending deps). */
+export function findReadyJobs({
+  jobsRoot,
+  leader = null,
+  cliScript = DEFAULT_CLI_SCRIPT,
+  entries = scanLeaderJobs({ jobsRoot, leader }),
+  queuedTickets = [],
+} = {}) {
   const ready = [];
+  const queued = [];
   const blocked = [];
+  const qIdx = indexActiveQueueTickets(queuedTickets, { leader });
   for (const { dir, job } of entries) {
     const state = typeof job.state === "string" ? job.state : "open";
     if (state !== "open") continue;
@@ -168,6 +233,18 @@ export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI
       createdAt: typeof job.createdAt === "number" ? job.createdAt : null,
       deps: ev.deps,
     };
+    const activeTicket = matchQueuedTicket(qIdx, dir, base.job);
+    if (activeTicket) {
+      queued.push({
+        ...base,
+        hasDeps: ev.hasDeps,
+        unblocked: false,
+        queueStatus: typeof activeTicket.status === "string" ? activeTicket.status : "queued",
+        queuedTicket: summarizeQueuedTicket(activeTicket),
+        note: formatQueuedBlockingText(activeTicket),
+      });
+      continue;
+    }
     if (ev.allDone) {
       ready.push({
         ...base,
@@ -183,10 +260,12 @@ export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI
     }
   }
   ready.sort((a, b) => Number(b.unblocked) - Number(a.unblocked) || byCreatedAndName(a, b));
+  queued.sort((a, b) => (a.queuedTicket?.position ?? 999999) - (b.queuedTicket?.position ?? 999999) || byCreatedAndName(a, b));
   blocked.sort(byCreatedAndName);
   return {
     ready,
     unblocked: ready.filter((r) => r.unblocked),
+    queued,
     blocked,
   };
 }
@@ -196,9 +275,10 @@ function enrichedRankOf(row) {
   if (row.reportStatus === "NEEDS_INPUT" || row.state === "worker_dead" || /FINISHED round \d+/.test(row.blocking ?? "")) return 1;
   if (row.state === "verified" || row.state === "user-approved") return 2;
   if (row.depGroup === "ready") return 3;
-  if (row.depGroup !== "blocked-by-deps" && row.stale) return 4;
-  if (row.depGroup !== "blocked-by-deps") return 5;
-  return row.stale ? 6 : 7;
+  if (row.depGroup !== "blocked-by-deps" && row.depGroup !== "queued" && row.stale) return 4;
+  if (row.depGroup === "queued") return 5;
+  if (row.depGroup !== "blocked-by-deps") return 6;
+  return row.stale ? 7 : 8;
 }
 
 function formatBoardRow(r) {
@@ -213,21 +293,46 @@ function formatBoardRow(r) {
 }
 
 /**
- * Enrich `buildBoard` output with `'ready'` (open jobs whose deps are all done) and
- * `'blocked-by-deps'` groups. Preserves `rows`, `needsMe`, and `text` verbatim when no job has deps.
+ * Enrich `buildBoard` output with `'ready'` (open jobs whose deps are all done), `'queued'`
+ * (open jobs with an active FIFO spawn-queue ticket waiting for CPU/RAM), and `'blocked-by-deps'`
+ * groups. Preserves `rows`, `needsMe`, and `text` verbatim when no job has deps or queued tickets.
  */
-export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
+export function enrichNeedsMeBoard(
+  board,
+  {
+    jobsRoot,
+    leader = null,
+    cliScript = DEFAULT_CLI_SCRIPT,
+    entries = scanLeaderJobs({ jobsRoot, leader }),
+    queuedTickets = [],
+  } = {},
+) {
   const byName = new Map();
   for (const { dir, job } of entries) {
     byName.set(job.job ?? path.basename(dir), { dir, job });
   }
+  const qIdx = indexActiveQueueTickets(queuedTickets, { leader });
 
   let hasDepGroup = false;
+  let hasQueuedGroup = false;
   const rows = (board?.rows ?? []).map((row) => {
     if (row.state !== "open") return { ...row };
     const hit = byName.get(row.job);
     if (!hit) return { ...row };
     const ev = evaluateJobDeps(hit.dir, hit.job, { jobsRoot });
+    const activeTicket = matchQueuedTicket(qIdx, hit.dir, row.job);
+    if (activeTicket) {
+      hasQueuedGroup = true;
+      const dc = ev.hasDeps ? depChain(hit.dir) : { chains: [] };
+      return {
+        ...row,
+        depGroup: "queued",
+        ...(ev.hasDeps ? { deps: ev.deps } : {}),
+        ...(dc.chains.length ? { depChain: dc.chains } : {}),
+        queuedTicket: summarizeQueuedTicket(activeTicket),
+        blocking: formatQueuedBlockingText(activeTicket),
+      };
+    }
     if (ev.unblocked) {
       hasDepGroup = true;
       const dc = depChain(hit.dir);
@@ -258,7 +363,7 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
     return { ...row };
   });
 
-  if (!hasDepGroup) {
+  if (!hasDepGroup && !hasQueuedGroup) {
     return {
       ...board,
       groups: { ready: [], "blocked-by-deps": [] },
@@ -267,8 +372,10 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
 
   rows.sort((a, b) => enrichedRankOf(a) - enrichedRankOf(b) || b.ageHours - a.ageHours || (a.job < b.job ? -1 : a.job > b.job ? 1 : 0));
   const needsMe = rows.filter((r) => r.needsMe).map((r) => r.job);
+  const queuedGroup = rows.filter((r) => r.depGroup === "queued").map((r) => r.job);
   const groups = {
     ready: rows.filter((r) => r.depGroup === "ready").map((r) => r.job),
+    ...(queuedGroup.length ? { queued: queuedGroup } : {}),
     "blocked-by-deps": rows.filter((r) => r.depGroup === "blocked-by-deps").map((r) => r.job),
   };
 
@@ -278,11 +385,16 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
   } else {
     const bodyLines = [];
     let addedReadyHeader = false;
+    let addedQueuedHeader = false;
     let addedBlockedHeader = false;
     for (const r of rows) {
       if (r.depGroup === "ready" && !addedReadyHeader) {
         bodyLines.push(`--- ready (${groups.ready.length}) ---`);
         addedReadyHeader = true;
+      }
+      if (r.depGroup === "queued" && !addedQueuedHeader) {
+        bodyLines.push(`--- queued (${groups.queued.length}) ---`);
+        addedQueuedHeader = true;
       }
       if (r.depGroup === "blocked-by-deps" && !addedBlockedHeader) {
         bodyLines.push(`--- blocked-by-deps (${groups["blocked-by-deps"].length}) ---`);
@@ -331,7 +443,7 @@ export function buildUnblockedEvent(unblocked, { stillWatching = 0 } = {}) {
   };
 }
 
-function collectWatchDirs(jobsRoot, blockedJobs, queueDir) {
+function collectWatchDirs(jobsRoot, blockedJobs, queueDir, inboxFile = null, extraDirs = []) {
   const dirs = [];
   const seen = new Set();
   const add = (candidate) => {
@@ -350,6 +462,13 @@ function collectWatchDirs(jobsRoot, blockedJobs, queueDir) {
   };
   add(jobsRoot);
   add(queueDir);
+  if (typeof inboxFile === "string" && inboxFile) {
+    const inboxDir = path.dirname(inboxFile);
+    const prevLen = dirs.length;
+    add(inboxDir);
+    if (dirs.length === prevLen) add(path.dirname(inboxDir));
+  }
+  for (const extra of extraDirs ?? []) add(extra);
   for (const job of blockedJobs) {
     for (const dep of job.pendingDeps ?? []) {
       const prevLen = dirs.length;
@@ -404,7 +523,7 @@ function waitWatchCycle(watchDirs, pollMs, signal) {
   });
 }
 
-/** Wake the shared wait-any scan. The caller checks dispatch, dependencies and queue together. */
-export function waitForJobChange({ jobsRoot, blocked, queueDir, pollMs, signal }) {
-  return waitWatchCycle(collectWatchDirs(jobsRoot, blocked, queueDir), pollMs, signal);
+/** Wake the shared wait-any scan. The caller checks dispatch, dependencies, leader inbox, and queue together. */
+export function waitForJobChange({ jobsRoot, blocked, queueDir, inboxFile = null, extraDirs = [], pollMs, signal }) {
+  return waitWatchCycle(collectWatchDirs(jobsRoot, blocked, queueDir, inboxFile, extraDirs), pollMs, signal);
 }

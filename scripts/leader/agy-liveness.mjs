@@ -166,6 +166,7 @@ export function readAgyProgressLog(jobDir, slug, { afterMs = 0 } = {}) {
 export function scanAgyJobDirMtime(jobDir, round, progressLogPath = null) {
   if (!jobDir) return { checked: false, mtimeMs: null, latestFile: null };
   const promptName = typeof round?.promptPath === "string" ? path.basename(round.promptPath) : null;
+  const reportName = typeof round?.reportPath === "string" ? path.basename(round.reportPath) : null;
   const progressName = progressLogPath ? path.basename(progressLogPath) : null;
   let latest = 0;
   let latestFile = null;
@@ -174,8 +175,11 @@ export function scanAgyJobDirMtime(jobDir, round, progressLogPath = null) {
       if (
         name === "job.json" ||
         name.startsWith("job.json.tmp-") ||
+        name === "evidence-cache.json" ||
+        name.startsWith(".evidence-cache.tmp-") ||
         name === "snapshot-before.csv" ||
         name.endsWith(".prompt.md") ||
+        (reportName && name !== reportName && /\.report\.md$/i.test(name)) ||
         /^launch-r\d+\.ps1$/.test(name) ||
         /^omp-mcp-r\d+\.yml$/.test(name) ||
         name === promptName ||
@@ -509,7 +513,9 @@ export function resolveAgyTranscriptPath({
   let sid = typeof sessionId === "string" && ID_RE.test(sessionId) ? sessionId : null;
   if (!sid && terminal) {
     const hook = readAgyActivity(terminal, { runsDir, env });
-    if (typeof hook?.conversationId === "string" && ID_RE.test(hook.conversationId)) {
+    const hookAt = parseIsoMs(hook?.lastEventAt);
+    const hookIsFresh = !(afterMs > 0) || hookAt === null || hookAt >= afterMs;
+    if (hookIsFresh && typeof hook?.conversationId === "string" && ID_RE.test(hook.conversationId)) {
       sid = hook.conversationId;
     }
   }
@@ -1030,7 +1036,7 @@ export function inspectAgyLiveness({
   const hintFiles = Array.isArray(round?.files) ? round.files : [];
   const worktreeScan = scanWorktreeMtime(wtDirs, { ...worktreeOpts, hintFiles });
 
-  const sessionId = round?.resumedFrom?.session ?? hookConvId ?? null;
+  const sessionId = round?.resumedFrom?.session ?? (hookFresh ? hookConvId : null) ?? null;
   const transcript = probeAgyTranscript({
     agyDataDir,
     promptPath: round?.promptPath ?? null,

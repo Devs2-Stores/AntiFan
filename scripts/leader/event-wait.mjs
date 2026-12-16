@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 
 export const FALLBACK_TICK_MS = 2_000;
-const COALESCE_MS = 100;
+const COALESCE_MS = 50;
 
 export function nextRunChange(dir, { fallbackMs = FALLBACK_TICK_MS, names = null } = {}) {
   return new Promise((resolve) => {

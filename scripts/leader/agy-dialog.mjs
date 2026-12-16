@@ -321,6 +321,12 @@ export function readSnapshotFromDir(dir, terminal) {
         cwd: typeof raw.cwd === "string" ? raw.cwd : null,
         buffer: typeof raw.buffer === "string" ? raw.buffer : "",
         lastSeq: typeof raw.lastSeq === "number" ? raw.lastSeq : null,
+        ...(typeof raw.sessionGeneration === "number" ? { sessionGeneration: raw.sessionGeneration } : {}),
+        ...(typeof raw.state === "string" ? { state: raw.state } : {}),
+        ...(typeof raw.present === "boolean" ? { present: raw.present } : {}),
+        ...(typeof raw.shellPid === "number" ? { shellPid: raw.shellPid } : {}),
+        ...(raw.run && typeof raw.run === "object" ? { run: raw.run } : {}),
+        ...(typeof raw.agyAlive === "boolean" ? { agyAlive: raw.agyAlive } : {}),
       };
     }
   } catch {}
@@ -623,13 +629,23 @@ export async function readPaneSnapshotDetailed(terminal, env = process.env, deps
         remainingMs(),
       );
       let cwd = null;
+      let sessionGeneration = null;
+      let state = null;
+      let shellPid = null;
+      let run = null;
+      let present;
       if (remainingMs() > 300) {
         try {
           const rows = extractTerminalRows(await mcp.call("terminal.list", { includeBuffer: false }, Math.min(3_000, remainingMs())));
           const hit = rows.find((r) => (r?.id ?? r?.sessionId) === terminal);
+          present = Boolean(hit);
           if (typeof hit?.cwd === "string") cwd = hit.cwd;
+          if (typeof hit?.sessionGeneration === "number") sessionGeneration = hit.sessionGeneration;
+          if (typeof hit?.state === "string") state = hit.state;
+          if (typeof hit?.shellPid === "number") shellPid = hit.shellPid;
+          if (hit?.run && typeof hit.run === "object") run = hit.run;
         } catch {
-          // cwd is optional metadata; outputTail already succeeded
+          // cwd/generation are optional metadata; outputTail already succeeded
         }
       }
       return {
@@ -638,6 +654,11 @@ export async function readPaneSnapshotDetailed(terminal, env = process.env, deps
           cwd,
           buffer: typeof tail?.outputTail === "string" ? tail.outputTail : "",
           lastSeq: typeof tail?.lastSeq === "number" ? tail.lastSeq : null,
+          ...(sessionGeneration !== null ? { sessionGeneration } : {}),
+          ...(state !== null ? { state } : {}),
+          ...(shellPid !== null ? { shellPid } : {}),
+          ...(run !== null ? { run } : {}),
+          ...(typeof present === "boolean" ? { present } : {}),
         },
         error: null,
       };

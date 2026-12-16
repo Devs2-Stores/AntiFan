@@ -7,6 +7,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - `TARGET_MISMATCH` nêu tab sống trong lỗi -> dùng đúng id đó. `TARGET_STALE` (tab đã chết) -> KHÔNG retry y nguyên; gọi `anti.browser.tabs.list` rồi `anti.browser.rebind_target` (`tabId:'auto'` nếu có `autoBindCandidate`) rồi mới gọi lại; không gán cứng `T=<tabId>` dùng lâu dài.
 - Lệnh CLI ghi / `hrv` chạy một dòng đơn (không `&&`, `;`, `|`, `>`), `cwd` phải tồn tại. Typecheck AntiFan bằng `node scripts/tsc-gate.mjs -p ./ --noEmit` (cổng 2 slot, không chạy `npx tsc` trần).
 - Cấm `schedule` timer dài để ngủ chờ command: dùng `NotificationTimeoutSeconds` / reactive wakeup (`TimerCondition: "any"` nếu bắt buộc). Gộp các lệnh read-only/verify ngắn (trừ `hrv`) vào 1 `run_command` với `WaitMsBeforeAsync: 10000`. QA storefront nhanh dùng `_abv=0`, desktop `1152x648` và `multiBreakpoint` chuẩn.
+- **Cấm quét đệ quy `C:\Users\Admin\.gemini` hoặc `C:\Users\Admin\.omp`** (`Get-ChildItem -Recurse` quét hàng vạn file phiên/blob gây treo nền >2 phút): đọc skill `X` trực tiếp tại `C:\Users\Admin\.gemini\config\skills\X\SKILL.md`, `C:\Users\Admin\.omp\agent\skills\X\SKILL.md` hoặc `C:\Users\Admin\.omp\agent\managed-skills\X\SKILL.md`.
 
 # GUARD (bắt buộc, kiểm TRƯỚC mọi thao tác ghi/comment/quickUpdate)
 - Định danh issue bằng `id` ổn định, KHÔNG bằng số dòng: `const x=originalFeedback.find(r=>String(r.id)==='{{ISSUE_ID}}')`; chỉ tiếp tục khi `x` tồn tại, `x.host==='{{HOST}}'` và `x.shop==='{{SHOP}}'`. Lấy `x.rowNumber` từ chính danh sách vừa tải; sau mỗi thay đổi tải lại và đọc Stage theo `id`.
