@@ -35,6 +35,8 @@ import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRoun
 import { planSendRoute } from "./send-route.mjs";
 import { checkLoadAdmission } from "./load-gate.mjs";
 import { WorktreeError, createJobWorktree, removeJobWorktree, worktreeDirtyEntries } from "./job-worktree.mjs";
+import { attachProof, bindCase, caseVerdict, checkBinding, isPilot, pilotCommand, publishPilot } from "./autonomy-run.mjs";
+import { acknowledgeGuidance, prepareGuidance } from "./autonomy-learning.mjs";
 
 const _leaderRequire = createRequire(import.meta.url);
 const {
@@ -295,6 +297,13 @@ Commands
        carries subject {kind adhoc, title} and the prompt skeleton has no GUARD block. Its report needs no guard object; it
        reaches "verified" only after you record a PASS (record --kind adhoc: you checked the stated outcome yourself).
        verify-sheet is refused and close needs no close round (state verified or user-approved).
+  init ... --case-key KEY
+       Bind the NEW job to an autonomy case (adhoc or feedback). Only init accepts --case-key: no other command,
+       quick-dispatch included, binds or upgrades a job. An observe case keeps the normal commands (record then needs
+       --proof FILE). A pilot job never gets a worker pane: it accepts assess --job DIR --plan FILE, dispatch --job DIR
+       --plan FILE --assessment HEX [--request-id ID], record --job DIR --kind K --status S --proof FILE, gate-create,
+       gate-resolve --job DIR --id g-<n> --decision FILE, park --job DIR and close --job DIR, plus the reads status, next,
+       read and request-show. A pilot feedback init needs --no-sheet or --snapshot-file (no live sheet fetch).
   init --slug S --issue-id ID --shop SHOP (--sheet SHEETID [--gid GID] | --no-sheet) [--leader TERMINAL]
        [--cols-work H --cols-owner H --cols-note H --cols-done H] [--keys "a|b"]
        [--profile haravan|sheet-only] [--snapshot-file CSV] [--after <jobDir>]...
@@ -563,6 +572,7 @@ Commands
        Diff the live sheet against snapshot-before.csv, keyed by task text, against the report's claims.
   record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note T]...
          [--evidence FILE]... [--override-reason "<why>"] [--request-id ID]
+         [--proof FILE]   job bound by init --case-key: required, the JSON measurement attached as the case proof
        Store the Leader's own measurement; state=verified once all required kinds pass. Leader-QA model (user, 23/11/2026:
        "Worker chỉ sửa và bàn giao, Leader mới là người review/QA lại"): a feedback job's DONE work/followup report must carry
        handover {checks, backup, risks}; the worker's smoke numbers never verify, so the job reaches verified only after YOU
@@ -1047,9 +1057,68 @@ function loadJob(flags) {
   return { dir, job };
 }
 
+/** A pilot job (binding not observe, or a .pilot marker) is written only by autonomy-run.mjs under its case lock. */
+function pilotLike(dir, job) {
+  return (Boolean(job) && Object.hasOwn(job, "autonomy") && job.autonomy?.mode !== "observe") || Boolean(fs.lstatSync(path.join(dir, ".pilot"), { throwIfNoEntry: false }));
+}
+
 function saveJob(dir, job) {
+  if (pilotLike(dir, job)) throw new CliError(EXIT.REFUSED, `job ${fwd(dir)} is a pilot job: only the pilot commands may change it`);
   job.updatedAt = Date.now();
   writeJsonAtomic(path.join(dir, "job.json"), job);
+}
+
+/** Refuses a pilot job (or one with a malformed binding or marker) before a legacy command has any effect. */
+function refusePilot(dir, job, what) {
+  if (pilotLike(dir, job)) {
+    throw new CliError(EXIT.REFUSED, `${what} is not available for pilot job ${job?.job ?? fwd(dir)}: use assess/dispatch --plan, record --proof, gate-create, gate-resolve, park or close`);
+  }
+}
+
+/** Autonomy refusals are state refusals (case, Leader, shift or marker), never usage errors. */
+function autonomyCall(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof CliError) throw e;
+    throw new CliError(EXIT.REFUSED, `autonomy: ${e?.message ?? e}`);
+  }
+}
+
+/** init --case-key: the case binding, or null without one. Runs before the job folder or any network request exists. */
+function bindAutonomy(flags, subject) {
+  return autonomyCall(() => bindCase(flags, subject));
+}
+
+/** Summary lines of a bound job's prompt skeleton; empty for every other job, so legacy prompts stay byte-identical. */
+function autonomyPromptLines(a) {
+  if (!a) return "";
+  return [
+    "# Theo dõi tự động",
+    `- Job gắn với case ${a.caseKey} (chế độ ${a.mode}, epoch ${a.epoch}, dự án ${a.projectId}).`,
+    `- Phạm vi đã duyệt ${a.scopeDigest}: chỉ làm đúng phạm vi đó; kết quả chỉ được tính khi Leader ghi bằng chứng đo được.`,
+    "",
+    "",
+  ].join("\n");
+}
+
+/** A pilot job is published by autonomy-run (marker, files, job.json under the case lock); any other job is saved as before. */
+function initPublish(dir, job, writeFiles) {
+  if (job.autonomy?.mode !== "pilot") {
+    writeFiles();
+    saveJob(dir, job);
+    return;
+  }
+  autonomyCall(() => publishPilot(dir, job, writeFiles));
+}
+
+/** The case verdict handed to learning at a tracked close; null when it cannot be read (learning never blocks a close). */
+function closeVerdict(job) {
+  try {
+    return caseVerdict(job.autonomy.caseKey);
+  } catch {
+    return null;
+  }
 }
 
 function beginRequest(cmd, job, dir, flags) {
@@ -1404,6 +1473,7 @@ function cmdInitAdhoc(flags, slug, internalOpts = {}) {
   const wrong = ADHOC_REFUSED_FLAGS.filter((f) => flags.has(f));
   if (wrong.length) throw new CliError(EXIT.USAGE, `--kind adhoc has no issue, shop or sheet: remove ${wrong.map((f) => `--${f}`).join(", ")}`);
   const { leaderTerminal, leaderMismatch } = initLeader(flags);
+  const autonomy = bindAutonomy(flags, { source: "adhoc", leaderTerminal });
   const title = (one(flags, "title") ?? "").replace(/\s+/g, " ").trim() || slug;
   const depRes = resolveInitialDeps(many(flags, "after"), jobsRoot());
   if (!depRes.ok) throw new CliError(EXIT.USAGE, depRes.error);
@@ -1422,12 +1492,13 @@ function cmdInitAdhoc(flags, slug, internalOpts = {}) {
     profile: "adhoc",
     state: "open",
     ...(deps.length ? { deps } : {}),
+    ...(autonomy ? { autonomy } : {}),
     rounds: [],
   };
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
-  fs.writeFileSync(promptPath, `${render(withAskLeader(readTemplate("worker-header-adhoc.md")), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`);
-  saveJob(dir, job);
+  const skeleton = `${render(withAskLeader(readTemplate("worker-header-adhoc.md")), jobVars(job, 1, reportPath, "work", dir))}\n${autonomyPromptLines(autonomy)}# Việc\n{{TASK}}\n`;
+  initPublish(dir, job, () => fs.writeFileSync(promptPath, skeleton));
   const out = { cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, ...(deps.length ? { deps } : {}), promptPath, nextReportPath: reportPath, ...(leaderMismatch ? { leaderMismatch } : {}), note: "replace the {{TASK}} line in the prompt, then run dispatch" };
   if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(out);
   if (!internalOpts.suppressEmit) emit(out);
@@ -1449,6 +1520,7 @@ async function cmdInit(flags, internalOpts = {}) {
   const sheetId = noSheet ? "" : req(flags, "sheet");
   const gid = noSheet || one(flags, "gid") === undefined || one(flags, "gid") === "" ? null : String(one(flags, "gid"));
   const { leaderTerminal, leaderMismatch } = initLeader(flags);
+  const autonomy = bindAutonomy(flags, { source: "feedback", host: HOST, shop, issueId: String(issueId), leaderTerminal });
   const profile = one(flags, "profile") || "haravan";
   if (!["haravan", "sheet-only"].includes(profile)) throw new CliError(EXIT.USAGE, "--profile must be haravan or sheet-only");
   const depRes = resolveInitialDeps(many(flags, "after"), jobsRoot());
@@ -1476,7 +1548,6 @@ async function cmdInit(flags, internalOpts = {}) {
 
   const { name, dir } = allocJobDir(slug);
   const folders = shopFolders(shop);
-  fs.writeFileSync(path.join(dir, "snapshot-before.csv"), csv);
 
   const leaderRun = readRun(runsDirOf(flags), leaderTerminal);
   const keys = one(flags, "keys");
@@ -1502,15 +1573,18 @@ async function cmdInit(flags, internalOpts = {}) {
     leaderQa: 1,
     shipGates: 1,
     state: "open",
+    ...(autonomy ? { autonomy } : {}),
     rounds: [],
   };
   if (folders.length) job.shopFolders = folders;
   if (deps.length) job.deps = deps;
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
-  const skeleton = `${render(withAskLeader(applyProfile(readTemplate("worker-header.md"), profile, !noSheet)), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`;
-  fs.writeFileSync(promptPath, skeleton);
-  saveJob(dir, job);
+  const skeleton = `${render(withAskLeader(applyProfile(readTemplate("worker-header.md"), profile, !noSheet)), jobVars(job, 1, reportPath, "work", dir))}\n${autonomyPromptLines(autonomy)}# Việc\n{{TASK}}\n`;
+  initPublish(dir, job, () => {
+    fs.writeFileSync(path.join(dir, "snapshot-before.csv"), csv);
+    fs.writeFileSync(promptPath, skeleton);
+  });
   const out = {
     cmd: "init",
     ok: true,
@@ -1976,6 +2050,24 @@ function buildFlagsFromQueuedPayload(payload, baseFlags) {
   return sub;
 }
 
+/**
+ * A queued ticket names its job twice (ticket.jobDir/jobName and payload.jobDir). Before any pane is created both must
+ * name one readable job on disk, and that job must not be a pilot (binding or marker): a pilot never gets a worker.
+ */
+function queuedLegacyJob(ticket, payload) {
+  const named = typeof payload.jobDir === "string" && payload.jobDir ? path.resolve(payload.jobDir) : null;
+  if (!named || typeof ticket.jobDir !== "string" || path.resolve(ticket.jobDir) !== named) {
+    throw new Error("queued dispatch: the ticket and its payload do not name the same job");
+  }
+  if (!fs.existsSync(path.join(named, "job.json"))) throw new Error(`queued dispatch: no job.json in ${fwd(named)}`);
+  const job = readJobJson(named);
+  if (!job || typeof job !== "object" || job.schema !== JOB_SCHEMA || (ticket.jobName != null && ticket.jobName !== job.job)) {
+    throw new Error("queued dispatch: job.json does not match the ticket");
+  }
+  if (pilotLike(named, job)) throw new Error("queued dispatch: a pilot job never runs through a worker pane");
+  return { dir: named, job };
+}
+
 export async function drainLeaderDispatchQueue(flags, { silent = false, createWorker = null, dispatchOpts = {} } = {}) {
   const queueDir = spawnQueueDirOf(flags);
   const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
@@ -1996,6 +2088,7 @@ export async function drainLeaderDispatchQueue(flags, { silent = false, createWo
       throw new Error("headless workers were removed; dispatch without --headless");
     }
     const payload = ticket.payload || {};
+    queuedLegacyJob(ticket, payload);
     const subFlags = buildFlagsFromQueuedPayload(payload, flags);
     let createdPane = false;
     if (!payload.worker && payload.autoCreateWorker) {
@@ -2746,8 +2839,12 @@ async function verifyFreshPaneWriteLive(mcp, worker, preWriteSeq, verifyWaitMs =
 
 export async function cmdDispatch(flags, internalOpts = {}) {
   const { dir, job } = loadJob(flags);
+  refusePilot(dir, job, "dispatch");
   const reqCtx = beginRequest("dispatch", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
+  // A tracked (observe) job must still match its case before anything runs; legacy jobs never read the case store.
+  const autonomySpec = job.autonomy ? autonomyCall(() => checkBinding(job)) : null;
+  let guidancePrep = null;
   if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed");
   const n = job.rounds.length + 1;
   const kind = one(flags, "kind") || (n === 1 ? "work" : "followup");
@@ -3651,6 +3748,11 @@ export async function cmdDispatch(flags, internalOpts = {}) {
       }
     }
 
+    if (autonomySpec) {
+      // Approved guidance goes into the prompt file the worker reads; it is acknowledged only after the launch is confirmed.
+      guidancePrep = prepareGuidance(job, { n, kind, worker: { terminal: worker, cli }, autonomyEpoch: job.autonomy.epoch, autonomyRevision: autonomySpec.revision }, rendered, learnOpts());
+      rendered = guidancePrep.prompt;
+    }
     if (generatedTemplate || rendered !== text) fs.writeFileSync(promptPath, rendered);
 
     agyTrust = isAgy && themeCwd ? ensureAgyTrustedWorkspace(themeCwd) : null;
@@ -3876,6 +3978,10 @@ export async function cmdDispatch(flags, internalOpts = {}) {
     round.sent = true;
     round.writtenAt = freshSendResult.writtenAt;
   }
+  if (autonomySpec) {
+    round.autonomyEpoch = job.autonomy.epoch;
+    round.autonomyRevision = autonomySpec.revision;
+  }
   if (allowAgentPaneInfo) round.allowAgentPane = allowAgentPaneInfo;
   if (resumeTarget) round.resumedFrom = resumeTarget.resumedFrom;
   if (kind === "review") round.stateBefore = job.state;
@@ -3929,6 +4035,8 @@ export async function cmdDispatch(flags, internalOpts = {}) {
   const liveThemeWarning = round.liveTheme === true ? `theme ${round.tokenProbe?.themeId ?? job.cwd ?? ""} is LIVE (role main): the worker pushes straight to what customers see now (owner decision 03/11/2026, unchanged), so your QA happens AFTER the push. The report must carry a pre-change backup manifest per pushed file, a smoke after EVERY push and a rollback statement.` : null;
   if (liveThemeWarning) process.stderr.write(`warning: liveTheme: ${liveThemeWarning}\n`);
   job.rounds.push(round);
+  // Unsent, unverified or changed prompts keep the guidance unattributed (acknowledgeGuidance checks sent/writtenAt/promptPath).
+  if (guidancePrep) round.autonomyLearning = acknowledgeGuidance(job, round, guidancePrep.delivery, { ...learnOpts(), verified: freshSendResult?.verified === true });
   if (job.spawnError) delete job.spawnError;
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: round.dispatchedAt, via: "dispatch", round: n, ...cliApproval }];
   job.state = "dispatched";
@@ -4262,6 +4370,7 @@ export function classifyWaitNoOpenRounds(job, activeTickets = []) {
 
 export async function cmdWait(flags, opts = {}) {
   const { dir, job: initialJob } = loadJob(flags);
+  refusePilot(dir, initialJob, "wait");
   const runsDir = runsDirOf(flags);
   const spawnQueueDir = spawnQueueDirOf(flags);
   const normDirKey = normJobDirKey(dir);
@@ -5694,6 +5803,7 @@ function requiredKindsFor(round, json, job) {
  * move the job out of worker_dead. Returns true when it changed the job.
  */
 export function reviveUndelivered(dir, job, runsDir, now = Date.now()) {
+  if (pilotLike(dir, job)) return false;
   let changed = false;
   for (const r of [...job.rounds]) {
     if (!r.deadAt || !r.undelivered || r.settledAt || isSupersededRound(job, r)) continue;
@@ -5747,6 +5857,7 @@ export function reviveUndelivered(dir, job, runsDir, now = Date.now()) {
  * Returns true when it changed the job.
  */
 export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
+  if (pilotLike(dir, job)) return false;
   reviveUndelivered(dir, job, runsDir, now);
   if (job.state !== "dispatched") return false;
   let changed = false;
@@ -6252,6 +6363,12 @@ function cmdPark(flags) {
 
 function cmdRecord(flags) {
   const { dir, job } = loadJob(flags);
+  // A tracked job counts only proof-backed checks: --proof is its measurement file, never a stand-in for --evidence.
+  const proofFile = one(flags, "proof");
+  if (!job.autonomy && proofFile !== undefined) throw new CliError(EXIT.USAGE, "--proof applies only to a job bound by init --case-key: pass the file as --evidence");
+  if (job.autonomy && (typeof proofFile !== "string" || !proofFile.trim())) {
+    throw new CliError(EXIT.USAGE, "record on a job bound to an autonomy case needs --proof FILE (the JSON measurement recorded as the case proof)");
+  }
   const reqCtx = beginRequest("record", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
   reconcileSettled(dir, job, runsDirOf(flags));
@@ -6290,6 +6407,7 @@ function cmdRecord(flags) {
     }
   }
   round.verification[kind] = entry;
+  if (job.autonomy) autonomyCall(() => attachProof(job, round, kind, path.resolve(proofFile)));
   const res = applyVerification(job, round);
   // Warn-only: what the worker did (transcript) vs what its report claims. Never blocks the record.
   let xcheck = null;
@@ -6322,6 +6440,7 @@ function cmdRecord(flags) {
  */
 export async function cmdAnswer(flags, internalOpts = {}) {
   const { dir, job } = loadJob(flags);
+  refusePilot(dir, job, "answer");
   const reqCtx = beginRequest("answer", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
   const rawText = one(flags, "text");
@@ -7387,10 +7506,19 @@ async function cmdClose(flags) {
   // Learning is fail-open: the job is already closed on disk, and nothing below may fail or block the close.
   let lesson;
   try {
-    const r = ingestOutcome(job, learnOpts());
-    lesson = { at: Date.now(), ok: r?.ok === true, caseId: r?.caseId ?? null, candidateId: r?.candidateId ?? null, candidateIds: r?.candidateIds ?? [], error: r?.error ?? null };
+    // A tracked close hands Core the case verdict (null when unreadable): the administrative close is not delivery.
+    const r = ingestOutcome(job, job.autonomy ? { ...learnOpts(), deliveryVerdict: closeVerdict(job) } : learnOpts());
+    lesson = {
+      at: Date.now(),
+      ok: r?.ok === true,
+      caseId: r?.caseId ?? null,
+      candidateId: r?.candidateId ?? null,
+      candidateIds: r?.candidateIds ?? [],
+      ...(job.autonomy ? { packIds: r?.packIds ?? [], claimIds: r?.claimIds ?? [] } : {}),
+      error: r?.error ?? null,
+    };
   } catch (e) {
-    lesson = { at: Date.now(), ok: false, caseId: null, candidateId: null, error: String(e?.message ?? e) };
+    lesson = { at: Date.now(), ok: false, caseId: null, candidateId: null, ...(job.autonomy ? { packIds: [], claimIds: [] } : {}), error: String(e?.message ?? e) };
   }
   job.lesson = lesson;
   const out = recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson, ...leftOpen }, closeAt);
@@ -8371,6 +8499,7 @@ const QUICK_DISPATCH_INIT_ONLY_FLAGS = new Set([
  * optional --auto-create-worker + dispatch. Preserves every RAM/CPU/spawn-queue/owner/pane/token guard.
  */
 export async function cmdQuickDispatch(flags, internalOpts = {}) {
+  if (flags.has("case-key")) throw new CliError(EXIT.USAGE, "quick-dispatch cannot bind an autonomy case: run init --case-key, then the commands that job allows");
   const slug = req(flags, "slug");
   const taskFile = one(flags, "task-file");
   const taskInline = one(flags, "task");
@@ -8790,6 +8919,44 @@ function nextForError(cmd, flags, code) {
   return parts.join(" ; ");
 }
 
+/** Reads a pilot job may run through the legacy commands; reconcileSettled and reviveUndelivered never write a pilot. */
+const PILOT_READS = new Set(["status", "next", "read", "request-show"]);
+
+/**
+ * The pilot job a command names with --job, checked for every --job value before any command code runs. A malformed
+ * binding or marker refuses; a pilot job cannot share a call with other jobs; the generic reads keep their command.
+ */
+function pilotTarget(cmd, flags) {
+  const named = many(flags, "job").filter((v) => typeof v === "string" && v);
+  let found = null;
+  for (const raw of named) {
+    const dir = path.isAbsolute(raw) ? raw : path.join(jobsRoot(), raw);
+    if (!fs.existsSync(path.join(dir, "job.json"))) {
+      if (fs.lstatSync(path.join(dir, ".pilot"), { throwIfNoEntry: false })) {
+        throw new CliError(EXIT.REFUSED, `pilot job ${fwd(dir)} has no readable job.json: reconcile it before any command`);
+      }
+      continue;
+    }
+    const job = readJobJson(dir);
+    if (!autonomyCall(() => isPilot(dir, job))) continue;
+    if (named.length > 1) throw new CliError(EXIT.REFUSED, `pilot job ${job.job} cannot share one ${cmd} call with other jobs`);
+    found = { dir, job };
+  }
+  return found && !PILOT_READS.has(cmd) ? found : null;
+}
+
+/** Pilot commands run only through autonomy-run.mjs (case lock, owner, shift, receipts); a refused one never exits 0. */
+async function runPilot(cmd, flags, { dir, job }) {
+  let out;
+  try {
+    out = await pilotCommand(cmd, flags, dir, job, cmd === "close" ? { learn: learnOpts() } : {});
+  } catch (e) {
+    throw new CliError(EXIT.REFUSED, `pilot ${cmd}: ${e?.message ?? e}`, { next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} status --job ${fwd(dir)}` });
+  }
+  emit(out);
+  return out?.ok === false ? EXIT.CHECK_FAILED : EXIT.OK;
+}
+
 export async function main(argv) {
   if (argv[0] === "worker-status") {
     const res = spawnSync(process.execPath, [path.join(HERE, "worker-status.mjs"), ...argv.slice(1)], {
@@ -8809,6 +8976,11 @@ export async function main(argv) {
     }
     const fn = COMMANDS[cmd];
     if (!fn) throw new CliError(EXIT.USAGE, `unknown command ${JSON.stringify(cmd)} (see --help)`);
+    if (cmd !== "init" && parsed.flags.has("case-key")) {
+      throw new CliError(EXIT.USAGE, "--case-key binds a new job at init only: no other command, quick-dispatch included, binds or upgrades a job");
+    }
+    const pilot = pilotTarget(cmd, parsed.flags);
+    if (pilot) return await runPilot(cmd, parsed.flags, pilot);
     return await fn(parsed.flags);
   } catch (e) {
     const code = e instanceof CliError ? e.code : EXIT.USAGE;

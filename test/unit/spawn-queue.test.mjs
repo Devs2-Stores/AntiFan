@@ -54,6 +54,34 @@ function makeProbe(state) {
 }
 
 describe("SpawnQueue", () => {
+  test("a pilot cannot enqueue or consume a legacy ticket; rejection cannot mutate the job", async () => {
+    const dataRoot = makeRoot("pilot");
+    const dir = path.join(dataRoot, "request");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, "job.json");
+    const ticket = { source: "leader-dispatch", jobDir: dir, payload: { jobDir: dir, autoCreateWorker: true } };
+    const queue = new SpawnQueue({ dataRoot, probe: makeProbe({ freeMb: 8192 }) });
+    let calls = 0;
+    try {
+      fs.writeFileSync(file, JSON.stringify({ schema: "leader-job/1" }));
+      queue.enqueue(ticket);
+      const pilot = JSON.stringify({ schema: "leader-job/1", autonomy: { mode: "pilot" } });
+      fs.writeFileSync(file, pilot);
+      queue.registerExecutor("leader-dispatch", async () => { calls++; });
+      assert.throws(() => queue.enqueue(ticket), /pilot/i);
+      assert.throws(() => queue.enqueue({ ...ticket, jobDir: undefined }), /pilot/i);
+      const result = await queue.drainOnce();
+      assert.equal(result.failed.length, 1);
+      assert.equal(calls, 0);
+      assert.equal(fs.readFileSync(file, "utf8"), pilot);
+      fs.writeFileSync(path.join(dir, ".pilot"), "");
+      fs.writeFileSync(file, JSON.stringify({ schema: "leader-job/1" }));
+      assert.throws(() => queue.enqueue(ticket), /pilot/i);
+    } finally {
+      queue.stop();
+    }
+  });
+
   test("idle zero-timer invariant: timer is inactive when empty, arms on enqueue, stops when drained/cancelled", async () => {
     const dataRoot = makeRoot("idle-timer");
     const host = { freeMb: 1200 };

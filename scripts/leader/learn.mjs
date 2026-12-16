@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { autonomousOutcome, ingestAutonomousOutcome } from "./autonomy-learning.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORE_SCRIPT = path.join(HERE, "..", "antifan-core.cjs");
@@ -54,7 +55,8 @@ export function platformOf(job, rep = null) {
  * Pure summary of a job.json object (reads only the report file of the last valid round).
  * @returns {{task:string, outcome:string, verificationRef:string|null}}
  */
-export function buildOutcome(job, env = process.env) {
+export function buildOutcome(job, env = process.env, deliveryVerdict = null) {
+  if (job?.autonomy) return autonomousOutcome(job, deliveryVerdict);
   const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
   const subject = job?.subject ?? {};
   const label = [subject.issueId ? `issue ${subject.issueId}` : null, subject.shop ?? null].filter(Boolean).join(" @ ");
@@ -142,9 +144,10 @@ function runCore({ coreScript, cwd, env, timeoutMs, spawn }, args) {
  * OUTCOME candidate when the report carries no lessons. Never throws; LEADER_LEARN=off returns {ok:false,error:"disabled"} without spawning.
  * @returns {{ok:boolean, caseId?:string|null, candidateId?:string|null, candidateIds?:string[], error?:string|null}}
  */
-export function ingestOutcome(job, { coreScript, cwd, env, timeoutMs = 15000, spawn } = {}) {
+export function ingestOutcome(job, { coreScript, cwd, env, timeoutMs = 15000, spawn, deliveryVerdict } = {}) {
   try {
     if ((env ?? process.env).LEADER_LEARN === "off") return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: "disabled" };
+    if (job?.autonomy) return ingestAutonomousOutcome(job, { cwd, env, deliveryVerdict });
     const r = runCore({ coreScript, cwd, env, timeoutMs, spawn }, ["outcome", JSON.stringify(buildOutcome(job, env ?? process.env))]);
     if (!r.ok) return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: r.error };
     const caseId = r.json?.caseId ?? null;
