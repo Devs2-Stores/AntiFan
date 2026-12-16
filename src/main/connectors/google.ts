@@ -49,7 +49,7 @@ const SLIDE_MIME = 'application/vnd.google-apps.presentation';
 const DRAWING_MIME = 'application/vnd.google-apps.drawing';
 const FORM_MIME = 'application/vnd.google-apps.form';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
-const FILE_FIELDS = 'id,name,mimeType,modifiedTime,size,webViewLink,parents,owners(emailAddress)';
+const FILE_FIELDS = 'id,name,mimeType,modifiedTime,size,md5Checksum,webViewLink,parents,owners(emailAddress)';
 const TEXT_MEDIA = /^(?:text\/|image\/svg\+xml$|application\/(?:json|xml|javascript|x-yaml|yaml|x-sh|sql|graphql|ld\+json|x-ndjson)$)/;
 
 const KIND_BY_MIME: Record<string, string> = {
@@ -514,6 +514,7 @@ function fileView(raw: Record<string, unknown>) {
   const owners = Array.isArray(raw.owners) ? raw.owners : [];
   const owner = isRecord(owners[0]) && typeof owners[0].emailAddress === 'string' ? owners[0].emailAddress : undefined;
   const size = num(raw.size);
+  const md5Checksum = typeof raw.md5Checksum === 'string' && raw.md5Checksum ? raw.md5Checksum : undefined;
   return {
     id,
     name: str(raw.name),
@@ -521,6 +522,7 @@ function fileView(raw: Record<string, unknown>) {
     mimeType,
     ...(typeof raw.modifiedTime === 'string' ? { modifiedTime: raw.modifiedTime } : {}),
     ...(size !== undefined ? { size } : {}),
+    ...(md5Checksum ? { md5Checksum } : {}),
     link: str(raw.webViewLink) || `https://drive.google.com/open?id=${id}`,
     ...(owner ? { owner } : {}),
     ...(Array.isArray(raw.parents) ? { parents: raw.parents.filter((p): p is string => typeof p === 'string') } : {}),
@@ -819,6 +821,9 @@ const searchArgs = z.strictObject({
   pageToken: PAGE_TOKEN.optional(),
   orderBy: ORDER.optional(),
 });
+const getArgs = z.strictObject({
+  fileId: FILE_REF.describe('File id or Drive/Docs link.'),
+});
 const readArgs = z.strictObject({
   fileId: FILE_REF.describe('File id or Drive/Docs link.'),
   format: z.enum(['markdown', 'text', 'html', 'csv']).optional().describe('Docs: markdown (default), text or html. Sheets: csv. Slides: text.'),
@@ -960,6 +965,19 @@ async function driveSearch(ctx: Ctx, args: z.infer<typeof searchArgs>) {
   }, 'Drive search');
 }
 
+async function driveGet(ctx: Ctx, args: z.infer<typeof getArgs>) {
+  const read = async (id: string) => api(ctx, `${ctx.ep.drive}/files/${id}?${new URLSearchParams({
+    fields: `${FILE_FIELDS},shortcutDetails(targetId)`, supportsAllDrives: 'true',
+  })}`, GET, { what: `file ${id}` });
+  const { id } = parseRef(args.fileId, 'fileId');
+  let meta = await read(id);
+  if (meta.mimeType === SHORTCUT_MIME && isRecord(meta.shortcutDetails) && typeof meta.shortcutDetails.targetId === 'string'
+      && ID_RE.test(meta.shortcutDetails.targetId)) {
+    meta = await read(meta.shortcutDetails.targetId);
+  }
+  return fileView(meta);
+}
+
 async function driveRead(ctx: Ctx, args: z.infer<typeof readArgs>) {
   const file = await resolveFile(ctx, args.fileId);
   const exportUrl = (mime: string) => `${ctx.ep.drive}/files/${file.id}/export?${new URLSearchParams({ mimeType: mime })}`;
@@ -1038,6 +1056,29 @@ async function driveDownload(ctx: Ctx, args: z.infer<typeof downloadArgs>) {
   return { id: file.id, name: file.name, mimeType: file.mimeType, path: dest, bytes, ...(format ? { format } : {}) };
 }
 
+async function enrichBinaryUploadMetadata(
+  ctx: Ctx,
+  file: Record<string, unknown>,
+  convertedToGoogleApp: boolean,
+): Promise<Record<string, unknown>> {
+  const id = str(file.id);
+  const mimeType = str(file.mimeType);
+  if (convertedToGoogleApp || !id || mimeType.startsWith('application/vnd.google-apps.')) {
+    return file;
+  }
+  const hasMd5 = typeof file.md5Checksum === 'string' && file.md5Checksum.length > 0;
+  const hasSize = num(file.size) !== undefined;
+  if (hasMd5 && hasSize) return file;
+  const fetched = await api(ctx, `${ctx.ep.drive}/files/${id}?${new URLSearchParams({
+    fields: 'md5Checksum,size', supportsAllDrives: 'true',
+  })}`, GET, { what: `file ${id}` });
+  return {
+    ...file,
+    ...(typeof fetched.md5Checksum === 'string' && fetched.md5Checksum ? { md5Checksum: fetched.md5Checksum } : {}),
+    ...(num(fetched.size) !== undefined ? { size: fetched.size } : {}),
+  };
+}
+
 async function driveUpload(ctx: Ctx, args: z.infer<typeof uploadArgs>) {
   const source = absolutePath(args.path, 'path');
   const info = await lstat(source).catch(() => null);
@@ -1057,17 +1098,19 @@ async function driveUpload(ctx: Ctx, args: z.infer<typeof uploadArgs>) {
   const contentType = args.mimeType ?? MIME_BY_EXT[ext] ?? 'application/octet-stream';
   if (args.replaceFileId) {
     const { id } = parseRef(args.replaceFileId, 'replaceFileId');
-    const file = await uploadResumable(ctx, { fileId: id, metadata: args.name ? { name: args.name } : {}, body, contentType, what: `file ${id}` });
+    const uploaded = await uploadResumable(ctx, { fileId: id, metadata: args.name ? { name: args.name } : {}, body, contentType, what: `file ${id}` });
+    const file = await enrichBinaryUploadMetadata(ctx, uploaded, false);
     return { ...fileView(file), bytes: body.byteLength, replaced: true };
   }
   const parent = folderRef(args.folderId ?? 'root');
   const name = args.name ?? (googleMime ? basename(source, extname(source)) : basename(source));
-  const file = await uploadResumable(ctx, {
+  const uploaded = await uploadResumable(ctx, {
     metadata: { name, parents: [parent], ...(googleMime ? { mimeType: googleMime } : {}) },
     body,
     contentType,
     what: `folder ${parent}`,
   });
+  const file = await enrichBinaryUploadMetadata(ctx, uploaded, Boolean(googleMime));
   return { ...fileView(file), bytes: body.byteLength, created: true };
 }
 
@@ -1351,6 +1394,9 @@ const TOOL_DEFS: ToolDef[] = [
   defineTool('drive.search', false,
     'Search Drive by name, full text, type, folder or a raw Drive query (My Drive, shared with me and shared drives).',
     searchArgs, driveSearch),
+  defineTool('drive.get', false,
+    'Read exact Drive file metadata including size (bytes), md5Checksum, mimeType, modifiedTime, link, owner and parents.',
+    getArgs, driveGet),
   defineTool('drive.read', false,
     'Read a file as text: Google Docs as markdown, Sheets as CSV of the first tab, Slides as text, plain text files as-is. Pages with offset/maxChars.',
     readArgs, driveRead),

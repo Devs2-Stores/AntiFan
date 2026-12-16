@@ -482,3 +482,93 @@ test('drive.upload converts through a resumable session and never sends the toke
   await assert.rejects(fx.call('drive.upload', { path: file }), { code: 'GOOGLE_UPLOAD_FAILED' });
   assert.equal(fx.seen.length, 3, 'a session URL on another origin is never contacted');
 });
+
+test('drive.get reads exact size and md5Checksum (following shortcuts) and drive.upload reads them back when omitted', async t => {
+  let location = '';
+  const zipId = 'ZipFile_1234567890';
+  const shortcutId = 'Shortcut_123456789';
+  const md5 = '0123456789abcdef0123456789abcdef';
+  const fx = await google(t, req => {
+    const path = pathOf(req);
+    if (path === '/upload/drive/v3/files') {
+      if (req.method === 'POST') return { headers: { Location: location }, json: {} };
+      if (req.method === 'PUT' && req.url.searchParams.get('upload_id') === 'u-bin') {
+        // Simulate Drive upload response omitting md5Checksum/size so drive.upload must read them back via files.get.
+        return {
+          json: {
+            id: zipId,
+            name: 'theme.zip',
+            mimeType: 'application/zip',
+            webViewLink: `https://drive.google.com/file/d/${zipId}/view`,
+            parents: ['Folder_1234567890'],
+          },
+        };
+      }
+    }
+    if (req.method === 'GET' && path === `/drive/v3/files/${shortcutId}`) {
+      return {
+        json: {
+          id: shortcutId,
+          name: 'theme-shortcut',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: zipId },
+        },
+      };
+    }
+    if (req.method === 'GET' && path === `/drive/v3/files/${zipId}`) {
+      const fields = req.url.searchParams.get('fields') ?? '';
+      if (fields === 'md5Checksum,size') {
+        return { json: { md5Checksum: md5, size: '12' } };
+      }
+      return {
+        json: {
+          id: zipId,
+          name: 'theme.zip',
+          mimeType: 'application/zip',
+          size: '12',
+          md5Checksum: md5,
+          webViewLink: `https://drive.google.com/file/d/${zipId}/view`,
+          parents: ['Folder_1234567890'],
+          owners: [{ emailAddress: ACCOUNT }],
+        },
+      };
+    }
+    return undefined;
+  });
+  await fx.signIn();
+
+  const file = join(fx.dir, 'theme.zip');
+  await writeFile(file, 'PK\x03\x04zipbytes');
+  location = `${fx.base}/upload/drive/v3/files?uploadType=resumable&upload_id=u-bin`;
+
+  const uploaded = await fx.call('drive.upload', { path: file, folderId: 'Folder_1234567890' });
+  assert.deepEqual(uploaded, {
+    id: zipId,
+    name: 'theme.zip',
+    type: 'file',
+    mimeType: 'application/zip',
+    size: 12,
+    md5Checksum: md5,
+    link: `https://drive.google.com/file/d/${zipId}/view`,
+    parents: ['Folder_1234567890'],
+    bytes: 12,
+    created: true,
+  });
+  const readBackReq = fx.seen.find(req => req.method === 'GET' && pathOf(req) === `/drive/v3/files/${zipId}`);
+  assert.ok(readBackReq, 'drive.upload must call files.get when upload omits md5Checksum/size');
+  assert.equal(readBackReq!.url.searchParams.get('fields'), 'md5Checksum,size');
+  assert.equal(readBackReq!.url.searchParams.get('supportsAllDrives'), 'true');
+
+  const meta = await fx.call('drive.get', { fileId: `https://drive.google.com/file/d/${shortcutId}/view` });
+  assert.deepEqual(meta, {
+    id: zipId,
+    name: 'theme.zip',
+    type: 'file',
+    mimeType: 'application/zip',
+    size: 12,
+    md5Checksum: md5,
+    link: `https://drive.google.com/file/d/${zipId}/view`,
+    owner: ACCOUNT,
+    parents: ['Folder_1234567890'],
+  });
+});
