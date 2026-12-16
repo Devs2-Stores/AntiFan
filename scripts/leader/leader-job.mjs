@@ -99,7 +99,7 @@ import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResu
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
 import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { isOpenRound, isSupersededRound, openRoundsOf, supersedingRoundOf } from "./round-fence.mjs";
-import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MIN, inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
+import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MAX_MIN, DEFAULT_AGY_ESCALATION_MIN, evaluateAgyStopEscalation, inspectAgyLiveness, normalizeAgyPaneProbe, probeAgyPane, probeAgyTranscript, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
 
 export { isOpenRound, isSupersededRound, openRoundsOf, supersedingRoundOf };
 import { AGY_REPORT_WRITE_GRACE_MS, formatInvalidReportReason, inspectAgyReportFile } from "./agy-report-handoff.mjs";
@@ -479,11 +479,11 @@ Commands
   health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]
        Read-only snapshot of host load/RAM gate, bridge discovery liveness, spawn queue, and active jobs.
        With --text prints a human-readable summary; with --strict exits non-zero when status is degraded.
-  wait-any [--validate] [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
+  wait-any [--validate] [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--escalation-max-min 15]
        Watch ALL dispatched jobs AND queued spawn tickets of the Leader at once; returns when the FIRST job settles,
        dies, escalates (exit 11: agy stopped/PostInvocation past --escalation-min without a valid report), asks a
        mid-round question, needs the user, or a queued spawn ticket drains (event "spawned"|"spawn-expired"|"spawn-cancelled"|"spawn-failed").
-  wait --job DIR [--validate] [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--dialog-check-sec 60] [--sessions-dir DIR]
+  wait --job DIR [--validate] [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--escalation-max-min 15] [--dialog-check-sec 60] [--sessions-dir DIR]
        --validate on wait / wait-any runs validate-report for the settled, not-yet-valid latest round (winner only).
        Look for cmd:validate-report and its status. Never verifies or approves. Questions, early needs-input and queue events do not validate.
        An Agy round quiet for --dialog-check-sec seconds (default 60, 0 = off) has its pane read BEFORE the hook/stall/escalation checks:
@@ -492,7 +492,8 @@ Commands
        For agy workers, reads <runs>/<terminal>.agy.json (hook activity) as priority liveness source (fallback: agy-liveness heuristics),
        reporting liveness live|exited|unverifiable, state working|waiting_tool|idle_prompt|stopped, and next. Silence or timeout never proves exit.
        If agy emits Stop or PostInvocation and stays idle past --escalation-min (default 3) without a valid report, emits escalation
-       {reason:"stopped-without-report"} immediately (exit 11) without waiting for --stall-min.
+       {reason:"stopped-without-report"} immediately (exit 11) without waiting for --stall-min; deferred up to --escalation-max-min (default 15,
+       0 disables deferral) while the pane shows active background task(s)/spinner or scoped transcript/progress.log updated after Stop.
   worker note --job DIR --round N --text "<note <=500 chars>"
        Append a short progress note to <jobDir>/<slug>.progress.log without waking the Leader.
   worker done --job DIR --round N --outcome succeeded|failed --report FILE [--from DRAFT] [--inbox-file FILE]
@@ -4198,12 +4199,16 @@ async function cmdWait(flags, opts = {}) {
   const escalationMin = one(flags, "escalation-min") === undefined ? DEFAULT_AGY_ESCALATION_MIN : Number(one(flags, "escalation-min"));
   if (!(escalationMin >= 0)) throw new CliError(EXIT.USAGE, "--escalation-min must be a number of minutes >= 0 (0 disables escalation)");
   const escalationMs = escalationMin * 60000;
+  const escalationMaxMin = one(flags, "escalation-max-min") === undefined ? DEFAULT_AGY_ESCALATION_MAX_MIN : Number(one(flags, "escalation-max-min"));
+  if (!(escalationMaxMin >= 0)) throw new CliError(EXIT.USAGE, "--escalation-max-min must be a number of minutes >= 0 (0 disables deferral)");
+  const escalationMaxMs = escalationMaxMin * 60000;
   const dialogCheckSec = one(flags, "dialog-check-sec") === undefined ? 60 : Number(one(flags, "dialog-check-sec"));
   if (!(dialogCheckSec >= 0)) throw new CliError(EXIT.USAGE, "--dialog-check-sec must be a number of seconds, 0 turns pane dialog detection off");
   const dialogCheckMs = dialogCheckSec * 1000;
   // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
   const stallDueAt = new Map();
   const dialogDueAt = new Map();
+  const escalationDefer = new Map();
   const restartProbedBoot = new Map();
   const waitDataRoot = process.env.ANTIFAN_DATA_ROOT?.trim() || DEFAULT_DATA_ROOT;
   const started = Date.now();
@@ -4496,6 +4501,7 @@ async function cmdWait(flags, opts = {}) {
         // Agy pane check BEFORE hook/stall/escalation: a trust or permission dialog needs a person (exit NEEDS_INPUT, never
         // ESCALATION), and a pane that stopped on an API error or was restored after an app restart is not "working".
         // Gated on quiet: a worker with a fresh hook event or report write is progressing and needs no pane read.
+        let tickPane = null;
         if (dialogCheckMs > 0 && now >= (dialogDueAt.get(r.n) ?? 0)) {
           const preHook = readAgyActivity(r.worker.terminal, { runsDir });
           const preHookAt = preHook?.lastEventAt ? Date.parse(preHook.lastEventAt) : NaN;
@@ -4506,6 +4512,7 @@ async function cmdWait(flags, opts = {}) {
           );
           if (now - lastSignOfLife >= dialogCheckMs) {
             const pane = await paneProbeImpl(r.worker.terminal);
+            tickPane = pane;
             const dialog = pane?.buffer ? detectAgyDialog(pane.buffer) : null;
             if (dialog) {
               const trustMatch = isTrustDialogForRound(dialog, { roundCwd: r.cwd, jobCwd: job.cwd, paneCwd: pane?.cwd ?? null });
@@ -4589,14 +4596,89 @@ async function cmdWait(flags, opts = {}) {
         const hookFresh = Boolean(hookRec && hookState !== "unknown" && (!(r.dispatchedAt > 0) || !Number.isFinite(hookEventAt) || hookEventAt >= r.dispatchedAt));
 
         // Escalation (P0): agy emitted Stop or PostInvocation and stayed idle > --escalation-min (default 3)
-        // without a valid report -> emit escalation immediately without waiting for --stall-min.
+        // without a valid report -> emit escalation immediately without waiting for --stall-min, UNLESS
+        // live signals prove agy is still actively running (e.g. waiting on a background task "1 task(s)",
+        // active spinner "Working...", or scoped post-Stop transcript/task-log/progress.log updates), capped
+        // by --escalation-max-min (default 15) so a stuck/dead worker can never hang wait indefinitely.
         if (hookFresh && escalationMs > 0 && (hookRec.lastEvent === "Stop" || hookRec.lastEvent === "PostInvocation" || hookState === "stopped" || hookState === "idle_prompt")) {
           const stoppedAt = hookRec.lastEvent === "Stop" && Number.isFinite(hookStopAt) ? hookStopAt : hookEventAt;
           if (Number.isFinite(stoppedAt)) {
             const idleAfterStop = Math.max(0, now - stoppedAt);
             if (idleAfterStop >= escalationMs && r.escalationNoticeAt !== stoppedAt) {
+              const effectiveMaxMs = escalationMaxMs > 0 ? Math.max(escalationMs, escalationMaxMs) : 0;
+              const prevDefer = escalationDefer.get(r.n);
+              const deferStillCooled = Boolean(
+                prevDefer &&
+                  prevDefer.stoppedAt === stoppedAt &&
+                  effectiveMaxMs > 0 &&
+                  idleAfterStop < effectiveMaxMs &&
+                  now < prevDefer.dueAt,
+              );
+              if (deferStillCooled) {
+                nextWakeCapMs = Math.min(nextWakeCapMs, Math.max(20, prevDefer.dueAt - now));
+                if (stallMs > 0) stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
+                continue;
+              }
+              let escPane = null;
+              let escTranscriptMtimeMs = null;
+              let escProgressMtimeMs = null;
+              if (effectiveMaxMs > 0) {
+                const rawEscPane =
+                  tickPane ??
+                  (paneProbeImpl !== DEFAULT_PANE_PROBE_IMPL || process.env.LEADER_PANE_SNAPSHOT_DIR?.trim() || process.env.LEADER_MCP_AGENT_SCRIPT?.trim()
+                    ? await paneProbeImpl(r.worker.terminal)
+                    : await probeAgyPane(r.worker.terminal));
+                escPane = normalizeAgyPaneProbe(rawEscPane);
+                const paneDecisive = Boolean(
+                  escPane &&
+                    (escPane.present === false ||
+                      escPane.state === "ended" ||
+                      escPane.active === true ||
+                      escPane.state === "waiting_background" ||
+                      escPane.state === "working"),
+                );
+                if (!paneDecisive) {
+                  const escProgress = readAgyProgressLog(dir, job.slug, { afterMs: r.dispatchedAt ?? 0 });
+                  escProgressMtimeMs = escProgress.exists && escProgress.fresh ? escProgress.mtimeMs : null;
+                  const escSessionId = r.resumedFrom?.session ?? (typeof hookRec.conversationId === "string" && hookRec.conversationId ? hookRec.conversationId : null);
+                  const escTranscript = probeAgyTranscript({
+                    agyDataDir,
+                    promptPath: r.promptPath ?? null,
+                    sessionId: escSessionId,
+                    afterMs: r.dispatchedAt ?? 0,
+                  });
+                  escTranscriptMtimeMs = escTranscript.mtimeMs;
+                }
+              }
+              const escDecision = evaluateAgyStopEscalation({
+                stoppedAt,
+                now,
+                escalationMs,
+                escalationMaxMs,
+                paneInfo: escPane,
+                transcriptMtimeMs: escTranscriptMtimeMs,
+                progressMtimeMs: escProgressMtimeMs,
+              });
+              if (escDecision.action === "defer") {
+                const baseRecheckMs = Math.min(
+                  30_000,
+                  dialogCheckMs > 0 ? dialogCheckMs : Math.min(escalationMs, Math.max(pollMs * 5, 100)),
+                );
+                const recheckMs = Math.max(20, Math.min(baseRecheckMs, escDecision.remainingDeferMs));
+                escalationDefer.set(r.n, {
+                  stoppedAt,
+                  dueAt: now + recheckMs,
+                  reason: escDecision.deferReason,
+                  paneState: escDecision.paneState,
+                });
+                nextWakeCapMs = Math.min(nextWakeCapMs, recheckMs);
+                if (stallMs > 0) stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
+                continue;
+              }
+              escalationDefer.delete(r.n);
               r.escalationNoticeAt = stoppedAt;
               saveJob(dir, job);
+              const paneEnded = escDecision.paneState === "ended";
               emit({
                 cmd: "wait",
                 event: "escalation",
@@ -4605,13 +4687,15 @@ async function cmdWait(flags, opts = {}) {
                 round: r.n,
                 worker: r.worker.terminal,
                 cli: "agy",
-                liveness: "live",
-                state: hookState,
+                liveness: paneEnded ? "exited" : "live",
+                state: paneEnded ? "ended" : hookState,
                 lastEvent: hookRec.lastEvent,
                 lastEventAt: stoppedAt,
                 lastTool: hookRec.tool ?? null,
                 idleMin: Math.round((idleAfterStop / 60_000) * 10) / 10,
                 escalationMin,
+                ...(escDecision.paneState ? { paneState: escDecision.paneState } : {}),
+                ...(escDecision.deferExpired ? { deferExpired: true, deferReason: escDecision.deferReason, escalationMaxMin } : {}),
                 ...(info.invalid ? { reportInvalid: true, reportPath: r.reportPath, reportErrors: info.errors.slice(0, 5) } : {}),
                 next: `inspect output (node ${fwd(path.join(HERE, "leader-job.mjs"))} read --job ${fwd(dir)} --round ${r.n}), nudge or recycle worker ${r.worker.terminal}`,
               });
@@ -4625,6 +4709,7 @@ async function cmdWait(flags, opts = {}) {
 
         // Hook proves worker is actively thinking or waiting on a long tool: silence NEVER proves exit or stall.
         if (hookFresh && (hookState === "working" || hookState === "waiting_tool")) {
+          escalationDefer.delete(r.n);
           if (stallMs > 0) stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
           continue;
         }
@@ -5261,7 +5346,7 @@ async function cmdWaitAny(flags) {
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "dialog-check-sec", "sessions-dir", "runs-dir", "agy-data-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "escalation-max-min", "dialog-check-sec", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
     const settledRounds = new Map();
     const watchNew = (dirs) => {

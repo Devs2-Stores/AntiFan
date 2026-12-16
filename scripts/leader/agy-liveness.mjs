@@ -534,8 +534,16 @@ export function resolveAgyTranscriptPath({
 
 // ----------------------------------------------------------------------------------------- pane buffer
 
-const SPINNER_RE = /(?:Esc to cancel|esc to interrupt|(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*|^)(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)(?:\s*(?:\.\.\.|…|·\s*\d+[smh]))?)/im;
-const SPINNER_LINE_RE = /(?:Esc to cancel|esc to interrupt|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)\b|^(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)(?:\s*(?:\.\.\.|…|·\s*\d+[smh])|$))/im;
+const BRAILLE_SPINNER_CLASS = "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]";
+const SPINNER_VERBS = "(?:Working|Running command|Editing files?|Generating|Thinking|Reading files?|Searching files?|Writing|Exploring|Analyzing|Planning|Calling tool)";
+const SPINNER_RE = new RegExp(
+  `(?:Esc to cancel|esc to interrupt|(?:${BRAILLE_SPINNER_CLASS}\\s*(?:\\d+\\/\\d+\\s+steps\\s*·\\s*)?|^)(?:${SPINNER_VERBS})(?:\\s*(?:\\.{1,3}|…|·\\s*\\d+[smh]))?|${BRAILLE_SPINNER_CLASS}\\s*\\d+\\/\\d+\\s+steps\\s*·[^\\n]*)`,
+  "im",
+);
+const SPINNER_LINE_RE = new RegExp(
+  `(?:Esc to cancel|esc to interrupt|${BRAILLE_SPINNER_CLASS}\\s*(?:\\d+\\/\\d+\\s+steps\\s*·\\s*)?(?:${SPINNER_VERBS})\\b|${BRAILLE_SPINNER_CLASS}\\s*\\d+\\/\\d+\\s+steps\\s*·|^(?:\\d+\\/\\d+\\s+steps\\s*·\\s*)?(?:${SPINNER_VERBS})(?:\\s*(?:\\.\\.\\.|…|·\\s*\\d+[smh])|$))`,
+  "im",
+);
 const BG_TASKS_RE = /\b([1-9]\d*)\s+(?:task\(s\)|background\s+tasks?\b)/i;
 const AGY_UI_RE = /(?:\?\s*for shortcuts|\/tasks\b|Gemini\s+\d|Antigravity|Type your message|Ask anything)/i;
 const SHELL_PROMPT_RE = /^(?:PS\s+[A-Za-z]:\\.*>|[A-Za-z]:\\[^>\r\n]*>|[^@\s]+@[^:\s]+:[^$#\r\n]*[$#])\s*$/;
@@ -855,6 +863,153 @@ export function findAgyJobForTerminal(terminal, jobsRoot = null, env = process.e
 }
 
 export const DEFAULT_AGY_ESCALATION_MIN = 3;
+export const DEFAULT_AGY_ESCALATION_MAX_MIN = 15;
+export const POST_STOP_ACTIVITY_SLACK_MS = 5_000;
+
+/**
+ * Normalize either a parsed `probeAgyPane` result or a raw `readPaneSnapshot` (`{ buffer, state, present, cwd }`)
+ * into a unified `{ checked, available, present, state, active, backgroundTasks, indicator, sessionState, cwd }` object.
+ */
+export function normalizeAgyPaneProbe(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if ("active" in raw && "checked" in raw) return raw;
+  if (raw.present === false) {
+    return {
+      checked: true,
+      available: true,
+      present: false,
+      state: "ended",
+      active: false,
+      backgroundTasks: 0,
+      indicator: "not-in-terminal-list",
+      sessionState: raw.state ?? "closed",
+      cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
+    };
+  }
+  const parsed = parseAgyPaneBuffer(raw.buffer ?? "", raw.state ?? null);
+  return {
+    checked: true,
+    available: true,
+    present: raw.present ?? true,
+    ...parsed,
+    sessionState: raw.state ?? null,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
+  };
+}
+
+/**
+ * Decide whether a Stop/PostInvocation hook past `escalationMs` should escalate now or defer while Agy is still
+ * actively working (e.g. waiting on a background task `"1 task(s)"`, active spinner `"Working..."`, or scoped
+ * post-Stop transcript/task-log/progress.log writes), bounded by `escalationMaxMs` so a stuck/frozen worker can
+ * never hang `wait` indefinitely.
+ *
+ * Returns `{ action: "none"|"wait"|"defer"|"escalate", idleAfterStopMs, remainingMs?, remainingDeferMs?,
+ *   deferReason, deferExpired, paneState, activeSignal }`.
+ */
+export function evaluateAgyStopEscalation({
+  stoppedAt,
+  now = Date.now(),
+  escalationMs = DEFAULT_AGY_ESCALATION_MIN * 60_000,
+  escalationMaxMs = DEFAULT_AGY_ESCALATION_MAX_MIN * 60_000,
+  paneInfo = null,
+  transcriptMtimeMs = null,
+  progressMtimeMs = null,
+  postStopSlackMs = POST_STOP_ACTIVITY_SLACK_MS,
+} = {}) {
+  if (!Number.isFinite(stoppedAt) || !(escalationMs > 0)) {
+    return { action: "none", idleAfterStopMs: 0, deferReason: null, deferExpired: false, paneState: null, activeSignal: null };
+  }
+  const idleAfterStopMs = Math.max(0, now - stoppedAt);
+  if (idleAfterStopMs < escalationMs) {
+    return {
+      action: "wait",
+      idleAfterStopMs,
+      remainingMs: escalationMs - idleAfterStopMs,
+      deferReason: null,
+      deferExpired: false,
+      paneState: null,
+      activeSignal: null,
+    };
+  }
+
+  const pane = normalizeAgyPaneProbe(paneInfo);
+  const paneEnded = Boolean(
+    pane &&
+      (pane.present === false ||
+        pane.state === "ended" ||
+        pane.state === "exited" ||
+        pane.state === "closed" ||
+        pane.sessionState === "exited" ||
+        pane.sessionState === "closed"),
+  );
+  const paneState = paneEnded ? "ended" : pane?.state ?? null;
+  const paneActive = Boolean(!paneEnded && pane && (pane.active === true || paneState === "waiting_background" || paneState === "working"));
+
+  let activeSignal = null;
+  if (!paneEnded) {
+    if (paneActive) {
+      const reason = paneState === "waiting_background" ? "pane:waiting_background" : "pane:working";
+      activeSignal = {
+        source: "pane",
+        reason,
+        state: paneState,
+        indicator: pane.indicator ?? null,
+        backgroundTasks: pane.backgroundTasks ?? 0,
+      };
+    } else {
+      const minPostStopAt = stoppedAt + Math.max(0, postStopSlackMs);
+      let bestDiskAt = 0;
+      let bestDiskSource = null;
+      if (typeof transcriptMtimeMs === "number" && Number.isFinite(transcriptMtimeMs) && transcriptMtimeMs > minPostStopAt && now - transcriptMtimeMs < escalationMs) {
+        bestDiskAt = transcriptMtimeMs;
+        bestDiskSource = "transcript";
+      }
+      if (typeof progressMtimeMs === "number" && Number.isFinite(progressMtimeMs) && progressMtimeMs > minPostStopAt && now - progressMtimeMs < escalationMs && progressMtimeMs > bestDiskAt) {
+        bestDiskAt = progressMtimeMs;
+        bestDiskSource = "progress_log";
+      }
+      if (bestDiskSource) {
+        activeSignal = {
+          source: bestDiskSource,
+          reason: `disk:${bestDiskSource}`,
+          mtimeMs: bestDiskAt,
+        };
+      }
+    }
+  }
+
+  if (activeSignal && escalationMaxMs > 0) {
+    const effectiveMaxMs = Math.max(escalationMs, escalationMaxMs);
+    if (idleAfterStopMs < effectiveMaxMs) {
+      return {
+        action: "defer",
+        idleAfterStopMs,
+        remainingDeferMs: effectiveMaxMs - idleAfterStopMs,
+        deferReason: activeSignal.reason,
+        deferExpired: false,
+        paneState,
+        activeSignal,
+      };
+    }
+    return {
+      action: "escalate",
+      idleAfterStopMs,
+      deferReason: activeSignal.reason,
+      deferExpired: true,
+      paneState,
+      activeSignal,
+    };
+  }
+
+  return {
+    action: "escalate",
+    idleAfterStopMs,
+    deferReason: null,
+    deferExpired: false,
+    paneState,
+    activeSignal: null,
+  };
+}
 
 function parseIsoMs(value) {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
@@ -915,7 +1070,7 @@ export function classifyAgyThreeValuedLiveness({
         next: `wait: worker is running tool${toolLabel} (silence never proves exit)`,
       };
     }
-    if (hookState === "stopped") {
+    if (hookState === "stopped" && paneState !== "waiting_background" && paneState !== "working") {
       return {
         liveness: "live",
         state: "stopped",
@@ -925,7 +1080,7 @@ export function classifyAgyThreeValuedLiveness({
           : "inspect worker output (leader-job read), nudge or recycle: agy emitted Stop without a valid report",
       };
     }
-    if (hookState === "idle_prompt") {
+    if (hookState === "idle_prompt" && paneState !== "waiting_background" && paneState !== "working") {
       return {
         liveness: "live",
         state: "idle_prompt",
