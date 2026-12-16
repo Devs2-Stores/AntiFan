@@ -1472,3 +1472,182 @@ test("a Leader turn that names a stop condition, asks nothing, or was already co
   arm({ terminal: "terminal-3" });
   assert.equal(await makeHook().emit("session_stop", stopAfter("A hay B?")), undefined, "not a Leader: the question is not guarded");
 });
+
+test("Hạng 8: bash leader-job dispatch, bash MCP terminal create/write, and Agy launch-rN.ps1 reset investigate budget (while fake echo does not)", async () => {
+  const refusedCall = investigations()[4];
+  const validDispatches = [
+    // 1. bash running leader-job.mjs dispatch -> ok:true
+    (hook) =>
+      hook.result(
+        "bash",
+        'note: ok\n{"cmd":"dispatch","ok":true,"job":"261215-x","round":1,"worker":"terminal-2334"}',
+        { input: { command: "J=E:/Work/scratch/leader/261215-x; node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs dispatch --job $J --worker terminal-2334" } },
+      ),
+    // 2. bash running leader-job.mjs dispatch -> queued:true
+    (hook) =>
+      hook.result(
+        "bash",
+        '{"cmd":"dispatch","ok":true,"queued":true,"ticketId":"sq-123","job":"261215-x"}',
+        { input: { command: "node scripts/leader/leader-job.mjs dispatch --job E:/Work/scratch/leader/261215-x --worker terminal-2334" } },
+      ),
+    // 3. bash running mcp__antifan_browser_terminal_create wrapper
+    (hook) =>
+      hook.result(
+        "bash",
+        '{"sessionId":"terminal-2338","cwd":"E:/Work/apps/AntiFan","workerOf":"terminal-7"}',
+        { input: { command: 'mcp__antifan_browser_terminal_create \'{"cwd":"E:/Work/apps/AntiFan","name":"w1"}\'' } },
+      ),
+    // 4. bash running mcp__antifan_browser_terminal_write with Agy launcher
+    (hook) =>
+      hook.result(
+        "bash",
+        '{"written":true,"writtenAt":123}',
+        { input: { command: 'mcp__antifan_browser_terminal_write \'{"sessionId":"terminal-2338","input":"& \\"E:/Work/scratch/leader/261215-x/launch-r1.ps1\\"\\r"}\'' } },
+      ),
+    // 5. native terminal_write sending Agy launch-r1.ps1 (no OMP run file)
+    (hook) =>
+      hook.result(
+        "mcp__antifan_browser_terminal_write",
+        { written: true, woke: false, writtenAt: 123 },
+        { input: { sessionId: "terminal-2338", input: '& "E:/Work/scratch/leader/261215-x/launch-r1.ps1"\r' } },
+      ),
+  ];
+  for (const runDispatch of validDispatches) {
+    const hook = makeHook();
+    await spendBudget(hook);
+    assertInvestigateRefused(await hook.call(...refusedCall));
+    await runDispatch(hook);
+    await spendBudget(hook);
+    assertInvestigateRefused(await hook.call(...refusedCall));
+  }
+
+  // Negative security checks: spoofed echo, non-dispatch leader-job, or reused create must NEVER reset budget.
+  for (const nonDispatch of [
+    (hook) => hook.result("bash", '{"cmd":"dispatch","ok":true}', { input: { command: "echo '{\"cmd\":\"dispatch\",\"ok\":true}'" } }),
+    (hook) => hook.result("bash", '{"cmd":"status","ok":true}', { input: { command: "node scripts/leader/leader-job.mjs status" } }),
+    (hook) => hook.result("bash", '{"sessionId":"terminal-12","reused":true}', { input: { command: 'mcp__antifan_browser_terminal_create \'{"cwd":"E:/Work"}\'' } }),
+  ]) {
+    const hook = makeHook();
+    await spendBudget(hook);
+    await nonDispatch(hook);
+    assertInvestigateRefused(await hook.call(...refusedCall));
+  }
+});
+
+test("Hạng 8: leading var assignment pointing to scratch/leader before leader-job.mjs does not spend investigate budget, while theme var still counts", async () => {
+  const hook = makeHook();
+  await spendBudget(hook);
+  assert.equal(
+    await hook.call("bash", {
+      command: 'J=E:/Work/scratch/leader/261215-demo; ls "$J"; node scripts/leader/leader-job.mjs dispatch --job "$J" --worker terminal-2334',
+    }),
+    undefined,
+  );
+  assertInvestigateRefused(
+    await hook.call("bash", {
+      command: `J=${slash(themeRoot)}; cat "$J/sections/hero.liquid"`,
+    }),
+  );
+});
+
+test("Hạng 8: leader-job.mjs init/fill-task/dispatch mentioning theme CLI words in --title is not refused as REFUSED_LEADER_THEME_CLI", async () => {
+  const hook = makeHook();
+  const safeLoop =
+    'for x in a b; do out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs init --kind adhoc --slug "p-$x" --title "Purity Sapo theme QA $x"); echo "$out"; done';
+  assert.equal(await hook.call("bash", { command: safeLoop }), undefined);
+  // Real theme CLI push inside a loop stays blocked.
+  const badLoop = 'for x in a b; do sapo theme push --only "$x"; done';
+  assertRefused(await hook.call("bash", { command: badLoop }), "REFUSED_LEADER_THEME_CLI");
+});
+
+test("Hạng 4: quick-dispatch resets investigate budget and is allowed even when --title mentions theme CLI words", async () => {
+  const hook = makeHook();
+  const refusedCall = investigations()[3];
+  await spendBudget(hook);
+  assertInvestigateRefused(await hook.call(...refusedCall));
+  const qdCmd = 'node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs quick-dispatch --slug qd-sapo --title "Sapo theme audit" --task "Kiem tra sapo theme" --worker terminal-2334';
+  assert.equal(await hook.call("bash", { command: qdCmd }), undefined);
+  await hook.result(
+    "bash",
+    '{"cmd":"quick-dispatch","ok":true,"job":"261215-qd-sapo","round":1,"worker":"terminal-2334"}',
+    { input: { command: qdCmd } },
+  );
+  await spendBudget(hook);
+  assertInvestigateRefused(await hook.call(...refusedCall));
+});
+
+test("R3-2: leader-job.mjs answer/send/reap/restore mentioning theme CLI words are whitelisted while real theme CLI commands stay blocked", async () => {
+  const hook = makeHook();
+  const allowed = [
+    'out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs answer --job E:/Work/scratch/leader/j1 --text "Chay hrv theme push --nodelete xong bao cao"); echo "$out"',
+    'out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs send --job E:/Work/scratch/leader/j1 --text "Kiem tra sapo theme push trong log"); echo "$out"',
+    'out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs reap --leader terminal-7 --reason "don pane shopify theme cu"); echo "$out"',
+    'out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs restore --job E:/Work/scratch/leader/j1 --round 1 --file "snippets/hrv-theme.liquid"); echo "$out"',
+    'out=$(node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs admin-theme-approve --job E:/Work/scratch/leader/j1 --round 1 --shop demo --theme 123 --files "layout/theme.liquid" --owner-quote "ok hrv theme"); echo "$out"',
+  ];
+  for (const command of allowed) {
+    assert.equal(await hook.call("bash", { command }), undefined, `expected allowed: ${command}`);
+  }
+  const blocked = [
+    "hrv theme push --force",
+    "sapo theme push",
+    'node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs answer --job j1 --text "ok"; hrv theme push --force',
+    'node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs status && shopify theme push',
+  ];
+  for (const command of blocked) {
+    assertRefused(await hook.call("bash", { command }), "REFUSED_LEADER_THEME_CLI");
+  }
+});
+
+test("R3-6a: bash mcp-write resets investigate budget only when real submitted text >=16 chars (not key-only or short/unsubmitted input)", async () => {
+  const refusedCall = investigations()[4];
+  const nonDispatches = [
+    // Key-only Enter into running agent must NOT reset budget.
+    (hook) =>
+      hook.result("bash", '{"written":true,"run":{"state":"idle","runSeq":2}}', {
+        input: { command: 'mcp__antifan_browser_terminal_write \'{"sessionId":"terminal-12","key":"enter"}\'' },
+      }),
+    // Short submitted text (<16 visible chars) must NOT reset budget.
+    (hook) =>
+      hook.result("bash", '{"written":true,"run":{"state":"idle","runSeq":2}}', {
+        input: { command: 'mcp__antifan_browser_terminal_write \'{"sessionId":"terminal-12","input":"ok tiep\\r"}\'' },
+      }),
+    // Long input WITHOUT submit (\r or \n) must NOT reset budget.
+    (hook) =>
+      hook.result("bash", '{"written":true,"run":{"state":"idle","runSeq":2}}', {
+        input: { command: 'mcp__antifan_browser_terminal_write \'{"sessionId":"terminal-12","input":"Day la mot dong dai nhung khong co ky tu enter"}\'' },
+      }),
+  ];
+  for (const fn of nonDispatches) {
+    const hook = makeHook();
+    await spendBudget(hook);
+    assertInvestigateRefused(await hook.call(...refusedCall));
+    await fn(hook);
+    assertInvestigateRefused(await hook.call(...refusedCall));
+  }
+
+  // Real submitted message >=16 chars into live agent DOES reset budget.
+  const hookOk = makeHook();
+  await spendBudget(hookOk);
+  assertInvestigateRefused(await hookOk.call(...refusedCall));
+  await hookOk.result("bash", '{"written":true,"run":{"state":"idle","runSeq":2}}', {
+    input: { command: 'mcp__antifan_browser_terminal_write \'{"sessionId":"terminal-12","message":"Doc prompt va lam tiep vong 2 ngay"}\'' },
+  });
+  await spendBudget(hookOk);
+  assertInvestigateRefused(await hookOk.call(...refusedCall));
+});
+
+test("R3-6b: isSafeLeaderJobCliOnly blocks node -e/--eval/-p/-r code execution flags even when leader-job.mjs appears as an argument", async () => {
+  const hook = makeHook();
+  const bypasses = [
+    'out=$(node --eval="require(\'child_process\').execSync(\'hrv theme push\')" scripts/leader/leader-job.mjs status); echo "$out"',
+    'out=$(node -e "hrv theme push" scripts/leader/leader-job.mjs status); echo "$out"',
+    'out=$(node --print="hrv theme push" scripts/leader/leader-job.mjs status); echo "$out"',
+    'out=$(node -p "sapo theme push" scripts/leader/leader-job.mjs status); echo "$out"',
+    'out=$(node -r ./evil.js scripts/leader/leader-job.mjs answer --job j1 --text "hrv theme push"); echo "$out"',
+    'out=$(node --require=./evil.js scripts/leader/leader-job.mjs status --title "hrv theme push"); echo "$out"',
+  ];
+  for (const command of bypasses) {
+    assertRefused(await hook.call("bash", { command }), "REFUSED_LEADER_THEME_CLI");
+  }
+});

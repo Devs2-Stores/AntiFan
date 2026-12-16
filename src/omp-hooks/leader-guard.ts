@@ -764,10 +764,78 @@ function resolveLeadingAssignments(source: string): string {
   return source.slice(0, source.length - rest.length) + expanded;
 }
 
+const THEME_CLI_VERBS = new Set(["hrv", "haravan", "shopify", "sapo"]);
+const LEADER_JOB_SCRIPT_RE = /(?:^|[/\\])leader-job\.mjs$/i;
+const SHELL_CONTROL_WORDS = new Set(["for", "in", "do", "done", "if", "then", "else", "elif", "fi", "while", "until", "case", "esac", "select", "!"]);
+const SAFE_LEADER_WRAPPER_VERBS = new Set(["echo", "printf", "jq", "true", "false", "sleep", "cd", "pwd", "mkdir", "set-location", "sl"]);
+const LEADER_JOB_SAFE_SUBCMDS = new Set([
+  "init", "fill-task", "dispatch", "quick-dispatch", "help", "worker-status", "status", "next", "needs-me", "ready", "wait", "wait-any",
+  "validate-report", "lint-report", "record", "approve", "close", "abandon", "park", "read", "queue",
+  "assess", "models", "broadcast", "reply", "questions", "verify-adhoc", "verify-sheet", "worker",
+  "answer", "send", "reap", "restore", "deps", "load", "health", "probe",
+  "gate-create", "gate-resolve", "gates", "admin-theme-approve", "admin-theme-preflight",
+  "intake-check", "baseline-capture", "worktree-check", "worktree-clean", "lessons", "approve-push", "request-show",
+]);
+const NODE_CODE_EXEC_FLAG_RE = /^(?:-[a-z]*[epr]|--(?:eval|print|require|import|loader|experimental-loader)(?:=|$))/i;
+
+/**
+ * True only when a bash snippet exclusively orchestrates `node ...leader-job.mjs <subcmd>` (optionally inside a simple
+ * loop/substitution with safe echo/jq helpers) and NEVER invokes a theme CLI verb (`hrv`/`haravan`/`shopify`/`sapo`),
+ * nested shell, or arbitrary command — preventing false `REFUSED_LEADER_THEME_CLI` when `--title` mentions "Sapo theme".
+ */
+function isSafeLeaderJobCliOnly(source: string, depth = 0): boolean {
+  if (depth > 2) return false;
+  let sawLeaderJob = false;
+  for (const statement of shellStatements(source)) {
+    const spans = shellCodeSpans(statement.raw);
+    let strippedRaw = statement.raw;
+    for (const span of spans) {
+      if (!isSafeLeaderJobCliOnly(span, depth + 1)) return false;
+      sawLeaderJob = true;
+      strippedRaw = strippedRaw.replace(`$(${span})`, "__SUB__").replace(`\`${span}\``, "__SUB__");
+    }
+    const outerWords = spans.length > 0 ? (shellStatements(strippedRaw)[0]?.words ?? []) : statement.words;
+    let words = leadingCommand(outerWords);
+    while (words.length > 0 && SHELL_CONTROL_WORDS.has(words[0]!.toLowerCase())) {
+      const kw = words[0]!.toLowerCase();
+      if (kw === "for" || kw === "select") {
+        // Skip loop header `for x in a b c` (only variable + literal iteration list, never commands).
+        words = [];
+        break;
+      }
+      words = leadingCommand(words.slice(1));
+    }
+    if (words.length === 0) continue;
+    const head = words[0]!;
+    const verb = verbOf(head);
+    if (THEME_CLI_VERBS.has(verb) || NESTED_SHELLS[verb] === true || verb === "eval" || verb === "exec") return false;
+    if (verb === "node") {
+      const nodeArgs = words.slice(1);
+      const scriptIdxInArgs = nodeArgs.findIndex((w) => !w.startsWith("-"));
+      if (scriptIdxInArgs < 0) return false;
+      // Reject code-execution / preload flags (`-e`, `--eval`, `-p`, `--print`, `-r`, `--require`, `--import`, `--loader`)
+      // before the script path so `node --eval="..." leader-job.mjs` can never bypass theme-CLI refusal.
+      for (let i = 0; i < scriptIdxInArgs; i += 1) {
+        if (NODE_CODE_EXEC_FLAG_RE.test(nodeArgs[i]!)) return false;
+      }
+      const scriptArg = nodeArgs[scriptIdxInArgs]!;
+      if (!LEADER_JOB_SCRIPT_RE.test(scriptArg)) return false;
+      const subcmd = nodeArgs[scriptIdxInArgs + 1]?.toLowerCase() ?? "";
+      if (subcmd && !LEADER_JOB_SAFE_SUBCMDS.has(subcmd) && subcmd !== "--help" && subcmd !== "-h") return false;
+      sawLeaderJob = true;
+      continue;
+    }
+    if (SAFE_LEADER_WRAPPER_VERBS.has(verb)) continue;
+    return false;
+  }
+  return sawLeaderJob;
+}
+
 /** The refusal for a shell line or eval cell that runs the theme CLI with a write-class action. */
 function themeCliRefusal(source: string, kind: "bash" | "eval"): LeaderRefusal | null {
   const text = kind === "bash" ? resolveLeadingAssignments(source) : source;
   if (!mentionsThemeCli(text, { auth: false })) return null;
+  if (kind === "bash" && isSafeLeaderJobCliOnly(text)) return null;
   if (kind === "eval") {
     // `mentionsThemeCli` reads the cell as shell text, so a JS template literal or a prose "hrv" next to a
     // `${...}` looks like a hidden CLI call. The worker's cell reader tells a string handed to a process
@@ -1395,7 +1463,7 @@ export function investigationLabel(
   if (tool === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
     const cwd = typeof input.cwd === "string" && input.cwd.trim().length > 0 ? path.resolve(params.cwd, input.cwd.trim()) : params.cwd;
-    return shellInvestigation(command, cwd, env);
+    return shellInvestigation(resolveLeadingAssignments(command), cwd, env);
   }
   if (tool === "eval") return evalInvestigation(typeof input.code === "string" ? input.code : "", params.cwd, env);
   return null;
@@ -1635,6 +1703,94 @@ function visibleWriteText(args: Record<string, unknown>): string {
 
 /** A submitted `omp "@<prompt file>"` line: how a Leader hands a fresh worker its prompt file (`leader-job.mjs dispatch`). */
 const OMP_START_RE = /^omp(?:\.exe)?\s.*@[\w./\\:~-]/i;
+/** A submitted Agy launcher script (`launch-r1.ps1`, `launch-r2.ps1`, ...) written by `leader-job.mjs dispatch`. */
+const AGY_LAUNCH_RE = /(?:^|[\s"'&\\])(?:[A-Za-z]:[\\/][^"'\s]*?)?launch-r\d+\.ps1(?:\\?["']|\s|$)/i;
+const BASH_MCP_TERM_CREATE_RE = /^(?:.*[/\\])?mcp__antifan_browser_terminal_create$/i;
+const BASH_MCP_TERM_WRITE_RE = /^(?:.*[/\\])?mcp__antifan_browser_terminal_write$/i;
+
+function parseJsonObjectsFromText(raw: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const trimmed = raw.trim();
+  if (!trimmed) return out;
+  try {
+    const whole = JSON.parse(trimmed);
+    if (whole && typeof whole === "object" && !Array.isArray(whole)) {
+      out.push(whole as Record<string, unknown>);
+      return out;
+    }
+  } catch {
+    /* multi-line output: inspect individual JSON lines below */
+  }
+  for (const line of trimmed.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith("{") || !s.endsWith("}")) continue;
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        out.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      /* ignore non-JSON lines */
+    }
+  }
+  return out;
+}
+
+function classifyBashWorkerDispatchCommand(command: string): "leader-dispatch" | "mcp-create" | "mcp-write" | null {
+  const expanded = resolveLeadingAssignments(command);
+  for (const statement of shellStatements(expanded)) {
+    const words = leadingCommand(statement.words);
+    if (words.length === 0) continue;
+    const head = words[0]!;
+    const verb = verbOf(head);
+    if (verb === "node") {
+      const scriptIdx = words.findIndex((w, i) => i > 0 && LEADER_JOB_SCRIPT_RE.test(w));
+      const sub = scriptIdx > 0 ? words[scriptIdx + 1]?.toLowerCase() : "";
+      if (sub === "dispatch" || sub === "quick-dispatch") {
+        return "leader-dispatch";
+      }
+    }
+    if (BASH_MCP_TERM_CREATE_RE.test(head)) return "mcp-create";
+    if (BASH_MCP_TERM_WRITE_RE.test(head)) return "mcp-write";
+  }
+  return null;
+}
+
+function extractBashMcpWritePayload(command: string): Record<string, unknown> | null {
+  const expanded = resolveLeadingAssignments(command);
+  for (const statement of shellStatements(expanded)) {
+    const words = leadingCommand(statement.words);
+    if (words.length === 0 || !BASH_MCP_TERM_WRITE_RE.test(words[0]!)) continue;
+    const args = words.slice(1);
+    for (const token of args) {
+      const trimmed = token.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>;
+          }
+        } catch {
+          /* try CLI flags below */
+        }
+      }
+    }
+    const parsedFlags: Record<string, unknown> = {};
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if ((arg === "--input" || arg === "--text" || arg === "--message" || arg === "--key") && i + 1 < args.length) {
+        parsedFlags[arg.slice(2)] = args[i + 1]!;
+        i += 1;
+      } else if (/^--(input|text|message|key)=/.test(arg)) {
+        const eq = arg.indexOf("=");
+        parsedFlags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      }
+    }
+    if (Object.keys(parsedFlags).length > 0) return parsedFlags;
+    return {};
+  }
+  return null;
+}
 
 /**
  * A `tool_result` that shows the Leader handed work to a worker, judged on the result as well as the
@@ -1643,16 +1799,49 @@ const OMP_START_RE = /^omp(?:\.exe)?\s.*@[\w./\\:~-]/i;
  * - `terminal.write` confirmed (`written` strictly true) whose text (`input`, `text` or `message`) has at
  *   least `LEADER_DISPATCH_MIN_CHARS` visible characters, submitted (`input` / `text` end with a line break;
  *   `message` always is), and whose target runs an agent: the result's pre-write `run` is present, not
- *   `ended` and not stale - or the text is a submitted `omp ... @<prompt file>` start.
- * Keys alone, a short or unsubmitted text, a text typed into a bare shell and unreadable arguments do not count.
+ *   `ended` and not stale - or the text is a submitted `omp ... @<prompt file>` or Agy `launch-rN.ps1` start;
+ * - `bash` executing `node ...leader-job.mjs dispatch` (stdout JSON `cmd:"dispatch"` + `ok:true` or `queued:true`)
+ *   or the `mcp__antifan_browser_terminal_{create,write}` wrapper with matching confirmed result JSON.
+ * Keys alone, a short or unsubmitted text, a text typed into a bare shell, spoofed echo and unreadable arguments do not count.
  */
 function isWorkerDispatch(event: Record<string, unknown>): boolean {
   if (event.isError === true) return false;
   const call = resolveCall(String(event.toolName ?? ""), record(event.input));
+  const rawContent = contentText(event.content);
+
+  if (call.tool === "bash") {
+    const command = typeof call.input.command === "string" ? call.input.command : "";
+    const kind = classifyBashWorkerDispatchCommand(command);
+    if (kind === null) return false;
+    const objs = parseJsonObjectsFromText(rawContent);
+    if (objs.length === 0) return false;
+    if (kind === "leader-dispatch") {
+      return objs.some(
+        (obj) =>
+          (obj.cmd === "dispatch" || obj.cmd === "quick-dispatch") &&
+          (obj.ok === true || (obj.queued === true && typeof obj.ticketId === "string" && obj.ticketId.length > 0)),
+      );
+    }
+    if (kind === "mcp-create") {
+      return objs.some((obj) => obj.reused !== true && typeof obj.sessionId === "string" && obj.sessionId.length > 0);
+    }
+    // kind === "mcp-write": judge the actual submitted payload text (never raw command length).
+    const payload = extractBashMcpWritePayload(command);
+    if (!payload) return false;
+    const text = visibleWriteText(payload);
+    if (Array.from(text).length < LEADER_DISPATCH_MIN_CHARS) return false;
+    return objs.some((obj) => {
+      if (obj.written !== true) return false;
+      const run = record(obj.run);
+      const agentRuns = typeof run.state === "string" && run.state !== "ended" && run.stale !== true;
+      return agentRuns || OMP_START_RE.test(text) || AGY_LAUNCH_RE.test(text);
+    });
+  }
+
   if (call.tool !== "terminal_create" && call.tool !== "terminal_write") return false;
   let result: Record<string, unknown>;
   try {
-    result = record(JSON.parse(contentText(event.content)));
+    result = record(JSON.parse(rawContent));
   } catch {
     return false;
   }
@@ -1662,7 +1851,7 @@ function isWorkerDispatch(event: Record<string, unknown>): boolean {
   if (Array.from(text).length < LEADER_DISPATCH_MIN_CHARS) return false;
   const run = record(result.run);
   const agentRuns = typeof run.state === "string" && run.state !== "ended" && run.stale !== true;
-  return agentRuns || OMP_START_RE.test(text);
+  return agentRuns || OMP_START_RE.test(text) || AGY_LAUNCH_RE.test(text);
 }
 
 // ---------------------------------------------------------------------------
