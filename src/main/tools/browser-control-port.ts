@@ -2844,6 +2844,9 @@ class CompareBudget {
  * height reuses it instead of walking again. A truncated walk is never recorded.
  */
 export const NORMALIZATION_SCROLL_CASCADE_BUDGET_MS = 10_000;
+export const OWNED_DOM_WRITE_BEGIN_EVENT = '__antifan:owned-dom-write-begin';
+export const OWNED_DOM_WRITE_END_EVENT = '__antifan:owned-dom-write-end';
+export const DOM_MUTATION_FLUSH_EVENT = '__antifan:dom-mutation-flush';
 const SCROLL_CASCADE_DWELL_MS = 60;
 const SCROLL_CASCADE_STEP_PX = 800;
 
@@ -2855,6 +2858,19 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
     const records = [];
     const record = (el, attr) => {
       if (el && typeof el.getAttribute === 'function') records.push({ el, attr, prev: el.getAttribute(attr) });
+    };
+    const dispatchOwnedEvent = (name) => {
+      try {
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+          document.dispatchEvent(new Event(name));
+        }
+      } catch {}
+    };
+    // Synchronous DOM writes owned by AntiFan are bracketed so the tab preload's
+    // MutationObserver discards only these records via takeRecords(), never page mutations.
+    const withOwnedDomWrite = (fn) => {
+      dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)});
+      try { fn(); } finally { dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)}); }
     };
     // MessageChannel yields are not subject to background-tab timer clamping, so
     // the dwell between scroll steps stays wall-clock short where setTimeout
@@ -2872,27 +2888,47 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
     let scrollCascadeComplete = true;
     let scrollCascadeReused = false;
     try {
-      // 1. Dismiss backdrop / modal / popups with inline display only.
-      const popups = document.querySelectorAll('.modal, .modal-backdrop, .modal-coupon--backdrop, .fancybox-overlay, .popup-content, #fake-order-popup, #haravan-notification, .loomline-modal-backdrop, [class*="modal-backdrop"]');
-      for (let i = 0; i < popups.length; i++) {
-        const el = popups[i];
-        record(el, 'style');
-        try { el.style.setProperty('display', 'none', 'important'); } catch {}
-      }
-      // 2. Body/document scroll-lock classes and inline overrides.
-      const roots = [document.body, document.documentElement];
-      for (let i = 0; i < roots.length; i++) {
-        const el = roots[i];
-        if (!el) continue;
-        record(el, 'class');
-        record(el, 'style');
-        try {
-          el.classList.remove('modal-open', 'mainBody-modalshow', 'layoutProduct_scroll');
-          el.style.removeProperty('overflow');
-          el.style.removeProperty('position');
-        } catch {}
-      }
+      withOwnedDomWrite(() => {
+        // 1. Dismiss visible backdrop / modal / popups with inline display only.
+        //    Skip elements that are already display:none so static hidden Bootstrap
+        //    modals are never mutated at all.
+        const popups = document.querySelectorAll('.modal, .modal-backdrop, .modal-coupon--backdrop, .fancybox-overlay, .popup-content, #fake-order-popup, #haravan-notification, .loomline-modal-backdrop, [class*="modal-backdrop"]');
+        for (let i = 0; i < popups.length; i++) {
+          const el = popups[i];
+          let alreadyHidden = false;
+          try {
+            if (typeof window.getComputedStyle === 'function') {
+              const cs = window.getComputedStyle(el);
+              if (cs && cs.display === 'none') alreadyHidden = true;
+            }
+          } catch {}
+          if (alreadyHidden) continue;
+          record(el, 'style');
+          try { el.style.setProperty('display', 'none', 'important'); } catch {}
+        }
+        // 2. Body/document scroll-lock classes and inline overrides.
+        const lockClasses = ['modal-open', 'mainBody-modalshow', 'layoutProduct_scroll'];
+        const roots = [document.body, document.documentElement];
+        for (let i = 0; i < roots.length; i++) {
+          const el = roots[i];
+          if (!el) continue;
+          const hasLockClass = Boolean(el.classList && lockClasses.some((c) => el.classList.contains(c)));
+          const hasInlineLock = Boolean(el.style && typeof el.style.getPropertyValue === 'function' && (el.style.getPropertyValue('overflow') || el.style.getPropertyValue('position')));
+          if (hasLockClass) {
+            record(el, 'class');
+            try { el.classList.remove('modal-open', 'mainBody-modalshow', 'layoutProduct_scroll'); } catch {}
+          }
+          if (hasInlineLock) {
+            record(el, 'style');
+            try {
+              el.style.removeProperty('overflow');
+              el.style.removeProperty('position');
+            } catch {}
+          }
+        }
+      });
       // 3. Cascade scroll for lazy/Livewire hydration, then return to origin.
+      //    Runs outside withOwnedDomWrite so real hydration mutations remain visible.
       //    The deadline keeps a pathological document inside the outer
       //    normalization bound; a truncated pass is reported, not hidden.
       try {
@@ -2920,43 +2956,46 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
         if (document.documentElement) { document.documentElement.scrollTop = 0; document.documentElement.scrollLeft = 0; }
         if (document.body) { document.body.scrollTop = 0; document.body.scrollLeft = 0; }
       } catch {}
-      // 4. Carousel/slider tracks: inline transform/transition only.
-      const carouselClasses = ['s-content', 'swiper-wrapper', 'slick-track', 'owl-stage', 'flickity-slider', 'carousel-inner'];
-      for (let c = 0; c < carouselClasses.length; c++) {
-        const els = document.getElementsByClassName(carouselClasses[c]);
-        for (let i = 0; i < els.length; i++) {
-          const el = els[i];
-          if (!el || !el.style) continue;
-          record(el, 'style');
-          try {
-            el.style.setProperty('transform', 'matrix(1, 0, 0, 1, 0, 0)', 'important');
-            el.style.setProperty('transition', 'none', 'important');
-          } catch {}
-        }
-      }
-      // 5. Pagination dots: active-state normalization (class/aria only).
-      const dotClasses = ['slider-dots', 'nav-dots', 'slick-dots', 'swiper-pagination', 'carousel-indicators', 'dots'];
-      for (let c = 0; c < dotClasses.length; c++) {
-        const containers = document.getElementsByClassName(dotClasses[c]);
-        for (let i = 0; i < containers.length; i++) {
-          const dots = Array.from(containers[i].children || []);
-          for (let d = 0; d < dots.length; d++) {
-            const dot = dots[d];
-            record(dot, 'class');
-            record(dot, 'aria-selected');
+      withOwnedDomWrite(() => {
+        // 4. Carousel/slider tracks: inline transform/transition only.
+        const carouselClasses = ['s-content', 'swiper-wrapper', 'slick-track', 'owl-stage', 'flickity-slider', 'carousel-inner'];
+        for (let c = 0; c < carouselClasses.length; c++) {
+          const els = document.getElementsByClassName(carouselClasses[c]);
+          for (let i = 0; i < els.length; i++) {
+            const el = els[i];
+            if (!el || !el.style) continue;
+            record(el, 'style');
             try {
-              if (d === 0) {
-                dot.classList.add('active');
-                if (dot.getAttribute('aria-selected') !== null) dot.setAttribute('aria-selected', 'true');
-              } else {
-                dot.classList.remove('active');
-                if (dot.getAttribute('aria-selected') !== null) dot.setAttribute('aria-selected', 'false');
-              }
+              el.style.setProperty('transform', 'matrix(1, 0, 0, 1, 0, 0)', 'important');
+              el.style.setProperty('transition', 'none', 'important');
             } catch {}
           }
         }
-      }
+        // 5. Pagination dots: active-state normalization (class/aria only).
+        const dotClasses = ['slider-dots', 'nav-dots', 'slick-dots', 'swiper-pagination', 'carousel-indicators', 'dots'];
+        for (let c = 0; c < dotClasses.length; c++) {
+          const containers = document.getElementsByClassName(dotClasses[c]);
+          for (let i = 0; i < containers.length; i++) {
+            const dots = Array.from(containers[i].children || []);
+            for (let d = 0; d < dots.length; d++) {
+              const dot = dots[d];
+              record(dot, 'class');
+              record(dot, 'aria-selected');
+              try {
+                if (d === 0) {
+                  dot.classList.add('active');
+                  if (dot.getAttribute('aria-selected') !== null) dot.setAttribute('aria-selected', 'true');
+                } else {
+                  dot.classList.remove('active');
+                  if (dot.getAttribute('aria-selected') !== null) dot.setAttribute('aria-selected', 'false');
+                }
+              } catch {}
+            }
+          }
+        }
+      });
     } catch {}
+    dispatchOwnedEvent(${JSON.stringify(DOM_MUTATION_FLUSH_EVENT)});
     try { channel.port1.close(); channel.port2.close(); } catch {}
     registry[TXN] = records;
     return { applied: true, recorded: records.length, scrollCascadeComplete, scrollCascadeReused };
@@ -2964,20 +3003,32 @@ export function buildReversibleNormalizationApplyScript(txnId: string, cascadeBu
 }
 
 /** Replay this transaction's normalization records in reverse order. */
-function buildReversibleNormalizationRestoreScript(txnId: string): string {
+export function buildReversibleNormalizationRestoreScript(txnId: string): string {
   return `(() => {
     const TXN = ${JSON.stringify(txnId)};
     const registry = window.${REVERSIBLE_DOM_TXN_GLOBAL};
     const records = registry ? registry[TXN] : undefined;
     if (!records) return { restored: true, alreadyRestored: true, failed: 0 };
-    let failed = 0;
-    for (let i = records.length - 1; i >= 0; i--) {
-      const r = records[i];
+    const dispatchOwnedEvent = (name) => {
       try {
-        if (!r || !r.el || typeof r.el.setAttribute !== 'function') continue;
-        if (r.prev === null || r.prev === undefined) r.el.removeAttribute(r.attr);
-        else r.el.setAttribute(r.attr, r.prev);
-      } catch { failed++; }
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+          document.dispatchEvent(new Event(name));
+        }
+      } catch {}
+    };
+    let failed = 0;
+    dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_BEGIN_EVENT)});
+    try {
+      for (let i = records.length - 1; i >= 0; i--) {
+        const r = records[i];
+        try {
+          if (!r || !r.el || typeof r.el.setAttribute !== 'function') continue;
+          if (r.prev === null || r.prev === undefined) r.el.removeAttribute(r.attr);
+          else r.el.setAttribute(r.attr, r.prev);
+        } catch { failed++; }
+      }
+    } finally {
+      dispatchOwnedEvent(${JSON.stringify(OWNED_DOM_WRITE_END_EVENT)});
     }
     if (failed === 0) delete registry[TXN];
     return { restored: true, alreadyRestored: false, failed };
@@ -9663,19 +9714,33 @@ export class BrowserControlPort {
         `css metrics (${tabId})`,
         () =>
           this.host.evalJs(
-            `(() => ({
-              vw: window.innerWidth || document.documentElement.clientWidth || 0,
-              vh: window.innerHeight || document.documentElement.clientHeight || 0,
-              dh: document.documentElement.scrollHeight || document.body.scrollHeight || 0,
-              sx: window.scrollX || window.pageXOffset || 0,
-              sy: window.scrollY || window.pageYOffset || 0,
-            }))()`,
+            `(() => {
+              let flushed = false;
+              try {
+                if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+                  flushed = !document.dispatchEvent(new Event(${JSON.stringify(DOM_MUTATION_FLUSH_EVENT)}, { cancelable: true }));
+                }
+              } catch {}
+              return {
+                vw: window.innerWidth || document.documentElement.clientWidth || 0,
+                vh: window.innerHeight || document.documentElement.clientHeight || 0,
+                dh: document.documentElement.scrollHeight || document.body.scrollHeight || 0,
+                sx: window.scrollX || window.pageXOffset || 0,
+                sy: window.scrollY || window.pageYOffset || 0,
+                flushed,
+              };
+            })()`,
             tabId,
             txn.paneId
           ),
         EVAL_BOUND_MS
       );
-      const o = raw as { vw?: unknown; vh?: unknown; dh?: unknown; sx?: unknown; sy?: unknown };
+      const o = raw as { vw?: unknown; vh?: unknown; dh?: unknown; sx?: unknown; sy?: unknown; flushed?: unknown };
+      // If a pre-window debounced mutation was just flushed to IPC, give the
+      // main-process handler one brief beat to land before openMutationWindow.
+      if (o?.flushed === true) {
+        await txn.budget.sleep(20, `mutation flush settle (${tabId})`).catch(() => {});
+      }
       if (typeof o.vw === 'number' && Number.isFinite(o.vw) && o.vw > 0) {
         return {
           vw: o.vw,

@@ -564,8 +564,14 @@ window.addEventListener(
     return !isNoOpAttributeWrite(m);
   };
 
+  const OWNED_DOM_WRITE_BEGIN_EVENT = '__antifan:owned-dom-write-begin';
+  const OWNED_DOM_WRITE_END_EVENT = '__antifan:owned-dom-write-end';
+  const DOM_MUTATION_FLUSH_EVENT = '__antifan:dom-mutation-flush';
+
   try {
-    const observer = new MutationObserver((mutations) => {
+    let ownedDomWriteDepth = 0;
+    const processRecords = (mutations: MutationRecord[]) => {
+      if (!mutations.length) return;
       if (document.visibilityState === 'hidden') {
         // A hidden tab often only sees our own screenshot guard being added and removed.
         if (!dirtyWhileHidden) dirtyWhileHidden = mutations.some(isMeaningfulMutation);
@@ -574,6 +580,32 @@ window.addEventListener(
       const first = mutations.find(isMeaningfulMutation);
       if (first) {
         notifyMutation(describeMutation(first));
+      }
+    };
+    const observer = new MutationObserver((mutations) => {
+      if (ownedDomWriteDepth > 0) return;
+      processRecords(mutations);
+    });
+    document.addEventListener(OWNED_DOM_WRITE_BEGIN_EVENT, () => {
+      // Preserve any real page mutations queued before our synchronous owned write.
+      if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
+      ownedDomWriteDepth += 1;
+      // Fail closed: an unmatched begin must never silence the observer past this turn.
+      queueMicrotask(() => { ownedDomWriteDepth = 0; });
+    });
+    document.addEventListener(OWNED_DOM_WRITE_END_EVENT, () => {
+      if (ownedDomWriteDepth > 0) {
+        // Discard only the records produced synchronously inside our owned write.
+        observer.takeRecords();
+        ownedDomWriteDepth -= 1;
+      }
+    });
+    document.addEventListener(DOM_MUTATION_FLUSH_EVENT, (ev) => {
+      if (ownedDomWriteDepth === 0) processRecords(observer.takeRecords());
+      if (mutationDebounceTimer) {
+        clearTimeout(mutationDebounceTimer);
+        flushMutation();
+        if (ev && ev.cancelable) ev.preventDefault();
       }
     });
     document.addEventListener('visibilitychange', () => {

@@ -18,7 +18,14 @@ import * as vm from 'node:vm';
 // @ts-ignore jsdom ships no type declarations (same as theme-qa-automation-stack.test.ts)
 import { JSDOM } from 'jsdom';
 import { DEFAULT_DOM_QUIET_IGNORE } from '../../src/main/verification/capture-settle';
-import { DEFAULT_STOREFRONT_WIDGETS } from '../../src/main/tools/browser-control-port';
+import {
+  DEFAULT_STOREFRONT_WIDGETS,
+  DOM_MUTATION_FLUSH_EVENT,
+  OWNED_DOM_WRITE_BEGIN_EVENT,
+  OWNED_DOM_WRITE_END_EVENT,
+  buildReversibleNormalizationApplyScript,
+  buildReversibleNormalizationRestoreScript,
+} from '../../src/main/tools/browser-control-port';
 
 const PRELOAD = path.join(__dirname, '..', '..', 'src', 'preload', 'tab-preload.js');
 
@@ -332,5 +339,73 @@ describe('tab preload DOM mutation report', () => {
       if (origInnerText) Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', origInnerText);
       else delete dom.window.HTMLElement.prototype.innerText;
     }
+  });
+
+  it('ignores AntiFan-owned reversible normalization apply/restore on .modal while preserving real page mutations before and after', async () => {
+    const doc = dom.window.document;
+    dom.window.MessageChannel = MessageChannel;
+    const styleTag = doc.createElement('style');
+    styleTag.textContent = '.modal { display: none; } .modal.show { display: block; }';
+    doc.head.appendChild(styleTag);
+    const hiddenModal = doc.createElement('div');
+    hiddenModal.id = 'shop-modal-contact';
+    hiddenModal.className = 'modal fade';
+    const visibleModal = doc.createElement('div');
+    visibleModal.id = 'accountModal';
+    visibleModal.className = 'modal show';
+    doc.body.classList.add('modal-open');
+    doc.body.appendChild(hiddenModal);
+    doc.body.appendChild(visibleModal);
+    await drain();
+    sent.length = 0;
+    samples.length = 0;
+
+    // 1. Reversible normalization apply + restore must emit 0 dom-mutation reports.
+    await vm.runInContext(buildReversibleNormalizationApplyScript('txn-preload-1'), dom.getInternalVMContext());
+    assert.strictEqual(hiddenModal.getAttribute('style'), null, 'already-hidden modal must not be written');
+    assert.ok(visibleModal.getAttribute('style')?.includes('display: none'), 'visible modal must be hidden');
+    assert.strictEqual(doc.body.classList.contains('modal-open'), false, 'body modal-open must be removed');
+    await drain();
+    assert.strictEqual(mutationReports(), 0, 'normalization apply must not report dom-mutation');
+
+    vm.runInContext(buildReversibleNormalizationRestoreScript('txn-preload-1'), dom.getInternalVMContext());
+    assert.strictEqual(visibleModal.getAttribute('style'), null, 'visible modal style must be restored');
+    assert.strictEqual(doc.body.classList.contains('modal-open'), true, 'body modal-open must be restored');
+    await drain();
+    assert.strictEqual(mutationReports(), 0, 'normalization restore must not report dom-mutation');
+
+    // 2. A real page mutation queued immediately before begin must be preserved (never swallowed).
+    doc.querySelector('header').classList.add('real-before');
+    doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_BEGIN_EVENT));
+    visibleModal.style.setProperty('display', 'none', 'important');
+    doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_END_EVENT));
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'real mutation before owned write must still be reported');
+    assert.ok(samples[0]?.sample?.includes('header.site-header.real-before'));
+
+    // 3. An unmatched begin fails closed at the microtask boundary and never silences subsequent page mutations.
+    sent.length = 0;
+    samples.length = 0;
+    doc.dispatchEvent(new dom.window.Event(OWNED_DOM_WRITE_BEGIN_EVENT));
+    await new Promise<void>((r) => queueMicrotask(r));
+    await new Promise<void>((r) => queueMicrotask(r));
+    doc.querySelector('header').classList.add('after-unmatched-begin');
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'observer must recover after an unmatched begin');
+
+    // 4. DOM_MUTATION_FLUSH_EVENT immediately flushes a pending debounced report and cancels the event.
+    sent.length = 0;
+    samples.length = 0;
+    const noopFlush = new dom.window.Event(DOM_MUTATION_FLUSH_EVENT, { cancelable: true });
+    assert.strictEqual(doc.dispatchEvent(noopFlush), true, 'flush with nothing pending must not cancel');
+    assert.strictEqual(mutationReports(), 0);
+
+    doc.querySelector('header').classList.add('pending-flush');
+    // Flush without advancing setTimeout queue — must send immediately.
+    const activeFlush = new dom.window.Event(DOM_MUTATION_FLUSH_EVENT, { cancelable: true });
+    assert.strictEqual(doc.dispatchEvent(activeFlush), false, 'flush with pending mutation must cancel event');
+    assert.strictEqual(mutationReports(), 1, 'flush must deliver pending mutation immediately without waiting on debounce timer');
+    await drain();
+    assert.strictEqual(mutationReports(), 1, 'flushed timer must not fire a second time');
   });
 });
