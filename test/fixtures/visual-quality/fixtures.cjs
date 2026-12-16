@@ -424,6 +424,49 @@ module.exports = [
   { id: 'control-height-band-good', thresholds: true, html: kit('control-height-band-good'), expect: { control: true } },
   { id: 'wrapped-label-bad', thresholds: true, html: kit('wrapped-label-bad'), expect: { rules: ['wrapped-label'] } },
   { id: 'wrapped-label-good', thresholds: true, html: kit('wrapped-label-good'), expect: { control: true } },
+  {
+    id: 'wrapped-label-accordion-good',
+    thresholds: true,
+    html: page(`<main style="padding:16px">
+<h1>Câu hỏi thường gặp</h1>
+<section>
+  <h3 style="margin:0;font-size:18px;line-height:1.4">
+    <button type="button" aria-expanded="false" aria-controls="faq-a1" style="width:220px;min-height:48px;padding:12px;border:1px solid #111;background:#fff;color:#111;font:inherit;text-align:left;cursor:pointer">Chính sách đổi trả và bảo hành sản phẩm nội thất có áp dụng cho hàng đặt riêng không?</button>
+  </h3>
+  <div id="faq-a1" hidden><p>Có áp dụng theo điều kiện bảo hành.</p></div>
+  <details style="margin-top:12px">
+    <summary role="button" style="width:220px;min-height:48px;padding:12px;border:1px solid #111;background:#fff;color:#111;font-size:16px;line-height:1.4;cursor:pointer">Thời gian giao hàng toàn quốc và lắp đặt tại nhà mất bao nhiêu ngày?</summary>
+    <p>3 đến 5 ngày làm việc.</p>
+  </details>
+  <details style="margin-top:12px">
+    <summary style="width:220px;min-height:48px;padding:8px;border:1px solid #111;background:#fff;color:#111;font-size:16px;line-height:1.4;cursor:pointer"><button type="button" style="width:100%;min-height:44px;border:0;background:transparent;color:#111;font:inherit;text-align:left;cursor:pointer">Hướng dẫn vệ sinh và bảo quản gỗ tự nhiên đúng cách tại nhà</button></summary>
+    <p>Lau bằng khăn ẩm mềm.</p>
+  </details>
+</section>
+</main>`),
+    expect: { absent: ['wrapped-label'] },
+  },
+  {
+    id: 'wrapped-label-cta-aria-outside-heading-bad',
+    thresholds: true,
+    html: page(`<main style="padding:16px">
+<h1>Danh mục sản phẩm</h1>
+<div style="margin-top:12px">
+  <button type="button" aria-expanded="false" aria-controls="filter-panel" style="width:110px;min-height:44px;padding:6px 8px;border:1px solid #111;background:#fff;color:#111;font-size:16px;line-height:1.4;cursor:pointer">Lọc sản phẩm theo danh mục</button>
+</div>
+<div id="filter-panel" hidden></div>
+</main>`),
+    expect: { rules: ['wrapped-label'] },
+  },
+  {
+    id: 'wrapped-label-heading-button-no-aria-bad',
+    thresholds: true,
+    html: page(`<main style="padding:16px">
+<h1>Sản phẩm nổi bật</h1>
+<h3 style="margin:12px 0 0"><button type="button" style="width:100px;min-height:44px;padding:6px 8px;border:1px solid #111;background:#fff;color:#111;font-size:16px;line-height:1.4;cursor:pointer">Xem tất cả sản phẩm mới</button></h3>
+</main>`),
+    expect: { rules: ['wrapped-label'] },
+  },
   { id: 'tap-target-hit-area-bad', thresholds: true, html: kit('tap-target-hit-area-bad'), expect: { rules: ['tap-target-tiny'], viewports: ['mobile'], absentBy: { desktop: ['tap-target-tiny'] } } },
   { id: 'tap-target-hit-area-good', thresholds: true, html: kit('tap-target-hit-area-good'), expect: { control: true } },
   { id: 'icon-stroke-mismatch-bad', thresholds: true, html: kit('icon-stroke-bad'), expect: { rules: ['icon-stroke-mismatch'] } },

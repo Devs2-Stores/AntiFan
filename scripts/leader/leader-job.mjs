@@ -1024,14 +1024,25 @@ function resolveJobDir(arg) {
   return dir;
 }
 
+function readJobJson(dir) {
+  const file = path.join(dir, "job.json");
+  let lastErr = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (e) {
+      lastErr = e;
+      const retryable = e instanceof SyntaxError || ["EPERM", "EBUSY", "EACCES", "ENOENT"].includes(e?.code);
+      if (!retryable || attempt >= 5) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+    }
+  }
+  throw new CliError(EXIT.USAGE, `job.json is not valid JSON: ${lastErr?.message ?? "unreadable"}`);
+}
+
 function loadJob(flags) {
   const dir = resolveJobDir(req(flags, "job"));
-  let job;
-  try {
-    job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
-  } catch (e) {
-    throw new CliError(EXIT.USAGE, `job.json is not valid JSON: ${e.message}`);
-  }
+  const job = readJobJson(dir);
   if (job.schema !== JOB_SCHEMA) throw new CliError(EXIT.USAGE, `job.json schema is ${JSON.stringify(job.schema)}, expected ${JOB_SCHEMA}`);
   return { dir, job };
 }
@@ -1158,7 +1169,7 @@ function stateAfterFailure(job, round) {
  */
 function settledState(job) {
   const last = job.rounds.at(-1);
-  if (!last) return "settled";
+  if (!last) return job?.state && job.state !== "dispatched" ? job.state : "open";
   if (last.kind === "review") return stateWithoutReview(job, last);
   if (last.kind === "close") return job.approvedAt ? "user-approved" : "settled";
   return "settled";
@@ -4181,9 +4192,60 @@ function registerLeaderWaiter(leader, cmd) {
   return cleanup;
 }
 
-async function cmdWait(flags, opts = {}) {
+const WAIT_TERMINAL_QUEUE_FAILURE_EVENTS = new Set(["expired", "cancelled", "failed"]);
+
+function normJobDirKey(dir) {
+  return typeof dir === "string" && dir ? path.resolve(dir).replace(/\\/g, "/").toLowerCase() : "";
+}
+
+function activeQueueTicketsForJob(queueDir, jobDir) {
+  const key = normJobDirKey(jobDir);
+  if (!key) return [];
+  const snap = readSpawnQueueSnapshot({ queueDir, jobDir });
+  const active = [...snap.pending, ...snap.spawning];
+  const seenIds = new Set(active.map((t) => t.ticketId));
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(queueDir, "queue.json"), "utf8"));
+    if (Array.isArray(raw?.tickets)) {
+      for (const t of raw.tickets) {
+        if (!t || t.status !== "queued" || seenIds.has(t.ticketId)) continue;
+        if (normJobDirKey(t.jobDir) !== key) continue;
+        seenIds.add(t.ticketId);
+        active.push(t);
+      }
+    }
+  } catch {}
+  return active;
+}
+
+/**
+ * Decide how `wait` should react when `openRoundsOf(job)` is empty so an undispatched (`open`),
+ * spawn-queued, or zero-round job never falsely emits `all-settled`.
+ */
+export function classifyWaitNoOpenRounds(job, activeTickets = []) {
+  if (Array.isArray(activeTickets) && activeTickets.length > 0) {
+    return { action: "wait-queue", tickets: activeTickets };
+  }
+  const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
+  const last = rounds.at(-1) ?? null;
+  if (last?.deadAt) return { action: "dead", round: last };
+  if (job?.state === "closed") return { action: "settled" };
+  if (!last || job?.state === "open" || !last.settledAt) {
+    return {
+      action: "not-dispatched",
+      reason: `job ${job?.job ?? "?"} is in state ${JSON.stringify(job?.state ?? null)} with ${rounds.length} round(s) and no active spawn-queue ticket — nothing has settled yet`,
+    };
+  }
+  return { action: "settled" };
+}
+
+export async function cmdWait(flags, opts = {}) {
   const { dir, job: initialJob } = loadJob(flags);
   const runsDir = runsDirOf(flags);
+  const spawnQueueDir = spawnQueueDirOf(flags);
+  const normDirKey = normJobDirKey(dir);
+  const waitStartedAt = Date.now() - 1;
+  const seenQueuedTicketIds = new Set();
   const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
   const agyDataDir = one(flags, "agy-data-dir") || defaultAgyDataDir();
   const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
@@ -4214,6 +4276,17 @@ async function cmdWait(flags, opts = {}) {
   const started = Date.now();
   const waiterLeader = !opts.skipWaiter ? (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || initialJob.leader?.terminal || null) : null;
   const cleanupWaiter = waiterLeader ? registerLeaderWaiter(waiterLeader, "wait") : () => {};
+  const findTerminalQueueFailure = () => {
+    const evs = readSpawnQueueEvents({ queueDir: spawnQueueDir, sinceAt: waitStartedAt });
+    return (
+      evs.find(
+        (e) =>
+          e &&
+          WAIT_TERMINAL_QUEUE_FAILURE_EVENTS.has(e.event) &&
+          (seenQueuedTicketIds.has(e.ticketId) || normJobDirKey(e.jobDir) === normDirKey),
+      ) ?? null
+    );
+  };
   function settled(job) {
     emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
     const last = job.rounds.at(-1);
@@ -4233,11 +4306,94 @@ async function cmdWait(flags, opts = {}) {
     }
     const open = openRoundsOf(job);
     if (!open.length) {
-      const last = job.rounds.at(-1);
-      if (last?.deadAt) {
+      const activeTickets = activeQueueTicketsForJob(spawnQueueDir, dir);
+      const emptyVerdict = classifyWaitNoOpenRounds(job, activeTickets);
+      if (emptyVerdict.action === "wait-queue") {
+        for (const t of activeTickets) {
+          if (t?.ticketId) seenQueuedTicketIds.add(t.ticketId);
+        }
+        if (!opts.skipWaiter && activeTickets.some((t) => t.source === "leader-dispatch" && t.status === "queued")) {
+          try {
+            if (typeof opts.drainQueue === "function") await opts.drainQueue(flags);
+            else await drainLeaderDispatchQueue(flags, { silent: true });
+          } catch {
+            // Best-effort drain; keep watching if host pressure or pane limit still holds.
+          }
+          const refreshed = loadJob(flags).job;
+          if (openRoundsOf(refreshed).length > 0) continue;
+        }
+        const failEv = findTerminalQueueFailure();
+        if (failEv) {
+          const evName =
+            failEv.event === "expired" ? "spawn-expired" : failEv.event === "cancelled" ? "spawn-cancelled" : "spawn-failed";
+          emit({
+            cmd: "wait",
+            event: evName,
+            job: job.job,
+            state: job.state,
+            ticketId: failEv.ticketId,
+            ...(failEv.reason ? { reason: failEv.reason } : {}),
+            ...(failEv.error ? { error: failEv.error } : {}),
+          });
+          return failEv.event === "cancelled" ? EXIT.REFUSED : EXIT.STALLED;
+        }
+        const remainingTickets = activeQueueTicketsForJob(spawnQueueDir, dir);
+        if (Date.now() - started >= timeoutMs) {
+          emit({
+            cmd: "wait",
+            event: "timeout",
+            job: job.job,
+            state: job.state,
+            pending: [],
+            queuedTickets: remainingTickets.map(compactQueueTicket),
+            note: "still waiting in FIFO spawn queue for host resources; no round has started yet",
+          });
+          return EXIT.TIMEOUT;
+        }
+        const sleepMs = Math.max(10, Math.min(pollMs, timeoutMs - (Date.now() - started)));
+        await waitForJobChange({
+          jobsRoot: path.dirname(dir),
+          blocked: [],
+          queueDir: spawnQueueDir,
+          inboxFile: leaderInboxPathFor(job.leader?.terminal),
+          extraDirs: [dir],
+          pollMs: sleepMs,
+          signal: opts.signal,
+        });
+        if (opts.signal?.aborted) return;
+        continue;
+      }
+      if (seenQueuedTicketIds.size > 0) {
+        const failEv = findTerminalQueueFailure();
+        if (failEv) {
+          const evName =
+            failEv.event === "expired" ? "spawn-expired" : failEv.event === "cancelled" ? "spawn-cancelled" : "spawn-failed";
+          emit({
+            cmd: "wait",
+            event: evName,
+            job: job.job,
+            state: job.state,
+            ticketId: failEv.ticketId,
+            ...(failEv.reason ? { reason: failEv.reason } : {}),
+            ...(failEv.error ? { error: failEv.error } : {}),
+          });
+          return failEv.event === "cancelled" ? EXIT.REFUSED : EXIT.STALLED;
+        }
+      }
+      if (emptyVerdict.action === "dead") {
+        const last = emptyVerdict.round;
         const event = last.undelivered ? "worker-undelivered" : "worker-dead";
         emit({ cmd: "wait", event, job: job.job, round: last.n, worker: last.worker.terminal, why: last.deadWhy ?? null, state: job.state });
         return last.undelivered ? EXIT.UNDELIVERED : EXIT.WORKER_DEAD;
+      }
+      if (emptyVerdict.action === "not-dispatched") {
+        throw new CliError(EXIT.REFUSED, `wait: ${emptyVerdict.reason}`, {
+          event: "not-dispatched",
+          job: job.job,
+          state: job.state,
+          rounds: Array.isArray(job.rounds) ? job.rounds.length : 0,
+          next: `dispatch ${job.job} first: node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker <TERMINAL>`,
+        });
       }
       if (job.state === "dispatched") {
         job.state = settledState(job);

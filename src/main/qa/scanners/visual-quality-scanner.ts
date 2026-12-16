@@ -1479,6 +1479,14 @@ export class VisualQualityScanner {
     }));
 
     // ---- wrapped-label ----
+    function isAccordionTrigger(el) {
+      if (!el || !el.tagName) return false;
+      if (el.tagName === 'SUMMARY' || Boolean(el.closest('summary'))) return true;
+      const isBtn = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
+      if (!isBtn) return false;
+      if (!el.hasAttribute('aria-expanded') || !el.hasAttribute('aria-controls')) return false;
+      return Boolean(el.closest('h1, h2, h3, h4, h5, h6, [role="heading"]'));
+    }
     const LABEL = mobile
       ? 'button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"]'
       : 'button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"], header nav a';
@@ -1486,7 +1494,7 @@ export class VisualQualityScanner {
     const labelRange = document.createRange();
     for (let i = 0; i < labels.length && i < L.maxControls; i++) {
       const el = labels[i];
-      if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+      if (isPreviewChrome(el) || hiddenFromAt(el) || isAccordionTrigger(el)) continue;
       if (el.tagName === 'A' && !el.matches('a[class*="btn"], a[class*="button"], a[class*="tab"]') && el.closest('[class*="mega"], [class*="dropdown"], [class*="submenu"], [role="menu"]')) continue;
       const r = el.getBoundingClientRect();
       if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
