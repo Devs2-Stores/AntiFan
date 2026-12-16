@@ -515,7 +515,7 @@ describe("requirement 4: agy prompt progress rule and status/needs-me display", 
     const agyPrompt = fs.readFileSync(s.promptPath, "utf8");
     const expectedLog = progressLogPathFor(s.dir, s.slug);
     assert.ok(agyPrompt.includes(expectedLog), "agy prompt must name <jobDir>/<slug>.progress.log");
-    assert.match(agyPrompt, /<ISO time>\s+<bước>\s+<trạng thái>/);
+    assert.match(agyPrompt, /<ISO time>\s+r1\s+note\s+<bước>:\s+<trạng thái ngắn>/);
     // Idempotency check.
     assert.equal(ensureAgyProgressBlock(agyPrompt, expectedLog), agyPrompt);
 
