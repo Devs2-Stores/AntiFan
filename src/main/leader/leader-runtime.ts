@@ -6,7 +6,12 @@ import { StorageLocations } from '../config/storage-locations';
 import type { SessionSummary } from '../browser/terminal-manager';
 import { isLegacyPrivatePath } from '../security/legacy-private-partition-guard';
 import { LeaderRegistry } from './leader-registry';
-import { readTerminalRunSnapshot, type TerminalRunSnapshotOptions } from '../run/run-state-service';
+import {
+  readAgyRunSnapshot,
+  readTerminalRunSnapshot,
+  type AgyRunSnapshotOptions,
+  type TerminalRunSnapshotOptions,
+} from '../run/run-state-service';
 import type { TerminalRunSnapshot } from '../../shared/contracts';
 import { CapabilityError } from '../../shared/control-plane-contracts';
 import { APPROVAL_DIR_NAME } from '../../omp-hooks/theme-push-approval';
@@ -228,7 +233,14 @@ export function clearRunFilesOf(terminalId: string): void {
     return;
   }
   for (const name of entries) {
-    if (name !== `${terminalId}.json` && name !== `${terminalId}.brief.json` && !name.startsWith(`${terminalId}.json.tmp-`) && !name.startsWith(`${terminalId}.brief.json.tmp-`)) continue;
+    if (
+      name !== `${terminalId}.json` &&
+      name !== `${terminalId}.agy.json` &&
+      name !== `${terminalId}.brief.json` &&
+      !name.startsWith(`${terminalId}.json.tmp-`) &&
+      !name.startsWith(`${terminalId}.agy.json.tmp-`) &&
+      !name.startsWith(`${terminalId}.brief.json.tmp-`)
+    ) continue;
     try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* a run file the hook holds open is rewritten by that hook anyway */ }
   }
 }
@@ -236,6 +248,11 @@ export function clearRunFilesOf(terminalId: string): void {
 /** One terminal's OMP run, or undefined when no hook ever wrote a run file for it. */
 export function leaderRunSnapshot(terminalId: string, options?: TerminalRunSnapshotOptions): TerminalRunSnapshot | undefined {
   return readTerminalRunSnapshot(leaderRunsDir(), terminalId, options);
+}
+
+/** One terminal's Agy activity snapshot from `<runs>/<terminalId>.agy.json`, or undefined when absent. */
+export function leaderAgyRunSnapshot(terminalId: string, options?: AgyRunSnapshotOptions): TerminalRunSnapshot | undefined {
+  return readAgyRunSnapshot(leaderRunsDir(), terminalId, options);
 }
 
 export interface RunSettledCriteria {

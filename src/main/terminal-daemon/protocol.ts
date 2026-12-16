@@ -207,6 +207,12 @@ export interface HostTransferOwnerParams {
 export interface HostSetDisplayedSessionsParams {
   /** Session IDs currently displayed by this client, or `null` to disable filtering and receive all sessions. */
   sessionIds: string[] | null;
+  /**
+   * When true, hidden sessions still drop 100% of raw `antifan:terminal:data` frames, but the daemon
+   * emits throttled <=512-char `antifan:terminal:activity` envelopes so background tab-strip status
+   * indicators stay live for non-OMP sessions (e.g. `agy`, shells, builds).
+   */
+  emitHiddenActivity?: boolean;
   [key: string]: unknown;
 }
 
@@ -221,6 +227,7 @@ export interface HostSetDisplayedSessionsResult {
 /** Broadcast events the host pushes to every connected client. */
 export const HOST_EVENT = {
   data: 'antifan:terminal:data',
+  activity: 'antifan:terminal:activity',
   session: 'antifan:terminal:session',
   sessionClosed: 'antifan:terminal:session-closed',
   sessionCreated: 'antifan:terminal:session-created',
@@ -240,6 +247,7 @@ export type HostEventName = (typeof HOST_EVENT)[keyof typeof HOST_EVENT];
  */
 export const HOST_EVENT_TO_LOCAL: Record<HostEventName, string> = {
   [HOST_EVENT.data]: 'data',
+  [HOST_EVENT.activity]: 'activity',
   [HOST_EVENT.session]: 'session',
   [HOST_EVENT.sessionClosed]: 'session-closed',
   [HOST_EVENT.sessionCreated]: 'session-created',

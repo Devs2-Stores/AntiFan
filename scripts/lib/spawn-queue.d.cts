@@ -31,6 +31,8 @@ export class SpawnQueue {
   registerExecutor(source: string, fn: (ticket: Record<string, unknown>, probe: Record<string, unknown>) => unknown): () => void;
   recoverAndArmIfNeeded(): number;
   syncTimerState(): void;
+  startWatching(): boolean;
+  stopWatching(): void;
   enqueue(request: Record<string, unknown>): Record<string, unknown>;
   cancel(ticketId: string, reason?: string): Record<string, unknown>;
   get(ticketId: string): Record<string, unknown> | null;

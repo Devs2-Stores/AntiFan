@@ -437,5 +437,25 @@ describe('terminal activity throttle (750 ms / 512 chars / immediate state trans
       assert.equal(frames[1]!.generation, 2);
       host.flushTerminalActivity();
     });
+
+    it('routes daemon-synthesized hidden activity chunks to non-displaying surfaces and ignores OSC 11 prompt echoes', () => {
+      const { host, sidebar } = makeHost();
+      const popoutDisplayed = makeSurface(34);
+      host.terminalWindows.set(4, { isDestroyed: () => false, webContents: popoutDisplayed.wc });
+      host.terminalDisplayedSessions.set('w4', new Set(['sess-1']));
+
+      host.handleTerminalActivityChunk(chunk(1, '⣟ Running command... 13s\n', 1, 'sess-1'));
+      assert.equal(activityFrames(sidebar.sent).length, 1, 'non-displaying sidebar receives hidden activity');
+      assert.equal(activityFrames(popoutDisplayed.sent).length, 0, 'displaying popout skips redundant activity');
+
+      const oscCls = classifyTerminalActivityChunk(
+        'PS E:\\Work\\themes\\Sapo> ]11;rgb:0707/0b0b/1111\\',
+        'idle',
+        '',
+        false,
+      );
+      assert.equal(oscCls.nextState, 'idle', 'OSC 11 color reply echoed on PS prompt must classify as idle');
+      host.flushTerminalActivity();
+    });
   });
 });

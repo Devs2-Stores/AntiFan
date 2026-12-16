@@ -25,6 +25,8 @@ const WAIT_ON_MARKERS = ['\x1b]777;antifan;wait=1', '\x1b]1337;antifan_wait=1'];
 const WAIT_OFF_MARKERS = ['\x1b]777;antifan;wait=0', '\x1b]1337;antifan_wait=0'];
 
 const ANSI_RE = /\u001b\[[0-9;?]*[a-zA-Z]/g;
+const OSC_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const OSC_COLOR_REPLY_ECHO_RE = /(?:\u001b)?\]1[0-2];rgb:[0-9a-fA-F/]*(?:\u001b\\|\\|\u0007)?/g;
 const IDLE_PROMPT_RES = [
   /^PS\s+[^>]*>\s*$/i,
   /^[a-zA-Z]:\\[^>]*>\s*$/i,
@@ -36,7 +38,7 @@ const SHELL_BANNER_RES = [
   /^Install the latest PowerShell/i,
 ];
 const AI_MARKER_RE =
-  /Claude|Codex|OpenCode|DeepSeek|Gemini|Qwen|Kimi|ChatGPT|Thinking\.\.\.|Streaming\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|\[in_progress\]|\[task\]|Agent|Evaluating|Generating/i;
+  /Claude|Codex|OpenCode|DeepSeek|Gemini|Qwen|Kimi|ChatGPT|Antigravity|Thought for|Running command|Thinking\.\.\.|Streaming\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷|\[in_progress\]|\[task\]|Agent|Evaluating|Generating/i;
 const YES_NO_TAIL_RE =
   /(?:\(y\/n\)|\(Y\/n\)|\(y\/N\)|\(Y\/N\)|\[y\/n\]|\[Y\/n\]|\[y\/N\]|\[Y\/N\])\s*$/i;
 const WAIT_PROMPT_RE =
@@ -217,7 +219,11 @@ export function classifyTerminalActivityChunk(
     }
   }
 
-  const clean = data.replace(ANSI_RE, '').trim();
+  let cleanText = data.replace(OSC_RE, '').replace(ANSI_RE, '');
+  if (cleanText.indexOf(']1') !== -1) {
+    cleanText = cleanText.replace(OSC_COLOR_REPLY_ECHO_RE, '');
+  }
+  const clean = cleanText.trim();
   if (!clean) {
     return { nextState: prevState, isAi, controlTail: nextTail };
   }

@@ -16114,6 +16114,33 @@ export class NativeTabHost extends EventEmitter {
     return written === undefined ? true : (written as boolean | Promise<boolean>);
   }
   /**
+   * Routed delivery point for hidden-session lightweight activity envelopes emitted by
+   * the terminal daemon. Never enters the raw data coalescer or materializes an xterm;
+   * forwards directly to non-displaying surfaces so their background tab-strip icons
+   * reflect live output even while raw data is dropped at the daemon.
+   */
+  public handleTerminalActivityChunk(payload: TerminalDataPayload): void {
+    const envelope = buildTerminalActivityEnvelope(payload);
+    let sent = 0;
+    const sidebarContents = this.shell.isSidebarOpen ? this.shell.sidebarView?.webContents : undefined;
+    if (sidebarContents && !sidebarContents.isDestroyed()) {
+      const key = `c${sidebarContents.id}`;
+      if (!this.rendererDisplaysSession(key, payload.sessionId)) {
+        sent += this.emitTerminalActivity(key, sidebarContents, envelope);
+      }
+    }
+    for (const [id, win] of this.terminalWindows.entries()) {
+      if (win && !win.isDestroyed()) {
+        const key = `w${id}`;
+        if (!this.rendererDisplaysSession(key, payload.sessionId)) {
+          sent += this.emitTerminalActivity(key, win.webContents, envelope);
+        }
+      }
+    }
+    this.terminalFanoutMessages += sent;
+  }
+
+  /**
    * Routed delivery point for terminal output. The TerminalOutputRouter only calls
    * this for sessions this host admits, so no per-chunk visibility check happens
    * here. Everything below is the 4 ms coalescing and the ≤256B keystroke bypass

@@ -279,7 +279,10 @@ export class DaemonClient {
   private async sendDisplayedSessions(sessionIds: string[] | null, key: string): Promise<void> {
     this.lastSentDisplayedKey = key;
     try {
-      await this.call(HOST_METHOD.setDisplayedSessions, { sessionIds });
+      await this.call(HOST_METHOD.setDisplayedSessions, {
+        sessionIds,
+        ...(sessionIds !== null ? { emitHiddenActivity: true } : {}),
+      });
     } catch (err) {
       if (err instanceof Error && err.message.includes('UNKNOWN_METHOD')) {
         // Older daemon host that predates stream filtering: degrade silently for this connection.
@@ -637,6 +640,32 @@ export class DaemonTerminalProxy extends EventEmitter {
   }
 
   listSessions(): unknown[] {
+    return this.cachedSessions;
+  }
+
+  /**
+   * Fetch fresh live session summaries (including up-to-date buffers) directly from the daemon.
+   * Updates the paged local cache only when `paged === true` so unpaged full-buffer reads never
+   * overwrite `cachedSessions` used by synchronous `listSessions()` callers.
+   */
+  async listSessionsLive(paged = true): Promise<Array<Record<string, unknown>>> {
+    try {
+      const r = await this.client.call<{ sessions?: unknown[]; activeSessionId?: string }>(
+        HOST_METHOD.listSessions,
+        { paged },
+        5_000,
+      );
+      if (r && Array.isArray(r.sessions)) {
+        const rows = r.sessions as Array<Record<string, unknown>>;
+        if (paged) {
+          this._updateLocalCache(r);
+          return this.cachedSessions;
+        }
+        return rows;
+      }
+    } catch {
+      /* best-effort live refresh; keep cachedSessions */
+    }
     return this.cachedSessions;
   }
 
@@ -1030,7 +1059,10 @@ export class DaemonTerminalProxy extends EventEmitter {
     if (this.fallbackLastSentDisplayedKey === key) return;
     this.fallbackLastSentDisplayedKey = key;
     try {
-      await this.client.call(HOST_METHOD.setDisplayedSessions, { sessionIds: list });
+      await this.client.call(HOST_METHOD.setDisplayedSessions, {
+        sessionIds: list,
+        ...(list !== null ? { emitHiddenActivity: true } : {}),
+      });
     } catch {
       if (this.fallbackLastSentDisplayedKey === key) {
         this.fallbackLastSentDisplayedKey = null;

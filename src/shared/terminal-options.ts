@@ -233,18 +233,36 @@ export function isInPlaceSyncSpinnerBlock(chunk: string): string | null {
 }
 
 /**
+ * Terminal query sequences (OSC 10/11/12 color queries, DA1/DA2/DA3, DSR/CPR, XTVERSION,
+ * Kitty keyboard query) that make xterm.js emit automatic `onData` replies when replayed
+ * from scrollback/restored transcripts into a live shell's stdin.
+ */
+const HYDRATION_TERMINAL_QUERY_RE =
+  /\x1b\]1[0-2];(?:\?|;)+(?:\x07|\x1b\\)|\x1b\[(?:>|=)?0?c|\x1b\[\??[56]n|\x1b\[>0?q|\x1b\[\?u/g;
+
+const RESTORE_MARKER = '── phiên trước ──';
+
+export function stripTerminalQueriesForHydration(raw: string): string {
+  if (!raw || raw.indexOf('\x1b') === -1) return raw;
+  return raw.replace(HYDRATION_TERMINAL_QUERY_RE, '');
+}
+
+/**
  * Collapses consecutive in-place synchronized spinner frames (`\x1b[?2026h...\x1b[?2026l`)
- * into only the latest frame and closes any dangling unclosed `\x1b[?2026h` so xterm
- * hydration never spends seconds replaying thousands of redundant spinner ticks or stalls
- * with synchronized-output buffering stuck open.
+ * into only the latest frame, closes any dangling unclosed `\x1b[?2026h`, and strips terminal
+ * query escape sequences so xterm hydration never spends seconds replaying redundant spinner
+ * ticks or writes synthetic OSC 11 / DA1 / CPR replies back into a restored shell's stdin.
  */
 export function compactHydrationTranscript(raw: string): CompactedHydrationTranscript {
   if (!raw || typeof raw !== 'string') {
     return { text: '', collapsedFrames: 0, hadTuiSync: false };
   }
-  const hadTuiSync = TUI_REPAINT_HINT_RE.test(raw);
-  if (!raw.includes(SYNC_OUTPUT_OPEN)) {
-    return { text: raw, collapsedFrames: 0, hadTuiSync };
+  const sanitized = stripTerminalQueriesForHydration(raw);
+  const restoreIdx = sanitized.lastIndexOf(RESTORE_MARKER);
+  const liveSlice = restoreIdx >= 0 ? sanitized.slice(restoreIdx + RESTORE_MARKER.length) : sanitized;
+  const hadTuiSync = TUI_REPAINT_HINT_RE.test(liveSlice);
+  if (!sanitized.includes(SYNC_OUTPUT_OPEN)) {
+    return { text: sanitized, collapsedFrames: 0, hadTuiSync };
   }
 
   const out: string[] = [];
@@ -261,24 +279,24 @@ export function compactHydrationTranscript(raw: string): CompactedHydrationTrans
     }
   };
 
-  while (pos < raw.length) {
-    const start = raw.indexOf(SYNC_OUTPUT_OPEN, pos);
+  while (pos < sanitized.length) {
+    const start = sanitized.indexOf(SYNC_OUTPUT_OPEN, pos);
     if (start === -1) {
       flushSpinner();
-      out.push(raw.slice(pos));
+      out.push(sanitized.slice(pos));
       break;
     }
-    const between = raw.slice(pos, start);
-    const end = raw.indexOf(SYNC_OUTPUT_CLOSE, start + SYNC_OUTPUT_OPEN.length);
+    const between = sanitized.slice(pos, start);
+    const end = sanitized.indexOf(SYNC_OUTPUT_CLOSE, start + SYNC_OUTPUT_OPEN.length);
     if (end === -1) {
       flushSpinner();
       if (between) out.push(between);
       // Close dangling synchronized output block so xterm never stays frozen waiting for ?2026l.
-      out.push(raw.slice(start), SYNC_OUTPUT_CLOSE);
+      out.push(sanitized.slice(start), SYNC_OUTPUT_CLOSE);
       break;
     }
 
-    const fullBlock = raw.slice(start, end + SYNC_OUTPUT_CLOSE.length);
+    const fullBlock = sanitized.slice(start, end + SYNC_OUTPUT_CLOSE.length);
     const upKey = isInPlaceSyncSpinnerBlock(fullBlock);
     if (upKey !== null) {
       const trivialBetween = !between || TRIVIAL_BETWEEN_SYNC_RE.test(between);

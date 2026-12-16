@@ -4576,6 +4576,7 @@ export class TerminalManager extends EventEmitter {
               satisfied: true,
               sessionGeneration: s.sessionGeneration,
               lastSeq: s.lastSeq || 0,
+              outputTail: safeSliceTail(s, 4096),
             });
           }, input.silenceMs ?? 1000);
           silenceTimer.unref?.();
@@ -4591,6 +4592,7 @@ export class TerminalManager extends EventEmitter {
             sessionGeneration: s.sessionGeneration,
             lastSeq: s.lastSeq || 0,
             exitCode: evt.exitCode,
+            outputTail: safeSliceTail(s, 4096),
           });
         } else {
           cleanup();
@@ -4616,6 +4618,7 @@ export class TerminalManager extends EventEmitter {
             satisfied: true,
             sessionGeneration: s.sessionGeneration,
             lastSeq: s.lastSeq || 0,
+            outputTail: safeSliceTail(s, 4096),
           });
         }, input.silenceMs ?? 1000);
         silenceTimer.unref?.();

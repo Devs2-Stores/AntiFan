@@ -54,6 +54,9 @@ const WAIT_ON_MARKERS = ['\x1b]777;antifan;wait=1', '\x1b]1337;antifan_wait=1'];
 const WAIT_OFF_MARKERS = ['\x1b]777;antifan;wait=0', '\x1b]1337;antifan_wait=0'];
 const CONTROL_PREVIEW = ['\x1b]777;antifan;', '\x1b]1337;antifan_wait='];
 const ANSI_RE = /\u001b\[[0-9;?]*[a-zA-Z]/g;
+const OSC_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+/** Replayed xterm OSC 10/11/12 color replies echoed literally by PSReadLine onto a shell prompt. */
+const OSC_COLOR_REPLY_ECHO_RE = /(?:\u001b)?\]1[0-2];rgb:[0-9a-fA-F/]*(?:\u001b\\|\\|\u0007)?/g;
 const IDLE_PROMPT_RES = [
     /^PS\s+[^>]*>\s*$/i,
     /^[a-zA-Z]:\\[^>]*>\s*$/i,
@@ -64,7 +67,7 @@ const SHELL_BANNER_RES = [
     /^Copyright\s+\(C\)\s+Microsoft/i,
     /^Install the latest PowerShell/i,
 ];
-const AI_MARKER_RE = /Claude|Codex|OpenCode|DeepSeek|Gemini|Qwen|Kimi|ChatGPT|Thinking\.\.\.|Streaming\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|\[in_progress\]|\[task\]|Agent|Evaluating|Generating/i;
+const AI_MARKER_RE = /Claude|Codex|OpenCode|DeepSeek|Gemini|Qwen|Kimi|ChatGPT|Antigravity|Thought for|Running command|Thinking\.\.\.|Streaming\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷|\[in_progress\]|\[task\]|Agent|Evaluating|Generating/i;
 const YES_NO_TAIL_RE = /(?:\(y\/n\)|\(Y\/n\)|\(y\/N\)|\(Y\/N\)|\[y\/n\]|\[Y\/n\]|\[y\/N\]|\[Y\/N\])\s*$/i;
 const WAIT_PROMPT_RE = /(?:Do you want to proceed|Waiting for user input|waiting for approval|Press any key|Enter your choice|chờ bạn trả lời|câu trả lời|\bAllow once\b|\bAllow always\b|\bDeny\b)/i;
 /**
@@ -345,9 +348,13 @@ class SessionActivityTracker {
         const isTruncated = data.length > CLASSIFY_TAIL_BYTES;
         const tailData = isTruncated ? data.slice(-CLASSIFY_TAIL_BYTES) : data;
         const tailHasAnsi = hasEsc && tailData.indexOf('\x1b') !== -1;
-        const clean = (tailHasAnsi ? tailData.replace(ANSI_RE, '') : tailData).trim();
+        let cleanText = tailHasAnsi ? tailData.replace(OSC_RE, '').replace(ANSI_RE, '') : tailData;
+        if (cleanText.indexOf(']1') !== -1) {
+            cleanText = cleanText.replace(OSC_COLOR_REPLY_ECHO_RE, '');
+        }
+        const clean = cleanText.trim();
         if (!clean)
-            return; // pure cursor moves, clears, redraws
+            return; // pure cursor moves, clears, redraws, or echoed OSC color replies
         const lastChar = clean.charCodeAt(clean.length - 1);
         if (lastChar === 0x3e || lastChar === 0x24 || lastChar === 0x23) {
             for (let i = 0; i < IDLE_PROMPT_RES.length; i++) {

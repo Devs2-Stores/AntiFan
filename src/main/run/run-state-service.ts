@@ -59,6 +59,21 @@ export interface TerminalRunStateFile {
   updatedAt: number;
 }
 
+export interface AgyActivityFile {
+  schema: 'antifan-agy-activity/1';
+  terminalId: string;
+  pid: number;
+  conversationId?: string;
+  lastEvent: string;
+  lastEventAt: string;
+  state: 'thinking' | 'tool' | 'idle' | 'stopped';
+  tool?: string;
+  toolStartedAt?: string;
+  invocationStartedAt?: string;
+  stopAt?: string;
+  counts?: { events?: number; tools?: number };
+}
+
 export interface BriefMirrorFile {
   schema: 1;
   capsuleId: string;
@@ -73,6 +88,8 @@ export interface RunStateSessionInfo {
   ownerKey?: string;
   windowId?: string;
   capsuleId?: string;
+  /** The live PTY shell PID, used to verify whether an `agy` descendant is still alive even when the hook's `ppid` was a short-lived wrapper shell. */
+  shellPid?: number;
   /** On an `agent:` row: whether an agent still holds it. `false` lifts the manager's view-only rule. */
   agentHeld?: boolean;
 }
@@ -96,6 +113,12 @@ export interface RunStateServiceOptions {
   lookupCapsuleBrief?: (capsuleId: string) => RunStateCapsuleBriefInfo | undefined;
   lookupAttachment?: (terminalSessionId: string) => RunStateAttachmentInfo | undefined;
   isProcessAlive?: (pid: number) => boolean;
+  /**
+   * Liveness check for `<terminalId>.agy.json` records. On Windows, `agy` invokes hooks via a
+   * short-lived wrapper shell whose `ppid` exits immediately after the hook finishes; callers with
+   * access to the terminal's `shellPid` can verify a live `agy.exe` descendant here.
+   */
+  isAgyAliveForSession?: (terminalSessionId: string, pid: number, session?: RunStateSessionInfo) => boolean;
   clock?: () => number;
   sweepMs?: number;
   staleMs?: number;
@@ -170,38 +193,144 @@ export function readTerminalRunSnapshot(
   };
 }
 
+export interface AgyRunSnapshotOptions {
+  isProcessAlive?: (pid: number) => boolean;
+  isAgyAlive?: (pid: number) => boolean;
+}
+
+function parseIsoTimestamp(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Classify `<terminalId>.agy.json` (`antifan-agy-activity/1`) into a RunCard lifecycle.
+ * Unlike OMP's heartbeat file, `agy` hooks emit only on lifecycle edges (PreInvocation, PreToolUse,
+ * PostToolUse, PostInvocation, Stop) and never emit a 15 s heartbeat during a long thinking turn
+ * or tool call — so silence never turns an alive `thinking`/`tool` run stale.
+ */
+export function classifyAgyRunLiveness(
+  rawState: string | undefined,
+  lastEvent: string | undefined,
+  isAlive: boolean,
+): { state: RunCardLifecycle; stale: boolean } {
+  if (rawState === 'stopped' || lastEvent === 'Stop') {
+    return { state: 'ended', stale: false };
+  }
+  const active = rawState === 'thinking' || rawState === 'tool';
+  if (!isAlive) {
+    return { state: 'ended', stale: active };
+  }
+  if (active) {
+    return { state: 'running', stale: false };
+  }
+  return { state: 'idle', stale: false };
+}
+
+/**
+ * Read `<runsDir>/<terminalSessionId>.agy.json` and return a `TerminalRunSnapshot` with
+ * `agent: 'agy'`, or `undefined` when absent/invalid.
+ */
+export function readAgyRunSnapshot(
+  runsDir: string,
+  terminalSessionId: string,
+  options: AgyRunSnapshotOptions = {},
+): TerminalRunSnapshot | undefined {
+  let data: Partial<AgyActivityFile>;
+  try {
+    data = JSON.parse(fs.readFileSync(path.join(runsDir, `${safeFileSegment(terminalSessionId)}.agy.json`), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!data || typeof data !== 'object' || data.schema !== 'antifan-agy-activity/1' || !data.terminalId) {
+    return undefined;
+  }
+  const pid = typeof data.pid === 'number' ? data.pid : 0;
+  const isAlive = options.isAgyAlive
+    ? options.isAgyAlive(pid)
+    : (pid > 0 && (options.isProcessAlive ?? isPidAlive)(pid));
+  const { state, stale } = classifyAgyRunLiveness(data.state, data.lastEvent, isAlive);
+  const eventsCount = typeof data.counts?.events === 'number' && Number.isFinite(data.counts.events) ? data.counts.events : 1;
+  return {
+    state,
+    stale,
+    runSeq: eventsCount,
+    agent: 'agy',
+    lastTool: typeof data.tool === 'string' && data.tool ? data.tool : undefined,
+    lastEventAt: parseIsoTimestamp(data.lastEventAt) ?? parseIsoTimestamp(data.stopAt),
+  };
+}
+
 interface RunLivenessInputs {
   stamp: string;
   /** Mirrors getRunsSync's projection filter; an invalid file projects no card. */
   valid: boolean;
+  kind: 'omp' | 'agy';
+  terminalSessionId: string;
   ended: boolean;
+  rawState?: string;
+  lastEvent?: string;
   pid: number;
   updatedAt: number;
 }
 
 /**
  * Run files read on the libuv pool for one background sweep, keyed by entry name. Only run files
- * (*.json minus *.brief.json) carry a stat/content; `entries` is the full directory listing.
+ * (`*.json` minus `*.brief.json`, including `*.agy.json`) carry a stat/content; `entries` is the full directory listing.
  */
 interface PreloadedRunFiles {
   entries: string[];
   files: Map<string, { stat: fs.Stats | null; content: string | null }>;
 }
 
-const isRunFileName = (entry: string): boolean => entry.endsWith('.json') && !entry.endsWith('.brief.json');
+const isAgyRunFileName = (entry: string): boolean => entry.endsWith('.agy.json');
+const isOmpRunFileName = (entry: string): boolean =>
+  entry.endsWith('.json') && !entry.endsWith('.brief.json') && !entry.endsWith('.agy.json');
+const isRunFileName = (entry: string): boolean => isOmpRunFileName(entry) || isAgyRunFileName(entry);
 
-function readRunLivenessInputs(read: () => string, stamp: string): RunLivenessInputs {
-  const invalid: RunLivenessInputs = { stamp, valid: false, ended: false, pid: 0, updatedAt: 0 };
-  let data: Partial<TerminalRunStateFile>;
+function readRunLivenessInputs(entry: string, read: () => string, stamp: string): RunLivenessInputs {
+  const invalid: RunLivenessInputs = {
+    stamp,
+    valid: false,
+    kind: isAgyRunFileName(entry) ? 'agy' : 'omp',
+    terminalSessionId: '',
+    ended: false,
+    pid: 0,
+    updatedAt: 0,
+  };
+  let raw: Record<string, unknown>;
   try {
-    data = JSON.parse(read());
+    raw = JSON.parse(read()) as Record<string, unknown>;
   } catch {
     return invalid;
   }
-  if (!data || typeof data !== 'object' || data.schema !== 1 || !data.terminalSessionId) return invalid;
+  if (!raw || typeof raw !== 'object') return invalid;
+  if (isAgyRunFileName(entry)) {
+    const agy = raw as Partial<AgyActivityFile>;
+    if (agy.schema !== 'antifan-agy-activity/1' || typeof agy.terminalId !== 'string' || !agy.terminalId) {
+      return invalid;
+    }
+    return {
+      stamp,
+      valid: true,
+      kind: 'agy',
+      terminalSessionId: agy.terminalId,
+      ended: agy.state === 'stopped' || agy.lastEvent === 'Stop',
+      rawState: typeof agy.state === 'string' ? agy.state : undefined,
+      lastEvent: typeof agy.lastEvent === 'string' ? agy.lastEvent : undefined,
+      pid: typeof agy.pid === 'number' ? agy.pid : 0,
+      updatedAt: parseIsoTimestamp(agy.lastEventAt) ?? parseIsoTimestamp(agy.stopAt) ?? 0,
+    };
+  }
+  const data = raw as Partial<TerminalRunStateFile>;
+  if (data.schema !== 1 || !data.terminalSessionId) return invalid;
   return {
     stamp,
     valid: true,
+    kind: 'omp',
+    terminalSessionId: String(data.terminalSessionId),
     ended: data.state === 'ended',
     pid: typeof data.pid === 'number' ? data.pid : 0,
     updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
@@ -461,14 +590,22 @@ export class RunStateService extends EventEmitter {
       const stamp = `${stat.mtimeMs}:${stat.size}`;
       let inputs = this.runLivenessInputs.get(entry);
       if (!inputs || inputs.stamp !== stamp) {
-        inputs = readRunLivenessInputs(() => this.readRunFile(entry), stamp);
+        inputs = readRunLivenessInputs(entry, () => this.readRunFile(entry), stamp);
         this.runLivenessInputs.set(entry, inputs);
       }
-      const verdict = !inputs.valid
-        ? 'x'
-        : inputs.ended
+      let verdict: string;
+      if (!inputs.valid) {
+        verdict = 'x';
+      } else if (inputs.kind === 'agy') {
+        const session = this.options.lookupSession?.(inputs.terminalSessionId);
+        const alive = this.isAgyAlive(inputs.terminalSessionId, inputs.pid, session);
+        const { state, stale } = classifyAgyRunLiveness(inputs.rawState, inputs.lastEvent, alive);
+        verdict = `${state[0] ?? 'e'}${stale ? 's' : ''}`;
+      } else {
+        verdict = inputs.ended
           ? 'e'
           : (inputs.pid > 0 && this.isProcessAliveFn(inputs.pid) && (now - inputs.updatedAt) <= this.staleMs ? 'l' : 's');
+      }
       parts.push(`${entry}:${stamp}:${verdict}`);
     }
     for (const name of this.runLivenessInputs.keys()) {
@@ -482,22 +619,46 @@ export class RunStateService extends EventEmitter {
     this.sweepSync();
   }
 
+  private isAgyAlive(terminalSessionId: string, pid: number, session?: RunStateSessionInfo): boolean {
+    if (this.options.isAgyAliveForSession) {
+      return this.options.isAgyAliveForSession(terminalSessionId, pid, session);
+    }
+    return pid > 0 && this.isProcessAliveFn(pid);
+  }
+
   /**
-   * Project run-cards from runtime/runs/*.json while carving out *.brief.json.
+   * Project run-cards from runtime/runs/*.json (OMP) and runtime/runs/*.agy.json (Agy)
+   * while carving out *.brief.json.
    */
   public getRunsSync(): RunCardState[] {
-    const cards: RunCardState[] = [];
-    if (!fs.existsSync(this.runsDir)) return cards;
+    const cardsByTerminal = new Map<string, RunCardState>();
+    if (!fs.existsSync(this.runsDir)) return [];
 
     let entries: string[];
     try {
       entries = this.listRunsDir();
     } catch {
-      return cards;
+      return [];
     }
 
     const now = this.clock();
     const liveChangeKeys = new Set<string>();
+    const putCard = (next: RunCardState): void => {
+      const prev = cardsByTerminal.get(next.terminalSessionId);
+      if (!prev) {
+        cardsByTerminal.set(next.terminalSessionId, next);
+        return;
+      }
+      const prevLive = prev.state !== 'ended' && !prev.stale;
+      const nextLive = next.state !== 'ended' && !next.stale;
+      if (nextLive !== prevLive) {
+        if (nextLive) cardsByTerminal.set(next.terminalSessionId, next);
+        return;
+      }
+      if ((next.lastEventAt ?? 0) >= (prev.lastEventAt ?? 0)) {
+        cardsByTerminal.set(next.terminalSessionId, next);
+      }
+    };
 
     for (const entry of entries) {
       // Carve out *.brief.json and non-json entries
@@ -512,15 +673,56 @@ export class RunStateService extends EventEmitter {
         continue;
       }
 
-      let data: Partial<TerminalRunStateFile>;
+      let raw: Record<string, unknown>;
       try {
-        data = JSON.parse(content);
+        raw = JSON.parse(content) as Record<string, unknown>;
       } catch {
         // Malformed JSON treated as absent by projection
         continue;
       }
+      if (!raw || typeof raw !== 'object') continue;
 
-      if (!data || typeof data !== 'object' || data.schema !== 1 || !data.terminalSessionId) {
+      if (isAgyRunFileName(entry)) {
+        const agy = raw as Partial<AgyActivityFile>;
+        if (agy.schema !== 'antifan-agy-activity/1' || typeof agy.terminalId !== 'string' || !agy.terminalId) {
+          continue;
+        }
+        const terminalSessionId = String(agy.terminalId);
+        const pid = typeof agy.pid === 'number' ? agy.pid : 0;
+        const session = this.options.lookupSession?.(terminalSessionId);
+        const alive = this.isAgyAlive(terminalSessionId, pid, session);
+        const { state, stale } = classifyAgyRunLiveness(agy.state, agy.lastEvent, alive);
+        const capsuleId = this.options.lookupCapsule?.(terminalSessionId) ?? session?.capsuleId;
+        const isAgentOwned = Boolean(session?.owner?.startsWith('agent:') || session?.ownerKey?.startsWith('agent:')) && session?.agentHeld !== false;
+        let controlPlane: RunCardState['controlPlane'] = undefined;
+        const attachment = this.options.lookupAttachment?.(terminalSessionId);
+        if (attachment) {
+          controlPlane = {
+            runId: attachment.runId,
+            attemptId: attachment.attemptId,
+            backendId: attachment.backendId,
+          };
+        }
+        const eventsCount = typeof agy.counts?.events === 'number' && Number.isFinite(agy.counts.events) ? agy.counts.events : 1;
+        putCard({
+          terminalSessionId,
+          agent: 'agy',
+          state,
+          stale,
+          mode: 'unset',
+          runSeq: eventsCount,
+          runStartedAt: parseIsoTimestamp(agy.invocationStartedAt),
+          lastEventAt: parseIsoTimestamp(agy.lastEventAt) ?? parseIsoTimestamp(agy.stopAt),
+          lastTool: typeof agy.tool === 'string' && agy.tool ? agy.tool : undefined,
+          capsuleId,
+          viewOnly: isAgentOwned,
+          controlPlane,
+        });
+        continue;
+      }
+
+      const data = raw as Partial<TerminalRunStateFile>;
+      if (data.schema !== 1 || !data.terminalSessionId) {
         continue;
       }
 
@@ -561,7 +763,7 @@ export class RunStateService extends EventEmitter {
         changes = this.readChanges(cwd, ompSessionId, runSeq, liveChangeKeys);
       }
 
-      cards.push({
+      putCard({
         terminalSessionId,
         ompSessionId,
         state,
@@ -583,7 +785,7 @@ export class RunStateService extends EventEmitter {
     for (const key of this.changesCache.keys()) {
       if (!liveChangeKeys.has(key)) this.changesCache.delete(key);
     }
-    return cards;
+    return Array.from(cardsByTerminal.values());
   }
 
   public async getRuns(): Promise<RunCardState[]> {
@@ -728,16 +930,19 @@ export class RunStateService extends EventEmitter {
       }
 
       const filePath = path.join(this.runsDir, file);
-      const sidFromFilename = file.slice(0, -5);
+      const isAgyFile = isAgyRunFileName(file);
+      const sidFromFilename = isAgyFile ? file.slice(0, -'.agy.json'.length) : file.slice(0, -5);
 
-      let data: Partial<TerminalRunStateFile> | null = null;
+      let rawData: Record<string, unknown> | null = null;
       try {
-        data = JSON.parse(this.readRunFile(file));
+        rawData = JSON.parse(this.readRunFile(file)) as Record<string, unknown>;
       } catch {
         // Malformed run file
       }
 
-      const sid = data?.terminalSessionId || sidFromFilename;
+      const data = (!isAgyFile ? rawData : null) as Partial<TerminalRunStateFile> | null;
+      const agyData = (isAgyFile ? rawData : null) as Partial<AgyActivityFile> | null;
+      const sid = (isAgyFile ? agyData?.terminalId : data?.terminalSessionId) || sidFromFilename;
       const session = this.options.lookupSession?.(sid);
 
       let shouldPrune = false;
@@ -745,6 +950,16 @@ export class RunStateService extends EventEmitter {
       if (!session) {
         // Session no longer exists
         shouldPrune = true;
+      } else if (isAgyFile && agyData) {
+        const pid = typeof agyData.pid === 'number' ? agyData.pid : 0;
+        const alive = this.isAgyAlive(sid, pid, session);
+        const { state } = classifyAgyRunLiveness(agyData.state, agyData.lastEvent, alive);
+        if (state === 'ended') {
+          const endedAt = parseIsoTimestamp(agyData.stopAt) ?? parseIsoTimestamp(agyData.lastEventAt) ?? 0;
+          if (endedAt > 0 && (now - endedAt) > RUN_PRUNE_ENDED_MS) {
+            shouldPrune = true;
+          }
+        }
       } else if (data && data.state === 'ended') {
         const endedAt = (typeof data.updatedAt === 'number' && Number.isFinite(data.updatedAt))
           ? data.updatedAt
@@ -762,23 +977,25 @@ export class RunStateService extends EventEmitter {
           changed = true;
         } catch {}
 
-        // A brief mirror is pruned with the run file of the session named in its filename
-        const briefMirrorPath = path.join(this.runsDir, `${sid}.brief.json`);
-        try {
-          if (fs.existsSync(briefMirrorPath)) {
-            fs.unlinkSync(briefMirrorPath);
-            this.forgetRunFile(`${sid}.brief.json`);
-          }
-        } catch {}
-
-        // Control dir vanishes with run file
-        if (data?.ompSessionId) {
-          const controlDir = path.join(this.runsDir, 'control', data.ompSessionId);
+        if (!isAgyFile) {
+          // A brief mirror is pruned with the OMP run file of the session named in its filename
+          const briefMirrorPath = path.join(this.runsDir, `${sid}.brief.json`);
           try {
-            if (fs.existsSync(controlDir)) {
-              fs.rmSync(controlDir, { recursive: true, force: true });
+            if (fs.existsSync(briefMirrorPath)) {
+              fs.unlinkSync(briefMirrorPath);
+              this.forgetRunFile(`${sid}.brief.json`);
             }
           } catch {}
+
+          // Control dir vanishes with run file
+          if (data?.ompSessionId) {
+            const controlDir = path.join(this.runsDir, 'control', data.ompSessionId);
+            try {
+              if (fs.existsSync(controlDir)) {
+                fs.rmSync(controlDir, { recursive: true, force: true });
+              }
+            } catch {}
+          }
         }
       } else {
         if (data?.ompSessionId) {

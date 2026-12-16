@@ -41,6 +41,8 @@ export interface TerminalRouteHost {
   admitSession(sessionId: string): boolean;
   /** Receive one output chunk for a session this host admitted. */
   handleTerminalDataChunk(payload: TerminalDataPayload): void;
+  /** Receive a daemon-synthesized lightweight activity envelope for a hidden session this host admitted. */
+  handleTerminalActivityChunk?(payload: TerminalDataPayload): void;
 }
 
 /** Session event payloads carry `{ id }`; anything else is ignored. */
@@ -96,6 +98,7 @@ export class TerminalOutputRouter {
       });
     };
     on('data', (payload: TerminalDataPayload) => this.dispatchData(payload));
+    on('activity', (payload: TerminalDataPayload) => this.dispatchActivity(payload));
     on('session', () => this.refreshAllRoutesIfSignatureChanged());
     const refreshOne = (arg: unknown): void => {
       const id = emittedSessionId(arg);
@@ -206,6 +209,26 @@ export class TerminalOutputRouter {
     }
     for (const host of hosts) {
       try { host.handleTerminalDataChunk(payload); } catch {}
+    }
+  }
+
+  /** Route a hidden-session activity envelope to admitted hosts so background tab indicators stay live. */
+  private dispatchActivity(payload: TerminalDataPayload): void {
+    this.ensureAttached();
+    const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : '';
+    if (!sessionId) return;
+    let hosts = this.routes.get(sessionId);
+    if (!hosts) {
+      hosts = this.computeRoute(sessionId);
+      this.routes.set(sessionId, hosts);
+    }
+    if (hosts.size === 0) return;
+    for (const host of hosts) {
+      try {
+        if (typeof host.handleTerminalActivityChunk === 'function') {
+          host.handleTerminalActivityChunk(payload);
+        }
+      } catch {}
     }
   }
 

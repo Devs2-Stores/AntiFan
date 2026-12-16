@@ -559,3 +559,73 @@ describe('DaemonClient — typed refusals survive the RPC', () => {
     assert.equal(err.message, 'boom');
   });
 });
+
+describe('DaemonTerminalProxy — listSessionsLive refreshes stale cached buffers', () => {
+  it('calls HOST_METHOD.listSessions, updates local cache, and falls back to cachedSessions on RPC error', async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let shouldFail = false;
+    const client = {
+      async call(method: string, params: Record<string, unknown> = {}) {
+        calls.push({ method, params });
+        if (shouldFail) throw new Error('daemon temporarily busy');
+        return {
+          sessions: [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'LIVE_AGY_OUTPUT' }],
+          activeSessionId: 'terminal-2335',
+        };
+      },
+      onEvent() {},
+      onClose() {},
+      close() {},
+    };
+    const proxy = new DaemonTerminalProxy({ port: 1, token: 't' }, { client: client as unknown as DaemonClient });
+    // Seed stale cache before live refresh
+    (proxy as unknown as { _updateLocalCache: (s: Record<string, unknown>) => void })._updateLocalCache({
+      sessions: [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'STALE_RESTORED_PROMPT' }],
+      activeSessionId: 'terminal-2335',
+    });
+    assert.equal((proxy.listSessions()[0] as { buffer?: string })?.buffer, 'STALE_RESTORED_PROMPT');
+
+    const fresh = await proxy.listSessionsLive(true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.method, HOST_METHOD.listSessions);
+    assert.equal((fresh[0] as { buffer?: string })?.buffer, 'LIVE_AGY_OUTPUT');
+    assert.equal((proxy.listSessions()[0] as { buffer?: string })?.buffer, 'LIVE_AGY_OUTPUT', 'cache should also be refreshed');
+
+    shouldFail = true;
+    const fallback = await proxy.listSessionsLive(true);
+    assert.equal((fallback[0] as { buffer?: string })?.buffer, 'LIVE_AGY_OUTPUT', 'RPC error falls back to latest cache');
+  });
+
+  it('R3-7: listSessionsLive(false) returns unpaged sessions without overwriting paged cachedSessions', async () => {
+    const client = {
+      async call(method: string, params: Record<string, unknown> = {}) {
+        assert.equal(method, HOST_METHOD.listSessions);
+        if (params.paged === false) {
+          return {
+            sessions: [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'HUGE_UNPAGED_FULL_BUFFER' }],
+            activeSessionId: 'terminal-2335',
+          };
+        }
+        return {
+          sessions: [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'PAGED_TAIL' }],
+          activeSessionId: 'terminal-2335',
+        };
+      },
+      onEvent() {},
+      onClose() {},
+      close() {},
+    };
+    const proxy = new DaemonTerminalProxy({ port: 1, token: 't' }, { client: client as unknown as DaemonClient });
+    const pagedRes = await proxy.listSessionsLive(true);
+    assert.equal((pagedRes[0] as { buffer?: string })?.buffer, 'PAGED_TAIL');
+    assert.equal((proxy.listSessions()[0] as { buffer?: string })?.buffer, 'PAGED_TAIL');
+
+    const unpagedRes = await proxy.listSessionsLive(false);
+    assert.equal((unpagedRes[0] as { buffer?: string })?.buffer, 'HUGE_UNPAGED_FULL_BUFFER');
+    assert.equal(
+      (proxy.listSessions()[0] as { buffer?: string })?.buffer,
+      'PAGED_TAIL',
+      'listSessionsLive(false) must NOT overwrite the paged cachedSessions used by sync listSessions()',
+    );
+  });
+});

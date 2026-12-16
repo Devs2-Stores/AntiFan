@@ -429,6 +429,7 @@ export class ControlPlaneRuntime {
     this.artifacts.ensureRehydrated();
     const t3 = performance.now();
     this.spawnQueue.recoverAndArmIfNeeded();
+    this.spawnQueue.startWatching?.();
     recordBenchmark({ surface: 'startup', name: 'cpInitBreakdown', extra: { attachmentsMs: Math.round(t1 - t0), ledgerMs: Math.round(t2 - t1), artifactsMs: Math.round(t3 - t2) } });
   }
   public getResourceStats(): ControlPlaneResourceStats {

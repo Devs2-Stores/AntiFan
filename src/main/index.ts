@@ -132,6 +132,8 @@ import { installNativeHost, COMPANION_EXTENSION_ID } from './native-messaging/ma
 import { chromeSessionUserAgent } from './browser/google-auth-identity';
 import { ControlPlaneRuntime, resolveArtifactStoreOptionsFromEnv } from './control-plane/control-plane-runtime';
 import { RunStateService } from './run/run-state-service';
+import { isPidAlive } from './bridge/bridge-health';
+import { hasLiveDescendantImage } from './process/process-tree-snapshot';
 import type { ExecutionBackend } from './agent/execution-backend';
 import { BrowserControlPort, assertApplicationAdmitsWork } from './tools/browser-control-port';
 import { AppConnectors } from './connectors/app-connectors';
@@ -6195,13 +6197,26 @@ async function createWindow(): Promise<void> {
       const session = terminalManager.getSession(terminalSessionId);
       if (!session) return undefined;
       const ownerKey = terminalManager.sessionOwnerKey(session.id);
+      const rawSession = session as unknown as { shellPid?: unknown; pty?: { pid?: unknown } };
+      const shellPid =
+        typeof rawSession.shellPid === 'number'
+          ? rawSession.shellPid
+          : (typeof rawSession.pty?.pid === 'number' ? rawSession.pty.pid : undefined);
       return {
         id: session.id,
         owner: ownerKey,
         ownerKey,
         capsuleId: terminalManager.sessionCapsuleId(session.id),
+        ...(shellPid !== undefined ? { shellPid } : {}),
         ...(typeof ownerKey === 'string' && ownerKey.startsWith('agent:') ? { agentHeld: agentHoldsTerminal(session.id) } : {}),
       };
+    },
+    isAgyAliveForSession: (_terminalSessionId, pid, session) => {
+      if (pid > 0 && isPidAlive(pid)) return true;
+      if (typeof session?.shellPid === 'number' && session.shellPid > 0) {
+        return hasLiveDescendantImage(session.shellPid, 'agy.exe');
+      }
+      return false;
     },
     listSessions: () =>
       terminalManager.listSessions().map((s) => {

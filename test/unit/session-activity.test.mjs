@@ -337,4 +337,26 @@ describe('SessionActivityTracker', () => {
       globalThis.clearTimeout = origClearTimeout;
     }
   });
+
+  it('recognizes agy 8-dot Braille spinners and ignores OSC 11 color replies echoed on bare restored PowerShell prompts', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 5_000_000 });
+    const { tracker } = makeTracker();
+    try {
+      // Bare restored PowerShell shell echoing xterm OSC 11 background color reply must remain idle (not spin).
+      tracker.ingest('shell-2331', 'PS E:\\Work\\themes\\f1genz\\Purity\\Sapo-Demo-36rjicda> ]11;rgb:0707/0b0b/1111\\');
+      assert.equal(sessionActivityLevel(tracker.sessions.get('shell-2331')), 'idle');
+      tracker.ingest('shell-2331', '\x1b]11;rgb:0707/0b0b/1111\x1b\\');
+      assert.equal(sessionActivityLevel(tracker.sessions.get('shell-2331')), 'idle');
+      tracker.ingest('shell-2331', 'PS E:\\Work\\themes\\Sapo> ]11;rgb:0707/0]11;rgb:0707/0b]11;rgb:0707/0b0b/1111\\');
+      assert.equal(sessionActivityLevel(tracker.sessions.get('shell-2331')), 'idle');
+
+      // Agy 8-dot Braille spinner + Running command must classify as AI streaming (isAi=true).
+      tracker.ingest('agy-2327', '\x1b[?2026h\r\x1b[2A⣟  \x1b[90mRunning command... 1\x1b[94m3s\x1b[m\n\n\x1b[23D\x1b[?2026l');
+      const act = tracker.sessions.get('agy-2327');
+      assert.equal(sessionActivityLevel(act), 'streaming');
+      assert.equal(act.isAi, true, 'agy 8-dot Braille spinner must mark session as AI');
+    } finally {
+      tracker.dispose();
+    }
+  });
 });

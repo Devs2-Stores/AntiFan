@@ -2244,6 +2244,13 @@ function flushDeferredWakeInput() {
   }
 }
 
+/** Xterm-synthesized terminal query replies (OSC 10/11/12, DA1/DA2, CPR, Kitty) that must never be written to PTY stdin during transcript hydration. */
+const XTERM_AUTO_REPLY_RE = /^(?:\x1b\]1[0-2];rgb:[0-9a-fA-F/]+(?:\x07|\x1b\\)|\x1b\[[?>=][0-9;]*c|\x1b\[\d+;\d+R|\x1b\[\?\d+u)$/;
+
+function isTerminalAutoReply(data) {
+  return typeof data === 'string' && data.length > 0 && data.charCodeAt(0) === 0x1b && XTERM_AUTO_REPLY_RE.test(data);
+}
+
 /** Single funnel for pane input so "typing wakes a sleeping session" is total. */
 function sendTerminalInputFor(sessionId, data) {
   if (!sessionId || !data) return;
@@ -5510,6 +5517,7 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   // writes the authoritative snapshot, so an early tail write is pure cost.
 
   sTerm.onData((data) => {
+    if (item && item.activeHydratingEpoch !== null && isTerminalAutoReply(data)) return;
     sendTerminalInputFor(sessionId, data);
   });
   item = {
@@ -6508,7 +6516,10 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);
 
-  term.onData((data) => sendTerminalInputFor(sessionId, data));
+  term.onData((data) => {
+    if (pane && pane.activeHydratingEpoch !== null && isTerminalAutoReply(data)) return;
+    sendTerminalInputFor(sessionId, data);
+  });
 
   term.onScroll(() => {
     if (pane.released || pane.isProgrammaticScroll) return;
@@ -9069,7 +9080,9 @@ function leaderBoardStatusOf(session) {
         label: 'không phản hồi',
         bucket: 'stale',
         attention: true,
-        hint: 'Hook OMP không báo cáo hơn 45 giây hoặc tiến trình OMP đã mất',
+        hint: card.agent === 'agy'
+          ? 'Tiến trình agy không còn chạy'
+          : 'Hook OMP không báo cáo hơn 45 giây hoặc tiến trình OMP đã mất',
       };
     }
     if (card.state === 'ended') {

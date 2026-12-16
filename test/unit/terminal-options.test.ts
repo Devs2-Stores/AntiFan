@@ -246,4 +246,20 @@ describe('isInPlaceSyncSpinnerBlock & compactHydrationTranscript', () => {
     assert.strictEqual(resDangling.hadTuiSync, true);
     assert.strictEqual(resDangling.text, `${dangling}\u001b[?2026l`);
   });
+
+  it('strips terminal query sequences (OSC 10/11/12, DA1/DA2, DSR/CPR) on hydration and scopes hadTuiSync past restore separator', () => {
+    const restoredWithQueries =
+      '\u001b[?2026hOld agy output\u001b]11;?\u0007\u001b]10;?\u001b\\\u001b]12;?\u0007\u001b[c\u001b[0c\u001b[>c\u001b[6n\u001b[5n\u001b[?2026l' +
+      '\r\n── phiên trước ──\r\n' +
+      'PS E:\\Work\\themes\\Sapo> ';
+    const res = compactHydrationTranscript(restoredWithQueries);
+    assert.strictEqual(res.text.includes('\u001b]11;?'), false, 'OSC 11 query must be stripped before xterm replay');
+    assert.strictEqual(res.text.includes('\u001b]10;?'), false, 'OSC 10 query must be stripped before xterm replay');
+    assert.strictEqual(res.text.includes('\u001b]12;?'), false, 'OSC 12 query must be stripped before xterm replay');
+    assert.strictEqual(res.text.includes('\u001b[c'), false, 'DA1 query must be stripped before xterm replay');
+    assert.strictEqual(res.text.includes('\u001b[6n'), false, 'DSR/CPR query must be stripped before xterm replay');
+    assert.ok(res.text.includes('Old agy output'), 'visible history text must be preserved');
+    assert.ok(res.text.endsWith('PS E:\\Work\\themes\\Sapo> '), 'live prompt must be preserved');
+    assert.strictEqual(res.hadTuiSync, false, 'pre-restart TUI sync markers before restore separator must not mark bare restored shell as TUI');
+  });
 });

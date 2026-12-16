@@ -65,6 +65,14 @@ import * as crypto from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, WebSocket } from 'ws';
 import { TerminalManager, safeSliceTail } from '../browser/terminal-manager';
+import {
+  TERMINAL_ACTIVITY_STREAM_IDLE_MS,
+  TERMINAL_ACTIVITY_THROTTLE_MS,
+  buildTerminalActivityEnvelope,
+  classifyTerminalActivityChunk,
+  mergeTerminalActivityEnvelopes,
+  type TerminalActivityStreamState,
+} from '../browser/terminal-activity-throttle';
 import { HOST_METHOD, HOST_EVENT, LIVE_RUNS_CODE, describeLiveRuns } from './protocol';
 import type { HostSetDisplayedSessionsResult, HostShutdownRefusal } from './protocol';
 import { listLiveRuns } from '../run/live-runs';
@@ -92,6 +100,8 @@ export interface DaemonStreamHubOptions {
   highWaterBytes?: number;
   lowWaterBytes?: number;
   drainPollMs?: number;
+  activityThrottleMs?: number;
+  clock?: () => number;
   log?: (message: string) => void;
   serialize?: (payload: BridgeEventPayload<unknown>) => string;
 }
@@ -102,10 +112,24 @@ interface DroppedSessionRange {
   lastSeq: number;
 }
 
+interface HiddenActivitySlot {
+  lastSentAt: number;
+  lastStreamAt: number;
+  lastGeneration: number | undefined;
+  streamState: TerminalActivityStreamState;
+  isAi: boolean;
+  controlTail: string;
+  pending: TerminalDataPayload | null;
+  timer: NodeJS.Timeout | null;
+}
+
 interface ClientStreamState {
   /** `null` = legacy unfiltered mode (receives every session). `Set` = opt-in displayed filter. */
   displayedIds: Set<string> | null;
+  /** When true, emit throttled <=512-char `HOST_EVENT.activity` frames for hidden sessions so tab indicators stay live. */
+  emitHiddenActivity: boolean;
   droppedWhileHidden: Map<string, DroppedSessionRange>;
+  hiddenActivitySlots: Map<string, HiddenActivitySlot>;
 }
 
 /**
@@ -128,6 +152,8 @@ export class DaemonStreamHub {
   private readonly highWaterBytes: number;
   private readonly lowWaterBytes: number;
   private readonly drainPollMs: number;
+  private readonly activityThrottleMs: number;
+  private readonly clock: () => number;
   private readonly logFn: (message: string) => void;
   private readonly serialize: (payload: BridgeEventPayload<unknown>) => string;
   private drainTimer: NodeJS.Timeout | null = null;
@@ -139,6 +165,8 @@ export class DaemonStreamHub {
     this.highWaterBytes = Math.max(1, options.highWaterBytes ?? WS_BACKPRESSURE_HIGH_WATER_BYTES);
     this.lowWaterBytes = Math.max(0, Math.min(this.highWaterBytes, options.lowWaterBytes ?? WS_BACKPRESSURE_LOW_WATER_BYTES));
     this.drainPollMs = Math.max(5, options.drainPollMs ?? WS_BACKPRESSURE_DRAIN_POLL_MS);
+    this.activityThrottleMs = Math.max(20, options.activityThrottleMs ?? TERMINAL_ACTIVITY_THROTTLE_MS);
+    this.clock = options.clock ?? Date.now;
     this.logFn = options.log ?? (() => undefined);
     this.serialize = options.serialize ?? ((payload) => JSON.stringify(payload));
   }
@@ -147,11 +175,15 @@ export class DaemonStreamHub {
     if (this.clients.has(client)) return;
     this.clients.set(client, {
       displayedIds: null,
+      emitHiddenActivity: false,
       droppedWhileHidden: new Map(),
+      hiddenActivitySlots: new Map(),
     });
   }
 
   removeClient(client: DaemonClientSocketLike): void {
+    const state = this.clients.get(client);
+    if (state) this.clearHiddenActivitySlots(state);
     this.clients.delete(client);
     this.recheckBackpressure();
   }
@@ -164,16 +196,30 @@ export class DaemonStreamHub {
     client: DaemonClientSocketLike,
     sessionIds: string[] | null,
     onBeforeUpdate?: () => void,
+    options?: { emitHiddenActivity?: boolean },
   ): HostSetDisplayedSessionsResult {
     onBeforeUpdate?.();
     let state = this.clients.get(client);
     if (!state) {
-      state = { displayedIds: null, droppedWhileHidden: new Map() };
+      state = {
+        displayedIds: null,
+        emitHiddenActivity: false,
+        droppedWhileHidden: new Map(),
+        hiddenActivitySlots: new Map(),
+      };
       this.clients.set(client, state);
     }
     state.displayedIds = sessionIds === null
       ? null
       : new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0));
+    state.emitHiddenActivity = sessionIds !== null && options?.emitHiddenActivity === true;
+    if (!state.emitHiddenActivity) {
+      this.clearHiddenActivitySlots(state);
+    } else if (state.displayedIds) {
+      for (const sid of state.displayedIds) {
+        this.dropHiddenActivitySlot(state, sid);
+      }
+    }
 
     const resyncedSessionIds: string[] = [];
     if (client.readyState === WebSocket.OPEN && state.droppedWhileHidden.size > 0) {
@@ -201,10 +247,18 @@ export class DaemonStreamHub {
     let dropped = 0;
     let maxBuffered = 0;
 
+    let activityEnvelope: TerminalDataPayload | null = null;
     for (const [client, state] of this.clients.entries()) {
       if (client.readyState !== WebSocket.OPEN) continue;
       if (isDataEvent && sessionId && state.displayedIds !== null && !state.displayedIds.has(sessionId)) {
-        this.recordDroppedData(state, sessionId, data as TerminalDataPayload);
+        const dataPayload = data as TerminalDataPayload;
+        this.recordDroppedData(state, sessionId, dataPayload);
+        if (state.emitHiddenActivity) {
+          if (activityEnvelope === null) {
+            activityEnvelope = buildTerminalActivityEnvelope(dataPayload);
+          }
+          this.enqueueHiddenActivity(client, state, sessionId, activityEnvelope);
+        }
         dropped += 1;
         continue;
       }
@@ -230,6 +284,7 @@ export class DaemonStreamHub {
     if (event === HOST_EVENT.sessionClosed && sessionId) {
       for (const state of this.clients.values()) {
         state.droppedWhileHidden.delete(sessionId);
+        this.dropHiddenActivitySlot(state, sessionId);
       }
       if (this.backpressuredSessions.delete(sessionId)) {
         this.applyBackpressure(sessionId, false);
@@ -266,11 +321,138 @@ export class DaemonStreamHub {
       clearInterval(this.drainTimer);
       this.drainTimer = null;
     }
+    for (const state of this.clients.values()) {
+      this.clearHiddenActivitySlots(state);
+    }
     for (const sessionId of [...this.backpressuredSessions]) {
       this.applyBackpressure(sessionId, false);
     }
     this.backpressuredSessions.clear();
     this.clients.clear();
+  }
+
+  private clearHiddenActivitySlots(state: ClientStreamState): void {
+    for (const slot of state.hiddenActivitySlots.values()) {
+      if (slot.timer) clearTimeout(slot.timer);
+      slot.timer = null;
+      slot.pending = null;
+    }
+    state.hiddenActivitySlots.clear();
+  }
+
+  private dropHiddenActivitySlot(state: ClientStreamState, sessionId: string): void {
+    const slot = state.hiddenActivitySlots.get(sessionId);
+    if (!slot) return;
+    if (slot.timer) clearTimeout(slot.timer);
+    slot.timer = null;
+    slot.pending = null;
+    state.hiddenActivitySlots.delete(sessionId);
+  }
+
+  private sendHiddenActivityFrame(client: DaemonClientSocketLike, payload: TerminalDataPayload): void {
+    if (client.readyState !== WebSocket.OPEN) return;
+    try {
+      client.send(this.serialize({ event: HOST_EVENT.activity, data: payload }));
+    } catch (err) {
+      this.logFn(`hidden activity send failed: ${String(err)}`);
+    }
+  }
+
+  private enqueueHiddenActivity(
+    client: DaemonClientSocketLike,
+    state: ClientStreamState,
+    sessionId: string,
+    envelope: TerminalDataPayload,
+  ): void {
+    let slot = state.hiddenActivitySlots.get(sessionId);
+    if (!slot) {
+      slot = {
+        lastSentAt: -this.activityThrottleMs,
+        lastStreamAt: 0,
+        lastGeneration: undefined,
+        streamState: 'idle',
+        isAi: false,
+        controlTail: '',
+        pending: null,
+        timer: null,
+      };
+      state.hiddenActivitySlots.set(sessionId, slot);
+    }
+    const generationChanged =
+      slot.lastGeneration !== undefined &&
+      envelope.generation !== undefined &&
+      slot.lastGeneration !== envelope.generation;
+    if (generationChanged || (slot.pending && slot.pending.generation !== envelope.generation)) {
+      if (slot.timer) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      if (slot.pending) {
+        const pending = slot.pending;
+        slot.pending = null;
+        this.sendHiddenActivityFrame(client, pending);
+      }
+      slot.streamState = 'idle';
+      slot.isAi = false;
+      slot.controlTail = '';
+      slot.lastStreamAt = 0;
+    }
+    if (envelope.generation !== undefined) {
+      slot.lastGeneration = envelope.generation;
+    }
+
+    const now = this.clock();
+    const effectivePrevState =
+      slot.streamState === 'streaming' &&
+      slot.lastStreamAt > 0 &&
+      now - slot.lastStreamAt >= TERMINAL_ACTIVITY_STREAM_IDLE_MS
+        ? 'idle'
+        : slot.streamState;
+    const classified = classifyTerminalActivityChunk(
+      envelope.data,
+      effectivePrevState,
+      slot.controlTail,
+      slot.isAi,
+    );
+    slot.isAi = classified.isAi;
+    slot.controlTail = classified.controlTail;
+    const stateTransition = classified.nextState !== effectivePrevState;
+    slot.streamState = classified.nextState;
+    if (classified.nextState === 'streaming') {
+      slot.lastStreamAt = now;
+    }
+
+    const elapsed = now - slot.lastSentAt;
+    if (stateTransition || elapsed >= this.activityThrottleMs) {
+      const toSend = slot.pending ? mergeTerminalActivityEnvelopes(slot.pending, envelope) : envelope;
+      if (slot.timer) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.pending = null;
+      slot.lastSentAt = now;
+      this.sendHiddenActivityFrame(client, toSend);
+      return;
+    }
+    if (slot.timer) {
+      slot.pending = slot.pending ? mergeTerminalActivityEnvelopes(slot.pending, envelope) : envelope;
+      return;
+    }
+    slot.pending = envelope;
+    const targetSlot = slot;
+    const timer = setTimeout(() => {
+      targetSlot.timer = null;
+      const pending = targetSlot.pending;
+      targetSlot.pending = null;
+      if (!pending || client.readyState !== WebSocket.OPEN) return;
+      if (!state.emitHiddenActivity || state.displayedIds === null || state.displayedIds.has(sessionId)) return;
+      const flushNow = this.clock();
+      targetSlot.lastSentAt = flushNow;
+      if (targetSlot.streamState === 'streaming') targetSlot.lastStreamAt = flushNow;
+      this.sendHiddenActivityFrame(client, pending);
+    }, Math.max(1, this.activityThrottleMs - elapsed));
+    timer.unref?.();
+    targetSlot.timer = timer;
   }
 
   private extractSessionId(payload: unknown): string | null {
@@ -641,9 +823,11 @@ function main(): void {
       try {
         switch (clean) {
           case HOST_METHOD.listSessions:
-          case 'getTerminalSessions':
-            respond(true, { sessions: tm.listSessions(), activeSessionId: tm.getActiveSessionId() });
+          case 'getTerminalSessions': {
+            const paged = typeof p.paged === 'boolean' ? p.paged : true;
+            respond(true, { sessions: tm.listSessions(paged), activeSessionId: tm.getActiveSessionId() });
             break;
+          }
 
           case HOST_METHOD.start: {
             const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : undefined;
@@ -966,7 +1150,8 @@ function main(): void {
             const sessionIds = rawIds === null || rawIds === undefined
               ? null
               : rawIds.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
-            const result = streamHub.setDisplayedSessions(ws, sessionIds, () => batcher.flushAll());
+            const emitHiddenActivity = p.emitHiddenActivity === true;
+            const result = streamHub.setDisplayedSessions(ws, sessionIds, () => batcher.flushAll(), { emitHiddenActivity });
             respond(true, result);
             break;
           }

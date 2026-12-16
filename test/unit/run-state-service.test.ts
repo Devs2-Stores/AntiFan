@@ -830,4 +830,103 @@ describe('RunStateService Suite', () => {
     assert.strictEqual(passes, 2, 'triggers during an in-flight pass collapse into a single follow-up');
     assert.strictEqual(changes, 1, 'the follow-up over an unchanged set stays quiet');
   });
+
+  test('15. agy activity files (<sid>.agy.json) survive pruneSync for live sessions and project running/idle/ended cards accurately', () => {
+    const agyRunsDir = path.join(tempRoot, 'agy-runs');
+    fs.mkdirSync(agyRunsDir, { recursive: true });
+    const liveSessions = new Set(['terminal-2327', 'terminal-2329', 'terminal-2331']);
+    const liveAgyTerminals = new Set(['terminal-2327', 'terminal-2329']);
+
+    // 1. Live agy running tool in restored pane whose hook recorded short-lived wrapper pid 1708 (dead),
+    //    while the terminal's PTY has a live agy.exe descendant.
+    fs.writeFileSync(
+      path.join(agyRunsDir, 'terminal-2327.agy.json'),
+      JSON.stringify({
+        schema: 'antifan-agy-activity/1',
+        terminalId: 'terminal-2327',
+        pid: 1708,
+        conversationId: 'conv-2327',
+        lastEvent: 'PreToolUse',
+        lastEventAt: new Date(clockTime - 120_000).toISOString(), // > 45s quiet tool call must stay running!
+        state: 'tool',
+        tool: 'run_command',
+        toolStartedAt: new Date(clockTime - 120_000).toISOString(),
+        invocationStartedAt: new Date(clockTime - 150_000).toISOString(),
+        counts: { events: 4, tools: 2 },
+      }),
+    );
+    // 2. Live agy sitting idle at prompt (PostInvocation) must project state='idle', NOT running.
+    fs.writeFileSync(
+      path.join(agyRunsDir, 'terminal-2329.agy.json'),
+      JSON.stringify({
+        schema: 'antifan-agy-activity/1',
+        terminalId: 'terminal-2329',
+        pid: 1709,
+        conversationId: 'conv-2329',
+        lastEvent: 'PostInvocation',
+        lastEventAt: new Date(clockTime - 10_000).toISOString(),
+        state: 'idle',
+        counts: { events: 5, tools: 2 },
+      }),
+    );
+    // 3. Bare restored shell with leftover pre-restart .agy.json (dead pid, no live agy descendant) must project ended+stale.
+    fs.writeFileSync(
+      path.join(agyRunsDir, 'terminal-2331.agy.json'),
+      JSON.stringify({
+        schema: 'antifan-agy-activity/1',
+        terminalId: 'terminal-2331',
+        pid: 99999,
+        lastEvent: 'PreInvocation',
+        lastEventAt: new Date(clockTime - 60_000).toISOString(),
+        state: 'thinking',
+        counts: { events: 1, tools: 0 },
+      }),
+    );
+    // 4. Orphan .agy.json for a closed terminal session must still be pruned.
+    fs.writeFileSync(
+      path.join(agyRunsDir, 'terminal-closed.agy.json'),
+      JSON.stringify({
+        schema: 'antifan-agy-activity/1',
+        terminalId: 'terminal-closed',
+        pid: 99998,
+        lastEvent: 'Stop',
+        lastEventAt: new Date(clockTime - 1_000).toISOString(),
+        state: 'idle',
+        counts: { events: 2, tools: 0 },
+      }),
+    );
+
+    const service = new RunStateService({
+      runsDir: agyRunsDir,
+      lookupSession: (id: string) => (liveSessions.has(id) ? { id } : undefined),
+      isProcessAlive: () => false,
+      isAgyAliveForSession: (sid: string) => liveAgyTerminals.has(sid),
+      clock: () => clockTime,
+      watch: false,
+    });
+
+    service.pruneSync();
+    assert.strictEqual(fs.existsSync(path.join(agyRunsDir, 'terminal-2327.agy.json')), true, 'live session .agy.json must NOT be pruned');
+    assert.strictEqual(fs.existsSync(path.join(agyRunsDir, 'terminal-2329.agy.json')), true, 'live idle .agy.json must NOT be pruned');
+    assert.strictEqual(fs.existsSync(path.join(agyRunsDir, 'terminal-2331.agy.json')), true, 'live restored shell .agy.json survives until 24h prune');
+    assert.strictEqual(fs.existsSync(path.join(agyRunsDir, 'terminal-closed.agy.json')), false, 'closed session .agy.json must be pruned');
+
+    const runs = service.getRunsSync();
+    const byId = new Map(runs.map((r) => [r.terminalSessionId, r]));
+    const r2327 = byId.get('terminal-2327');
+    assert.ok(r2327, 'live agy session must project a RunCardState');
+    assert.strictEqual(r2327!.state, 'running');
+    assert.strictEqual(r2327!.stale, false);
+    assert.strictEqual(r2327!.lastTool, 'run_command');
+
+    const r2329 = byId.get('terminal-2329');
+    assert.ok(r2329, 'idle agy session must project a RunCardState');
+    assert.strictEqual(r2329!.state, 'idle');
+    assert.strictEqual(r2329!.stale, false);
+
+    const r2331 = byId.get('terminal-2331');
+    assert.ok(r2331, 'dead agy session projects ended+stale rather than running');
+    assert.strictEqual(r2331!.state, 'ended');
+    assert.strictEqual(r2331!.stale, true);
+  });
 });

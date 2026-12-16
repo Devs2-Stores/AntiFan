@@ -246,3 +246,43 @@ export function snapshotProcessPidsCached(
   inflightPidProbe = running;
   return running;
 }
+
+const descendantImageCache = new Map<string, { at: number; ppidByPid: Map<number, number>; imagePids: number[] }>();
+
+/**
+ * Synchronous, zero-subprocess check whether `rootPid` (e.g. a terminal's PowerShell `shellPid`)
+ * currently has a live descendant process matching `imageName` (e.g. `'agy.exe'` on Windows).
+ * Shares one cached Toolhelp32 snapshot per `cacheTtlMs` across all terminals checked in a sweep.
+ */
+export function hasLiveDescendantImage(rootPid: number, imageName: string, cacheTtlMs = 1_000): boolean {
+  if (!Number.isInteger(rootPid) || rootPid <= 0 || !imageName) return false;
+  const key = imageName.toLowerCase();
+  const now = Date.now();
+  let snap = descendantImageCache.get(key);
+  if (!snap || now - snap.at > cacheTtlMs) {
+    const allRows = snapshotProcessPidsSync();
+    if (!allRows) return false;
+    const ppidByPid = new Map<number, number>();
+    for (const row of allRows) {
+      ppidByPid.set(row.pid, row.ppid);
+    }
+    const imagePids =
+      process.platform === 'win32'
+        ? snapshotWindowsImage(imageName).map((r) => r.pid)
+        : allRows.map((r) => r.pid);
+    snap = { at: now, ppidByPid, imagePids };
+    descendantImageCache.set(key, snap);
+  }
+  for (const pid of snap.imagePids) {
+    let cur: number | undefined = pid;
+    let depth = 0;
+    while (cur !== undefined && cur > 0 && depth < 16) {
+      if (cur === rootPid && depth > 0) return true;
+      const parent = snap.ppidByPid.get(cur);
+      if (parent === undefined || parent === cur) break;
+      cur = parent;
+      depth += 1;
+    }
+  }
+  return false;
+}

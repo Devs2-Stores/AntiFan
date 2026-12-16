@@ -142,6 +142,8 @@ export interface ISpawnQueue {
   registerExecutor(source: SpawnTicketSource, fn: SpawnTicketExecutor): () => void;
   recoverAndArmIfNeeded(): number;
   syncTimerState(): void;
+  startWatching?(): boolean;
+  stopWatching?(): void;
   enqueue(request: SpawnEnqueueRequest): SpawnEnqueueResult;
   cancel(ticketId: string, reason?: string): SpawnCancelResult;
   get(ticketId: string): SpawnTicket | null;

@@ -1054,6 +1054,8 @@ export type RunCardMode = 'unset' | 'core' | 'direct' | 'fast';
 export interface RunCardState {
   terminalSessionId: string;
   ompSessionId?: string;
+  /** Which CLI produced this card (`'omp'` default/omitted for legacy schema-1 files, `'agy'` for `.agy.json`). */
+  agent?: 'omp' | 'agy';
   state: RunCardLifecycle;
   /** The run file's process is gone or its heartbeat is older than the stale window. */
   stale: boolean;
@@ -1080,9 +1082,11 @@ export interface TerminalRunSnapshot {
   state: RunCardLifecycle;
   stale: boolean;
   runSeq: number;
+  agent?: 'omp' | 'agy';
   ompSessionId?: string;
   /** First ≤120 chars of the run's prompt. */
   promptHead?: string;
+  lastTool?: string;
   lastEventAt?: number;
 }
 

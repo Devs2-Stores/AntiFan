@@ -31,6 +31,7 @@ import {
   probeMachinePressure,
   setMachinePressureProbeOverride,
   type MachinePressureProbeOptions,
+  type MachinePressureVerdict,
 } from '../../src/main/spawn/machine-pressure-probe';
 import { AutomationStore } from '../../src/main/automation/store';
 import { runAutomation } from '../../src/main/automation/runner';
@@ -422,5 +423,163 @@ describe('Path B: leader-job.mjs dispatch -> queue -> status/needs-me -> wait-an
     const jobJson = JSON.parse(fs.readFileSync(path.join(jobDir, 'job.json'), 'utf8'));
     assert.equal(jobJson.state, 'dispatched');
     assert.equal(jobJson.rounds.length, 1);
+  });
+
+  it('auto-reprobes and drains externally enqueued leader-dispatch tickets via main SpawnQueue watcher without wait-any', async () => {
+    const worldDir = fs.mkdtempSync(path.join(SCRATCH, 'path-c-'));
+    const executed: string[] = [];
+    let cpuPct = 96.7;
+    let probes = 0;
+
+    let cpuSampleTick = 0;
+    const queue = new SpawnQueue({
+      dataRoot: worldDir,
+      pollMs: 40,
+      probe: async (opts) => {
+        probes += 1;
+        return probeMachinePressure({
+          ...opts,
+          configDir: undefined,
+          env: {},
+          freemem: () => 4096 * 1024 * 1024,
+          totalmem: () => 16 * 1024 * 1024 * 1024,
+          cpus: () => {
+            cpuSampleTick += 1;
+            const busy = Math.round(cpuPct * 10);
+            const idle = Math.max(0, 1000 - busy);
+            return [{ model: 'mock', speed: 2400, times: { user: cpuSampleTick * busy, nice: 0, sys: 0, idle: cpuSampleTick * idle, irq: 0 } }];
+          },
+          sleep: async () => {},
+          readCommit: () => ({ source: 'injected', availMb: 8192 }),
+        });
+      },
+    });
+    const projectId = makeControlPlaneId('project');
+    const workspaceId = makeControlPlaneId('workspace');
+    const lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId,
+      workspaceId,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      getActiveLease: () => lease,
+    });
+    const fakeTerm = {
+      listSessions: () => [],
+      getSession: () => undefined,
+      getActiveSessionId: () => '',
+      createSession: async () => 'terminal-fake-1',
+      createSplitSession: async () => 'terminal-fake-split-1',
+      closeSession: async () => true,
+      closeSplitSession: async () => true,
+      writeTo: async () => true,
+      resizeTo: () => {},
+      waitTerminal: async () => ({ satisfied: true }),
+      markSessionAgent: () => {},
+    } as unknown as TerminalManager;
+    registerTerminalCapabilities(catalogue, fakeTerm, undefined, {
+      spawnQueue: queue,
+      executeQueuedLeaderDispatch: async (ticket) => {
+        executed.push(ticket.ticketId);
+        return { ok: true, worker: ticket.payload?.worker };
+      },
+    });
+    queue.startWatching?.();
+
+    try {
+      // External CLI writes a leader-dispatch ticket directly into queue.json and exits.
+      const externalCliQueue = new SpawnQueue({ dataRoot: worldDir, pollMs: 60_000 });
+      const enq = externalCliQueue.enqueue({
+        source: 'leader-dispatch',
+        kind: 'agy',
+        leaderId: 'terminal-2047',
+        reasons: ['CPU 96.7% > 90% ceiling'],
+        probe: { ok: false, freeMb: 2759, reserveMb: 2048, cpuPct: 96.7, sampledAt: Date.now() } as unknown as MachinePressureVerdict,
+        payload: { jobDir: 'E:/Work/scratch/leader/261215-2253-antifan-tab-status', worker: 'terminal-2334' },
+      });
+      externalCliQueue.stop();
+      const createdAt = queue.get(enq.ticketId)!.createdAt;
+
+      const blockedDeadline = Date.now() + 2500;
+      while (Date.now() < blockedDeadline && probes < 2) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(probes >= 1, 'main SpawnQueue watcher must re-probe leader-dispatch ticket automatically');
+      const mid = queue.get(enq.ticketId)!;
+      assert.equal(mid.status, 'queued');
+      assert.ok((mid.lastProbeAt ?? 0) > createdAt, 'lastProbeAt must advance while blocked');
+
+      cpuPct = 55;
+      const spawnDeadline = Date.now() + 2500;
+      while (Date.now() < spawnDeadline && executed.length === 0) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.deepEqual(executed, [enq.ticketId]);
+      assert.equal(queue.get(enq.ticketId)?.status, 'spawned');
+    } finally {
+      await queue.dispose();
+    }
+  });
+
+  it('deduplicates named Leader terminal.create across queue + retry so no duplicate pane is minted (friction #7)', async () => {
+    LeaderRegistry.resetInstance();
+    LeaderRegistry.getInstance().setLeader('terminal-leader', true);
+    const dataRoot = fs.mkdtempSync(path.join(SCRATCH, 'path-a-dedupe-'));
+    const host = { freeMb: 1200 };
+    const { catalogue, spawnQueue, liveSessions, ctxFor } = makeLeaderHarness(dataRoot, host);
+
+    let mintedCount = 0;
+    const release = registerLeaderPlacementPort({
+      placeTerminal: async (req: LeaderPlacementRequest): Promise<LeaderPlacementResult> => {
+        const id = `terminal-minted-${++mintedCount}`;
+        liveSessions.set(id, { id, name: req.name || id, cwd: req.cwd, capsuleId: 'cap-w', state: 'running' });
+        return { ok: true, sessionId: id, capsuleId: 'cap-w' };
+      },
+    });
+    const releaseAdopt = registerLeaderPlacementAdoptPort({
+      adoptTerminal: async () => ({ ownerKey: 'project:p1', capsuleId: 'cap-w' }),
+    });
+
+    try {
+      // 1. First create under pressure queues ticket #1 for purity36-l12gate.
+      const q1 = (await catalogue.dispatch(
+        'terminal.create',
+        { cwd: 'E:/Work/apps/AntiFan', name: 'purity36-l12gate', workerKind: 'agy' },
+        ctxFor('att-leader'),
+      )) as { queued?: boolean; ticketId?: string; deduplicated?: boolean };
+      assert.equal(q1.queued, true);
+      assert.ok(q1.ticketId);
+
+      // 2. Retrying the same name while still under pressure deduplicates onto ticket #1 (no 2nd ticket).
+      const q2 = (await catalogue.dispatch(
+        'terminal.create',
+        { cwd: 'E:/Work/apps/AntiFan', name: 'purity36-l12gate', workerKind: 'agy' },
+        ctxFor('att-leader'),
+      )) as { queued?: boolean; ticketId?: string; deduplicated?: boolean };
+      assert.equal(q2.queued, true);
+      assert.equal(q2.ticketId, q1.ticketId, 'repeat create under pressure must reuse existing queued ticket');
+      assert.equal(q2.deduplicated, true);
+      assert.equal(spawnQueue.list().count, 1);
+
+      // 3. Host recovers -> Leader retries terminal.create with the same name -> mints ONCE and cancels stale queued ticket!
+      host.freeMb = 6000;
+      const created = (await catalogue.dispatch(
+        'terminal.create',
+        { cwd: 'E:/Work/apps/AntiFan', name: 'purity36-l12gate', workerKind: 'agy' },
+        ctxFor('att-leader'),
+      )) as { sessionId?: string; queued?: boolean };
+      assert.equal(created.sessionId, 'terminal-minted-1');
+      assert.equal(mintedCount, 1);
+
+      // 4. Subsequent queue drain must NOT mint a second duplicate pane!
+      await spawnQueue.kick();
+      assert.equal(mintedCount, 1, 'old queued ticket must be cancelled/deduped so no duplicate purity36-l12gate pane is minted');
+      assert.equal(spawnQueue.get(q1.ticketId!)?.status, 'cancelled');
+    } finally {
+      release();
+      releaseAdopt();
+      await spawnQueue.dispose();
+    }
   });
 });

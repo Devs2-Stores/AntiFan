@@ -300,6 +300,53 @@ describe('R6 DaemonStreamHub — Background Stream Drop & Lossless Catch-Up', ()
       hub.dispose();
     }
   });
+
+  it('emits throttled lightweight activity frames for hidden sessions when emitHiddenActivity is enabled while still dropping raw data frames', () => {
+    const tm = new FakeStreamManager();
+    let now = 10_000;
+    const hub = new DaemonStreamHub(tm, { clock: () => now });
+    const gui = createMockSocket();
+    hub.addClient(gui);
+
+    try {
+      hub.setDisplayedSessions(gui, ['s1'], undefined, { emitHiddenActivity: true });
+      gui.sent.length = 0;
+
+      // Hidden session s2 outputs a large burst -> raw data MUST stay dropped, but a <=512-char activity envelope fires on state start.
+      const big = 'noise '.repeat(200) + '⣟ Running command... 13s\n';
+      const r1 = hub.broadcast(HOST_EVENT.data, tm.pushChunk('s2', 1, big));
+      assert.strictEqual(r1.sent, 0, 'raw data must remain dropped for hidden s2');
+      assert.strictEqual(r1.dropped, 1);
+
+      // Burst 100ms later stays throttled (steady-state streaming).
+      now += 100;
+      hub.broadcast(HOST_EVENT.data, tm.pushChunk('s2', 1, 'more output\n'));
+
+      const events = gui.parsedEvents();
+      const rawData = events.filter((e) => e.event === HOST_EVENT.data);
+      const actEvents = events.filter((e) => e.event === HOST_EVENT.activity);
+      assert.strictEqual(rawData.length, 0, 'zero raw DATA frames sent for hidden session');
+      assert.strictEqual(actEvents.length, 1, 'leading activity frame sent immediately for background tab indicator');
+      assert.strictEqual(actEvents[0]!.data.sessionId, 's2');
+      assert.ok(String(actEvents[0]!.data.data).length <= 512, 'activity payload stays bounded <= 512 chars');
+      assert.ok(String(actEvents[0]!.data.data).includes('Running command'));
+
+      // After throttle window (750ms+), next chunk emits another throttled activity frame.
+      now += 800;
+      hub.broadcast(HOST_EVENT.data, tm.pushChunk('s2', 1, 'still running\n'));
+      assert.strictEqual(gui.parsedEvents().filter((e) => e.event === HOST_EVENT.activity).length, 2);
+
+      // Unhiding s2 still pushes 100% lossless catch-up raw data.
+      gui.sent.length = 0;
+      const unhide = hub.setDisplayedSessions(gui, ['s1', 's2'], undefined, { emitHiddenActivity: true });
+      assert.deepStrictEqual(unhide.resyncedSessionIds, ['s2']);
+      const catchup = gui.parsedEvents().filter((e) => e.event === HOST_EVENT.data && e.data.sessionId === 's2');
+      assert.ok(catchup.length >= 1);
+      assert.strictEqual(catchup.map((f) => String(f.data.data)).join(''), `${big}more output\nstill running\n`);
+    } finally {
+      hub.dispose();
+    }
+  });
 });
 
 describe('R6 DaemonStreamHub — WS Backpressure Wiring', () => {

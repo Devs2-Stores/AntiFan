@@ -1005,4 +1005,75 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
     }
   });
 
+  it('terminal.wait condition silence includes non-empty outputTail both after activity and when already quiet', async () => {
+    const sid = terminalManager.createSession();
+    try {
+      const ctx = { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'write' as const };
+      const readCtx = { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'read' as const };
+
+      // 1) Silence after fresh output
+      const waitAfterWrite = catalogue.dispatch(
+        'terminal.wait',
+        { sessionId: sid, condition: 'silence', silenceMs: 40, timeoutMs: 2000 },
+        readCtx
+      );
+      await catalogue.dispatch('terminal.write', { sessionId: sid, input: 'SILENCE_TAIL_MARKER_1\r\n' }, ctx);
+      const res1 = (await waitAfterWrite) as TerminalWaitResult;
+      assert.strictEqual(res1.satisfied, true);
+      assert.strictEqual(typeof res1.outputTail, 'string', 'silence wait after data must populate outputTail');
+      assert.ok(res1.outputTail?.includes('SILENCE_TAIL_MARKER_1'), `expected marker in outputTail, got ${JSON.stringify(res1.outputTail)}`);
+
+      // 2) Already quiet before wait starts
+      const res2 = (await catalogue.dispatch(
+        'terminal.wait',
+        { sessionId: sid, condition: 'silence', silenceMs: 40, timeoutMs: 2000 },
+        readCtx
+      )) as TerminalWaitResult;
+      assert.strictEqual(res2.satisfied, true);
+      assert.strictEqual(typeof res2.outputTail, 'string', 'already-quiet silence wait must populate outputTail');
+      assert.ok(res2.outputTail?.includes('SILENCE_TAIL_MARKER_1'));
+    } finally {
+      await terminalManager.closeSession(sid);
+    }
+  });
+
+  it('terminal.list refreshes live buffers via listSessionsLive when includeBuffer is true, and uses fast sync cache when false', async () => {
+    let liveCalls = 0;
+    let syncCalls = 0;
+    const proxyLike = {
+      listSessions: () => {
+        syncCalls += 1;
+        return [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'PS E:\\Work\\apps\\AntiFan> stale-restored-buffer' }];
+      },
+      listSessionsLive: async () => {
+        liveCalls += 1;
+        return [{ id: 'terminal-2335', state: 'running', cwd: 'E:/Work/apps/AntiFan', buffer: 'agy live output running...' }];
+      },
+      getActiveSessionId: () => 'terminal-2335',
+    } as unknown as TerminalManager;
+    const listCat = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId,
+      workspaceId,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      getActiveLease: () => lease,
+    });
+    registerTerminalCapabilities(listCat, proxyLike);
+    const readCtx = { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'read' as const };
+
+    const withBuf = (await listCat.dispatch('terminal.list', { includeBuffer: true }, readCtx)) as {
+      sessions: Array<{ id: string; buffer?: string }>;
+    };
+    assert.strictEqual(liveCalls, 1, 'includeBuffer:true must fetch fresh live buffer from daemon');
+    assert.strictEqual(withBuf.sessions[0]?.buffer, 'agy live output running...');
+
+    const withoutBuf = (await listCat.dispatch('terminal.list', { includeBuffer: false }, readCtx)) as {
+      sessions: Array<{ id: string; buffer?: string }>;
+    };
+    assert.strictEqual(liveCalls, 1, 'includeBuffer:false must skip RPC and use fast cache');
+    assert.strictEqual(syncCalls, 1);
+    assert.strictEqual(withoutBuf.sessions[0]?.buffer, undefined);
+  });
+
 });

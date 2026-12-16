@@ -29,12 +29,15 @@ const EVENT_SCHEMA = 'spawn-queue-event/1';
 const INBOX_SCHEMA = 'leader-inbox/1';
 const QUEUE_DIR_NAME = 'spawn-queue';
 const QUEUE_FILE_NAME = 'queue.json';
+const QUEUE_LOCK_FILE_NAME = 'queue.lock';
 const EVENTS_FILE_NAME = 'events.jsonl';
 
 const DEFAULT_POLL_MS = 10_000;
 const DEFAULT_TTL_MS = 30 * 60_000;
 const DEFAULT_RAMP_UP_RESERVE_MS = 15_000;
 const DEFAULT_SPAWNING_STALE_MS = 2 * 60_000;
+const DEFAULT_LOCK_TIMEOUT_MS = 3_000;
+const DEFAULT_LOCK_STALE_MS = 30_000;
 const MAX_RECENT_HISTORY = 100;
 const TICKET_ID_RE = /^sq-[A-Za-z0-9_-]{4,80}$/;
 const TERMINAL_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -148,6 +151,91 @@ function writeQueueStateAtomic(queueFile, state, now = Date.now()) {
         throw err;
       }
       sleepSync(25 * (attempt + 1));
+    }
+  }
+}
+
+/**
+ * Cross-process exclusive lock (`O_EXCL`) around short read-modify-write mutations of `queue.json`
+ * (especially ticket claiming between the Electron main watcher and CLI `wait-any` drainer).
+ * Recovers stale locks left behind by dead PIDs or exceeding `staleMs`.
+ */
+function withQueueLock(queueDir, fn, { timeoutMs = DEFAULT_LOCK_TIMEOUT_MS, staleMs = DEFAULT_LOCK_STALE_MS, nowFn = Date.now } = {}) {
+  fs.mkdirSync(queueDir, { recursive: true });
+  const lockFile = path.join(queueDir, QUEUE_LOCK_FILE_NAME);
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const deadline = Date.now() + Math.max(50, timeoutMs);
+  let acquired = false;
+  let attempt = 0;
+
+  while (Date.now() <= deadline) {
+    try {
+      const fd = fs.openSync(
+        lockFile,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR,
+        0o600,
+      );
+      try {
+        const rec = JSON.stringify({ pid: process.pid, at: nowFn(), wallAt: Date.now(), nonce });
+        fs.writeFileSync(fd, rec, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST' && !RETRY_CODES.has(err?.code)) {
+        throw err;
+      }
+      // Inspect existing lock for staleness (dead owner PID or expired TTL).
+      if (err?.code === 'EEXIST') {
+        try {
+          const raw = fs.readFileSync(lockFile, 'utf8');
+          const parsed = raw ? JSON.parse(raw) : null;
+          const ownerPid = parsed && Number.isInteger(parsed.pid) ? parsed.pid : null;
+          const lockWallAt = parsed && Number.isFinite(parsed.wallAt) ? parsed.wallAt : (parsed && Number.isFinite(parsed.at) ? parsed.at : 0);
+          const ownerDead = ownerPid !== null && ownerPid !== process.pid && !isPidAlive(ownerPid);
+          const lockExpired = lockWallAt > 0 && (Date.now() - lockWallAt) > staleMs;
+          if (ownerDead || lockExpired) {
+            try {
+              fs.unlinkSync(lockFile);
+              continue;
+            } catch {}
+          }
+        } catch (readErr) {
+          // Empty/corrupt lock older than 1s or already vanished: check stat mtime before unlinking.
+          if (readErr?.code === 'ENOENT') continue;
+          try {
+            const st = fs.statSync(lockFile);
+            if (Date.now() - st.mtimeMs > Math.min(staleMs, 5_000)) {
+              fs.unlinkSync(lockFile);
+              continue;
+            }
+          } catch {}
+        }
+      }
+      attempt += 1;
+      sleepSync(Math.min(25, 5 * attempt));
+    }
+  }
+
+  if (!acquired) {
+    return { locked: false, value: undefined };
+  }
+
+  try {
+    return { locked: true, value: fn() };
+  } finally {
+    try {
+      const raw = fs.readFileSync(lockFile, 'utf8');
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || parsed.nonce === nonce) {
+        fs.unlinkSync(lockFile);
+      }
+    } catch {
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {}
     }
   }
 }
@@ -396,9 +484,53 @@ class SpawnQueue {
 
     this.executors = new Map();
     this.timer = null;
+    this.watcher = null;
+    this.watchDebounce = null;
     this.stopped = false;
     this.drainInFlight = null;
     this.drainAgain = false;
+  }
+
+  /**
+   * Watch `queueDir` for tickets written by external short-lived CLI processes (e.g.
+   * `leader-job.mjs dispatch`). Zero polling while idle: the OS watcher wakes only on
+   * file renames/writes and arms the poll timer iff pending executable tickets exist.
+   */
+  startWatching() {
+    if (this.stopped || this.watcher) return false;
+    try {
+      fs.mkdirSync(this.queueDir, { recursive: true });
+      this.watcher = fs.watch(this.queueDir, (_eventType, filename) => {
+        if (this.stopped) return;
+        const name = typeof filename === 'string' ? filename : '';
+        if (name && name !== QUEUE_FILE_NAME && !name.startsWith('.queue.tmp-')) return;
+        if (this.watchDebounce) clearTimeout(this.watchDebounce);
+        this.watchDebounce = setTimeout(() => {
+          this.watchDebounce = null;
+          if (this.stopped) return;
+          this.recoverAndArmIfNeeded();
+        }, 150);
+        if (typeof this.watchDebounce.unref === 'function') this.watchDebounce.unref();
+      });
+      if (typeof this.watcher.unref === 'function') this.watcher.unref();
+      return true;
+    } catch {
+      this.watcher = null;
+      return false;
+    }
+  }
+
+  stopWatching() {
+    if (this.watchDebounce) {
+      clearTimeout(this.watchDebounce);
+      this.watchDebounce = null;
+    }
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {}
+      this.watcher = null;
+    }
   }
 
   get hasActiveTimer() {
@@ -864,32 +996,55 @@ class SpawnQueue {
         break;
       }
 
-      // Claim head ticket atomically before running executor.
+      // Claim head ticket atomically under a cross-process O_EXCL lock before running executor.
       const claimAt = this.nowFn();
-      const claimState = readQueueState(this.queueFile, claimAt);
-      const claimTicket = claimState.tickets.find((t) => t && t.ticketId === head.ticketId && t.status === 'queued');
+      const claimToken = crypto.randomBytes(6).toString('hex');
+      const claimRes = withQueueLock(
+        this.queueDir,
+        () => {
+          const claimState = readQueueState(this.queueFile, claimAt);
+          const ticket = claimState.tickets.find((t) => t && t.ticketId === head.ticketId && t.status === 'queued');
+          if (!ticket) return null; // Cancelled or claimed concurrently by another process/drainer
+          ticket.status = 'spawning';
+          ticket.spawningAt = claimAt;
+          ticket.ownerPid = process.pid;
+          ticket.claimToken = claimToken;
+          ticket.updatedAt = claimAt;
+          ticket.lastProbeAt = probe.sampledAt ?? claimAt;
+          ticket.lastProbe = summarizeProbe(probe);
+          writeQueueStateAtomic(this.queueFile, claimState, claimAt);
+          return { ...ticket };
+        },
+        { nowFn: this.nowFn },
+      );
+      if (!claimRes.locked) {
+        blocked = true;
+        blockReasons = ['spawn queue lock busy'];
+        break;
+      }
+      const claimTicket = claimRes.value;
       if (!claimTicket) continue; // Cancelled or claimed concurrently
-      claimTicket.status = 'spawning';
-      claimTicket.spawningAt = claimAt;
-      claimTicket.ownerPid = process.pid;
-      claimTicket.updatedAt = claimAt;
-      claimTicket.lastProbeAt = probe.sampledAt ?? claimAt;
-      claimTicket.lastProbe = summarizeProbe(probe);
-      writeQueueStateAtomic(this.queueFile, claimState, claimAt);
 
       const executor = this.executors.get(claimTicket.source);
       if (!executor) {
         // Executor was unregistered concurrently: return ticket to queued
         const revertAt = this.nowFn();
-        const revertState = readQueueState(this.queueFile, revertAt);
-        const t = revertState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId && x.status === 'spawning');
-        if (t) {
-          t.status = 'queued';
-          delete t.ownerPid;
-          delete t.spawningAt;
-          t.updatedAt = revertAt;
-          writeQueueStateAtomic(this.queueFile, revertState, revertAt);
-        }
+        withQueueLock(
+          this.queueDir,
+          () => {
+            const revertState = readQueueState(this.queueFile, revertAt);
+            const t = revertState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId && x.status === 'spawning' && x.claimToken === claimToken);
+            if (t) {
+              t.status = 'queued';
+              delete t.ownerPid;
+              delete t.spawningAt;
+              delete t.claimToken;
+              t.updatedAt = revertAt;
+              writeQueueStateAtomic(this.queueFile, revertState, revertAt);
+            }
+          },
+          { nowFn: this.nowFn },
+        );
         break;
       }
 
@@ -899,32 +1054,48 @@ class SpawnQueue {
       } catch (err) {
         const failAt = this.nowFn();
         const errMsg = err instanceof Error ? err.message : String(err);
-        const failState = readQueueState(this.queueFile, failAt);
-        const t = failState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
-        if (t) {
-          if (err && err.requeue === true) {
-            // Transient gate (e.g. burst window or per-tab pane limit): keep FIFO slot at head and retry later.
-            t.status = 'queued';
+        let failedTicket = null;
+        let requeued = false;
+        withQueueLock(
+          this.queueDir,
+          () => {
+            const failState = readQueueState(this.queueFile, failAt);
+            const t = failState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
+            if (!t) return;
+            if (err && err.requeue === true) {
+              // Transient gate (e.g. burst window or per-tab pane limit): keep FIFO slot at head and retry later.
+              t.status = 'queued';
+              delete t.ownerPid;
+              delete t.spawningAt;
+              delete t.claimToken;
+              t.reasons = [errMsg];
+              t.updatedAt = failAt;
+              writeQueueStateAtomic(this.queueFile, failState, failAt);
+              requeued = true;
+              return;
+            }
+            t.status = 'failed';
+            t.error = errMsg;
             delete t.ownerPid;
             delete t.spawningAt;
-            t.reasons = [errMsg];
+            delete t.claimToken;
             t.updatedAt = failAt;
+            compactHistory(failState);
             writeQueueStateAtomic(this.queueFile, failState, failAt);
-            blocked = true;
-            blockReasons = [errMsg];
-            break;
-          }
-          t.status = 'failed';
-          t.error = errMsg;
-          delete t.ownerPid;
-          delete t.spawningAt;
-          t.updatedAt = failAt;
-          compactHistory(failState);
-          writeQueueStateAtomic(this.queueFile, failState, failAt);
-          failed.push({ ticketId: t.ticketId, error: errMsg });
+            failedTicket = { ...t };
+          },
+          { nowFn: this.nowFn },
+        );
+        if (requeued) {
+          blocked = true;
+          blockReasons = [errMsg];
+          break;
+        }
+        if (failedTicket) {
+          failed.push({ ticketId: failedTicket.ticketId, error: errMsg });
           this._emitEvent(
-            { event: 'failed', at: failAt, ticketId: t.ticketId, source: t.source, kind: t.kind, leaderId: t.leaderId ?? null, jobDir: t.jobDir ?? null, jobName: t.jobName ?? null, label: t.label ?? null, error: errMsg, waitedMs: Math.max(0, failAt - t.createdAt) },
-            t,
+            { event: 'failed', at: failAt, ticketId: failedTicket.ticketId, source: failedTicket.source, kind: failedTicket.kind, leaderId: failedTicket.leaderId ?? null, jobDir: failedTicket.jobDir ?? null, jobName: failedTicket.jobName ?? null, label: failedTicket.label ?? null, error: errMsg, waitedMs: Math.max(0, failAt - failedTicket.createdAt) },
+            failedTicket,
           );
         }
         continue;
@@ -933,42 +1104,61 @@ class SpawnQueue {
       // Executor may signal `{ requeue: true, reasons }` if a non-RAM condition (e.g. burst/pane cap) still blocks.
       if (outcome && typeof outcome === 'object' && outcome.requeue === true) {
         const requeueAt = this.nowFn();
-        const requeueState = readQueueState(this.queueFile, requeueAt);
-        const t = requeueState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
-        if (t) {
-          t.status = 'queued';
-          delete t.ownerPid;
-          delete t.spawningAt;
-          if (Array.isArray(outcome.reasons) && outcome.reasons.length > 0) t.reasons = outcome.reasons.map(String);
-          t.updatedAt = requeueAt;
-          writeQueueStateAtomic(this.queueFile, requeueState, requeueAt);
-        }
+        withQueueLock(
+          this.queueDir,
+          () => {
+            const requeueState = readQueueState(this.queueFile, requeueAt);
+            const t = requeueState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
+            if (t) {
+              t.status = 'queued';
+              delete t.ownerPid;
+              delete t.spawningAt;
+              delete t.claimToken;
+              if (Array.isArray(outcome.reasons) && outcome.reasons.length > 0) t.reasons = outcome.reasons.map(String);
+              t.updatedAt = requeueAt;
+              writeQueueStateAtomic(this.queueFile, requeueState, requeueAt);
+            }
+          },
+          { nowFn: this.nowFn },
+        );
         blocked = true;
         blockReasons = Array.isArray(outcome.reasons) ? outcome.reasons.map(String) : ['requeued by executor'];
         break;
       }
 
       const doneAt = this.nowFn();
-      const doneState = readQueueState(this.queueFile, doneAt);
-      const t = doneState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
-      if (t) {
-        t.status = 'spawned';
-        t.spawnedAt = doneAt;
-        t.updatedAt = doneAt;
-        delete t.ownerPid;
-        delete t.spawningAt;
-        t.result = outcome && typeof outcome === 'object' ? outcome : { ok: true };
-        if (this.rampUpReserveMs > 0) {
-          doneState.recentSpawns = doneState.recentSpawns || [];
-          doneState.recentSpawns.push({
-            ticketId: t.ticketId,
-            estimatedMb: t.estimatedMb ?? DEFAULT_WORKER_ESTIMATES_MB[t.kind] ?? 600,
-            spawnedAt: doneAt,
-            expiresAt: doneAt + this.rampUpReserveMs,
-          });
-        }
-        compactHistory(doneState);
-        writeQueueStateAtomic(this.queueFile, doneState, doneAt);
+      let spawnedTicket = null;
+      withQueueLock(
+        this.queueDir,
+        () => {
+          const doneState = readQueueState(this.queueFile, doneAt);
+          const t = doneState.tickets.find((x) => x && x.ticketId === claimTicket.ticketId);
+          if (t) {
+            t.status = 'spawned';
+            t.spawnedAt = doneAt;
+            t.updatedAt = doneAt;
+            delete t.ownerPid;
+            delete t.spawningAt;
+            delete t.claimToken;
+            t.result = outcome && typeof outcome === 'object' ? outcome : { ok: true };
+            if (this.rampUpReserveMs > 0) {
+              doneState.recentSpawns = doneState.recentSpawns || [];
+              doneState.recentSpawns.push({
+                ticketId: t.ticketId,
+                estimatedMb: t.estimatedMb ?? DEFAULT_WORKER_ESTIMATES_MB[t.kind] ?? 600,
+                spawnedAt: doneAt,
+                expiresAt: doneAt + this.rampUpReserveMs,
+              });
+            }
+            compactHistory(doneState);
+            writeQueueStateAtomic(this.queueFile, doneState, doneAt);
+            spawnedTicket = { ...t };
+          }
+        },
+        { nowFn: this.nowFn },
+      );
+      if (spawnedTicket) {
+        const t = spawnedTicket;
         spawned.push({ ticketId: t.ticketId, source: t.source, kind: t.kind, result: t.result });
         this._emitEvent(
           {
@@ -1006,6 +1196,7 @@ class SpawnQueue {
   stop() {
     this.stopped = true;
     this._clearTimer();
+    this.stopWatching();
   }
 
   async dispose() {

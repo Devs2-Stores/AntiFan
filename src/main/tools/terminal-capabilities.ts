@@ -1,3 +1,4 @@
+import * as cp from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -25,6 +26,7 @@ import {
   installedHooksStale,
   installedRunStateHookSha256,
   isUnderLeaderScratchRoot,
+  leaderAgyRunSnapshot,
   leaderHookStatus,
   leaderPushApprovalsDir,
   leaderRunSnapshot,
@@ -40,7 +42,8 @@ import { LINE_MAX_CHARS, MESSAGE_CONTROL_CHARS, MESSAGE_PASSTHROUGH_SIGIL, Worke
 import { APPROVAL_SELF_CODE } from '../../omp-hooks/theme-push-approval';
 import { THEME_PUSH_CODES } from '../../omp-hooks/theme-push-policy';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
-import { snapshotProcessPidsCached, type ProcessPidPair } from '../process/process-tree-snapshot';
+import { isPidAlive } from '../bridge/bridge-health';
+import { hasLiveDescendantImage, snapshotProcessPidsCached, type ProcessPidPair } from '../process/process-tree-snapshot';
 import {
   HARD_RESERVE_FLOOR_MB,
   KNOWN_WORKER_KINDS,
@@ -303,6 +306,7 @@ function takeLeaderBurstSlot(pacing: LeaderMintPacing): number {
 /** Result returned by `terminal.create` when a spawn is queued instead of refused. */
 export interface TerminalCreateQueuedResult {
   queued: true;
+  deduplicated?: boolean;
   ticketId: string;
   position: number;
   reasons: string[];
@@ -1422,6 +1426,75 @@ export interface TerminalCapabilityDeps {
   probePressure?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
   /** Durable FIFO spawn queue override (default: lazy process-wide `getSharedSpawnQueue()`). */
   spawnQueue?: ISpawnQueue;
+  /** Optional executor override for queued `leader-dispatch` tickets (default: invoke `scripts/leader/leader-job.mjs dispatch`). */
+  executeQueuedLeaderDispatch?: (ticket: SpawnTicket) => Promise<Record<string, unknown>>;
+}
+
+function resolveLeaderJobScript(): string | null {
+  let dir = __dirname;
+  for (let i = 0; i < 8; i++) {
+    const candidate = path.join(dir, 'scripts', 'leader', 'leader-job.mjs');
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function buildLeaderDispatchCliArgs(payload: Record<string, unknown>): string[] {
+  const args: string[] = [];
+  const add = (flag: string, value: unknown): void => {
+    if (value === undefined || value === null || value === false || value === '') return;
+    if (value === true) {
+      args.push(`--${flag}`);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null && String(item).length > 0) {
+          args.push(`--${flag}`, String(item));
+        }
+      }
+      return;
+    }
+    args.push(`--${flag}`, String(value));
+  };
+  add('job', payload.jobDir);
+  add('worker', payload.worker);
+  add('prompt', payload.promptPath);
+  add('kind', payload.kind);
+  add('cli', payload.explicitCli);
+  add('mode', payload.explicitMode);
+  add('cwd', payload.cwd);
+  add('tier', payload.tier);
+  add('model', payload.model);
+  add('effort', payload.effort);
+  add('brief', payload.brief);
+  add('reason', payload.reason);
+  add('resume', payload.resume === true);
+  add('allow-busy', payload.allowBusy === true);
+  add('allow-busy-host', payload.allowBusyHost === true);
+  add('allow-low-memory', payload.allowLowMemory === true);
+  add('allow-low-disk', payload.allowLowDisk === true);
+  add('allow-no-owner', payload.allowNoOwner === true);
+  add('allow-agent-pane', payload.allowAgentPane === true);
+  add('no-send', payload.noSend === true);
+  add('allow-extra-round', payload.allowExtraRound === true);
+  add('ignore-deps', payload.ignoreDeps === true);
+  add('skip-token-probe', payload.skipTokenProbe === true);
+  add('relogin', payload.relogin === true);
+  add('owner-quote', payload.ownerQuote);
+  add('admin-theme-write', payload.adminThemeWrite === true);
+  add('admin-preflight', payload.adminPreflight);
+  add('preflight-max-age-min', payload.preflightMaxAgeMin);
+  add('allow-ide-suffix-model', payload.allowIdeSuffixModel === true);
+  add('files', payload.files);
+  add('no-snapshot', payload.noSnapshot === true);
+  add('snapshot-max-mb', payload.snapshotMaxMb);
+  add('cap', payload.caps);
+  add('forbid', payload.forbid);
+  return args;
 }
 
 /**
@@ -1471,6 +1544,40 @@ export function registerTerminalCapabilities(
       now: deps.now ?? Date.now,
     });
   };
+  const normalizeFolderKey = (dir: string | undefined): string => {
+    if (!dir) return '';
+    const resolved = path.resolve(dir).replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const normalizeNameKey = (name: string | undefined): string =>
+    typeof name === 'string' ? name.trim().toLowerCase() : '';
+  const findPendingNamedLeaderTicket = (q: ISpawnQueue, leaderId: string, name: string, cwd: string): SpawnTicket | undefined => {
+    const nameKey = normalizeNameKey(name);
+    if (!nameKey) return undefined;
+    const cwdKey = normalizeFolderKey(cwd);
+    const snap = q.list();
+    return [...snap.spawning, ...snap.pending].find(
+      (t) =>
+        t.source === 'terminal.create' &&
+        t.leaderId === leaderId &&
+        t.payload?.mode === 'leader-worker' &&
+        normalizeNameKey(typeof t.payload?.name === 'string' ? t.payload.name : '') === nameKey &&
+        normalizeFolderKey(typeof t.payload?.cwd === 'string' ? t.payload.cwd : '') === cwdKey
+    );
+  };
+  const formatDeduplicatedTicket = (existing: SpawnTicket): TerminalCreateQueuedResult => ({
+    queued: true,
+    deduplicated: true,
+    ticketId: existing.ticketId,
+    position: existing.position ?? 1,
+    reasons: existing.reasons,
+    expiresAt: existing.expiresAt,
+    createdAt: existing.createdAt,
+    workerKind: existing.kind,
+    ...(existing.estimatedMb !== undefined ? { estimatedMb: existing.estimatedMb } : {}),
+    probe: existing.lastProbe ?? null,
+    message: `Spawn already queued for "${existing.label ?? existing.ticketId}" (ticket ${existing.ticketId}, status ${existing.status}): reuse this ticket instead of minting a duplicate pane; inspect via terminal.list or cancel with terminal.close { sessionId: "${existing.ticketId}" }.`,
+  });
   let boundQueue: ISpawnQueue | null = null;
   const executeQueuedTerminalCreate = async (ticket: SpawnTicket): Promise<Record<string, unknown>> => {
     const payload = ticket.payload ?? {};
@@ -1481,6 +1588,30 @@ export function registerTerminalCapabilities(
       const homeId = String(payload.homeId ?? ticket.leaderId ?? '');
       const cwd = String(payload.cwd ?? '');
       const name = typeof payload.name === 'string' ? payload.name : '';
+      const nameKey = normalizeNameKey(name);
+      if (nameKey) {
+        const cwdKey = normalizeFolderKey(cwd);
+        const registry = LeaderRegistry.getInstance();
+        const existingRow = terminal.listSessions(true).find((row) => {
+          if (!row?.id || row.state === 'exited' || row.state === 'closed') return false;
+          const worker = registry.workerOf(row.id);
+          if (!worker || worker.leaderId !== homeId) return false;
+          const assignedAt = typeof worker.assignedAt === 'number' ? worker.assignedAt : 0;
+          if (assignedAt < ticket.createdAt) return false;
+          const rowName = normalizeNameKey(typeof row.name === 'string' ? row.name : worker.title);
+          return rowName === nameKey && normalizeFolderKey(row.cwd) === cwdKey;
+        });
+        if (existingRow) {
+          return {
+            sessionId: existingRow.id,
+            cwd: existingRow.cwd ?? cwd,
+            workerOf: homeId,
+            deduplicated: true,
+            ...(existingRow.ownerKey ? { ownerKey: existingRow.ownerKey } : {}),
+            ...(existingRow.capsuleId ? { capsuleId: existingRow.capsuleId } : {}),
+          };
+        }
+      }
       return await executeLeaderWorkerPlacement(terminal, homeId, cwd, name, leaderMintPacing);
     }
     if (mode === 'agent-split') {
@@ -1538,10 +1669,62 @@ export function registerTerminalCapabilities(
     }
     return { sessionId: id };
   };
+  const executeQueuedLeaderDispatch = async (ticket: SpawnTicket): Promise<Record<string, unknown>> => {
+    if (deps.executeQueuedLeaderDispatch) {
+      return await deps.executeQueuedLeaderDispatch(ticket);
+    }
+    const payload = ticket.payload ?? {};
+    if (ticket.kind === 'headless' || payload.headless) {
+      throw new Error('headless workers were removed; dispatch without --headless');
+    }
+    const scriptPath = resolveLeaderJobScript();
+    if (!scriptPath) {
+      throw new Error('scripts/leader/leader-job.mjs not found for queued leader-dispatch execution');
+    }
+    const args = ['dispatch', ...buildLeaderDispatchCliArgs(payload)];
+    const queueDataRoot = boundQueue ? path.resolve(boundQueue.queueDir, '..', '..') : undefined;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      LEADER_SKIP_LOAD_GATE_FOR_TICKET: ticket.ticketId,
+      ...(queueDataRoot ? { ANTIFAN_DATA_ROOT: queueDataRoot } : {}),
+      ...(ticket.leaderId ? { ANTIFAN_TERMINAL_SESSION_ID: ticket.leaderId } : {}),
+    };
+    return await new Promise<Record<string, unknown>>((resolve, reject) => {
+      cp.execFile(
+        process.execPath,
+        [scriptPath, ...args],
+        { env: childEnv, windowsHide: true, timeout: 45_000, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const lines = String(stdout ?? '')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.startsWith('{'));
+          let parsed: Record<string, unknown> | null = null;
+          for (let i = lines.length - 1; i >= 0; i--) {
+            try {
+              parsed = JSON.parse(lines[i]!) as Record<string, unknown>;
+              break;
+            } catch {}
+          }
+          if (err) {
+            const detail =
+              (typeof parsed?.error === 'string' && parsed.error) ||
+              String(stderr ?? '').trim().slice(0, 300) ||
+              err.message;
+            reject(new Error(`queued leader-dispatch failed: ${detail}`));
+            return;
+          }
+          resolve(parsed ?? { ok: true, job: ticket.jobName ?? null, jobDir: ticket.jobDir ?? null });
+        },
+      );
+    });
+  };
   const resolveSpawnQueue = (): ISpawnQueue => {
     if (boundQueue) return boundQueue;
     const q = deps.spawnQueue ?? getSharedSpawnQueue({ probe: runPressureProbe, now: deps.now });
     q.registerExecutor('terminal.create', executeQueuedTerminalCreate);
+    q.registerExecutor('leader-dispatch', executeQueuedLeaderDispatch);
     boundQueue = q;
     return q;
   };
@@ -2027,13 +2210,17 @@ export function registerTerminalCapabilities(
         includeBuffer: { type: 'boolean', description: 'false drops the raw output tail (`buffer`) from every row; default true' },
       },
     },
-    execute: (
+    execute: async (
       params: { paged?: boolean; includeBuffer?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      const sessions = terminal.listSessions(params.paged ?? true);
-      const scope = resolveTerminalCallerScope(ownership, context);
+      const paged = params.paged ?? true;
       const dropBuffer = params.includeBuffer === false;
+      const maybeLive = terminal as unknown as { listSessionsLive?: (paged?: boolean) => Promise<ReturnType<TerminalManager['listSessions']>> };
+      const sessions = !dropBuffer && typeof maybeLive.listSessionsLive === 'function'
+        ? await maybeLive.listSessionsLive(paged)
+        : terminal.listSessions(paged);
+      const scope = resolveTerminalCallerScope(ownership, context);
       const withOwned = (session: unknown, owned: boolean): unknown => {
         if (session === null || typeof session !== 'object') return session;
         const row: Record<string, unknown> = { ...(session as Record<string, unknown>), owned };
@@ -2100,12 +2287,31 @@ export function registerTerminalCapabilities(
         const staleHooks = (deps.installedHooksStale ?? installedHooksStale)();
         const rows = reachable.map((session): Record<string, unknown> & { id: string } => {
           const worker = registry.workerOf(session.id);
-          const run = leaderRunSnapshot(session.id);
+          const ompRun = leaderRunSnapshot(session.id);
+          const shellPid = typeof session.shellPid === 'number' ? session.shellPid : undefined;
+          const agyRun = leaderAgyRunSnapshot(session.id, {
+            isAgyAlive: (pid) =>
+              (pid > 0 && isPidAlive(pid)) ||
+              (shellPid !== undefined && shellPid > 0 && hasLiveDescendantImage(shellPid, 'agy.exe')),
+          });
+          const pickRun = (): { run?: TerminalRunSnapshot; isOmp: boolean } => {
+            if (!ompRun && !agyRun) return { isOmp: false };
+            if (ompRun && !agyRun) return { run: ompRun, isOmp: true };
+            if (!ompRun && agyRun) return { run: agyRun, isOmp: false };
+            const ompLive = ompRun!.state !== 'ended' && !ompRun!.stale;
+            const agyLive = agyRun!.state !== 'ended' && !agyRun!.stale;
+            if (agyLive && !ompLive) return { run: agyRun, isOmp: false };
+            if (ompLive && !agyLive) return { run: ompRun, isOmp: true };
+            return (agyRun!.lastEventAt ?? 0) > (ompRun!.lastEventAt ?? 0)
+              ? { run: agyRun, isOmp: false }
+              : { run: ompRun, isOmp: true };
+          };
+          const picked = pickRun();
           return {
             ...(withOwned(session, true) as Record<string, unknown>),
             id: session.id,
             ...(worker?.leaderId === scope.homeId ? { workerOf: worker.leaderId } : {}),
-            ...(run ? { run, ...leaderHookStatus(session.id, installedHook) } : {}),
+            ...(picked.run ? { run: picked.run, ...(picked.isOmp ? leaderHookStatus(session.id, installedHook) : {}) } : {}),
           };
         });
         const activeId = terminal.getActiveSessionId();
@@ -2326,6 +2532,7 @@ export function registerTerminalCapabilities(
           );
         }
         const workerKind: SpawnWorkerKind = params.workerKind ?? 'agy';
+        const existingPending = name ? findPendingNamedLeaderTicket(resolveSpawnQueue(), scope.homeId, name, cwd) : undefined;
         const burst = checkLeaderBurstWindow(leaderMintPacing);
         const probe = await runPressureProbe({ workerKind, inFlightReservedMb: inFlightMb() });
         const reasons: string[] = [];
@@ -2333,6 +2540,9 @@ export function registerTerminalCapabilities(
         if (!probe.ok) reasons.push(...probe.reasons);
         if (reasons.length > 0) {
           if (params.queue !== false) {
+            if (existingPending) {
+              return formatDeduplicatedTicket(existingPending);
+            }
             return enqueueTicket({
               kind: workerKind,
               leaderId: scope.homeId,
@@ -2361,6 +2571,12 @@ export function registerTerminalCapabilities(
               queueOption: { queue: true },
             }
           );
+        }
+        if (existingPending) {
+          if (existingPending.status === 'spawning') {
+            return formatDeduplicatedTicket(existingPending);
+          }
+          resolveSpawnQueue().cancel(existingPending.ticketId, 'superseded by immediate terminal.create with same name');
         }
         const placed = await executeLeaderWorkerPlacement(terminal, scope.homeId, cwd, name, leaderMintPacing);
         if (boundQueue) {

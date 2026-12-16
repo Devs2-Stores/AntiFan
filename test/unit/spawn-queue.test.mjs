@@ -354,4 +354,229 @@ describe("SpawnQueue", () => {
       await q.dispose();
     }
   });
+
+  test("external CLI enqueue wakes watching SpawnQueue, re-probes while blocked (lastProbeAt advances), and auto-drains on recovery", async () => {
+    const dataRoot = makeRoot("external-watch");
+    let cpuPct = 97.5;
+    let probeCalls = 0;
+    const spawned = [];
+    const daemonQueue = new SpawnQueue({
+      dataRoot,
+      pollMs: 40,
+      probe: async (opts) => {
+        probeCalls += 1;
+        return {
+          ok: cpuPct <= 90,
+          freeMb: 3600,
+          reserveMb: 2048,
+          commitFreeMb: 8000,
+          cpuPct,
+          lagMs: 5,
+          liveWorkers: 1,
+          estimatedMb: opts.estimatedMb ?? 600,
+          requiredFreeMb: 2648,
+          sampledAt: Date.now(),
+          reasons: cpuPct > 90 ? [`CPU ${cpuPct.toFixed(1)}% > 90% ceiling`] : [],
+        };
+      },
+    });
+    daemonQueue.registerExecutor("leader-dispatch", async (ticket) => {
+      spawned.push(ticket.ticketId);
+      return { ok: true, worker: ticket.payload?.worker };
+    });
+    assert.equal(typeof daemonQueue.startWatching, "function", "SpawnQueue must expose startWatching()");
+    daemonQueue.startWatching();
+    assert.equal(daemonQueue.hasActiveTimer, false, "idle watching queue must keep zero poll timers");
+
+    try {
+      // Simulate external short-lived CLI (`leader-job.mjs dispatch`) writing a ticket to disk and exiting.
+      const cliQueue = new SpawnQueue({ dataRoot, pollMs: 60_000 });
+      const enq = cliQueue.enqueue({
+        source: "leader-dispatch",
+        kind: "agy",
+        leaderId: "terminal-2047",
+        reasons: ["CPU 97.5% > 90% ceiling"],
+        probe: { ok: false, freeMb: 3600, reserveMb: 2048, cpuPct: 97.5, sampledAt: Date.now() },
+        payload: { jobDir: "E:/Work/scratch/leader/test", worker: "terminal-2334" },
+      });
+      cliQueue.stop();
+      const initialLastProbeAt = daemonQueue.get(enq.ticketId).lastProbeAt;
+
+      // Wait for external-write watcher + at least one blocked re-probe tick.
+      const deadlineBlocked = Date.now() + 2500;
+      while (Date.now() < deadlineBlocked && probeCalls < 2) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(probeCalls >= 1, `expected watcher to arm timer and re-probe while blocked, got probeCalls=${probeCalls}`);
+      const blockedTicket = daemonQueue.get(enq.ticketId);
+      assert.equal(blockedTicket.status, "queued");
+      assert.ok(
+        blockedTicket.lastProbeAt > initialLastProbeAt,
+        `lastProbeAt must advance on blocked re-probe (${blockedTicket.lastProbeAt} <= ${initialLastProbeAt})`,
+      );
+
+      // Host CPU drops below 90% ceiling -> ticket drains automatically without manual kick.
+      cpuPct = 55.0;
+      const deadlineSpawn = Date.now() + 2500;
+      while (Date.now() < deadlineSpawn && spawned.length === 0) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.deepEqual(spawned, [enq.ticketId]);
+      assert.equal(daemonQueue.get(enq.ticketId).status, "spawned");
+      assert.equal(daemonQueue.hasActiveTimer, false, "poll timer must disarm once queue drains empty");
+    } finally {
+      await daemonQueue.dispose();
+    }
+  });
+
+  test("R3-1: atomic O_EXCL claim lock prevents duplicate execution when two SpawnQueue drainers race on the same ticket", async () => {
+    const dataRoot = makeRoot("race-claim");
+    const okProbe = async (opts) => ({
+      ok: true,
+      freeMb: 5000,
+      reserveMb: 2048,
+      commitFreeMb: 9000,
+      cpuPct: 20,
+      lagMs: 3,
+      liveWorkers: 0,
+      estimatedMb: opts.estimatedMb ?? 600,
+      requiredFreeMb: 2648,
+      sampledAt: Date.now(),
+      reasons: [],
+    });
+
+    const executions = [];
+    let probeGateResolve;
+    let probeArrivals = 0;
+    const probeGate = new Promise((r) => {
+      probeGateResolve = r;
+    });
+    const synchronizedProbe = async (opts) => {
+      probeArrivals += 1;
+      if (probeArrivals >= 2) probeGateResolve();
+      await probeGate;
+      return okProbe(opts);
+    };
+
+    const qWatcher = new SpawnQueue({ dataRoot, pollMs: 60_000, probe: synchronizedProbe });
+    const qWaitAny = new SpawnQueue({ dataRoot, pollMs: 60_000, probe: synchronizedProbe });
+
+    const enq = qWatcher.enqueue({
+      source: "leader-dispatch",
+      kind: "agy",
+      leaderId: "terminal-2047",
+      reasons: ["initial queue"],
+      payload: { jobDir: "E:/Work/scratch/leader/race", worker: "terminal-2399" },
+    });
+
+    qWatcher.registerExecutor("leader-dispatch", async (ticket) => {
+      executions.push({ drainer: "watcher", ticketId: ticket.ticketId });
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true, by: "watcher" };
+    });
+    qWaitAny.registerExecutor("leader-dispatch", async (ticket) => {
+      executions.push({ drainer: "wait-any", ticketId: ticket.ticketId });
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true, by: "wait-any" };
+    });
+
+    try {
+      const [r1, r2] = await Promise.all([qWatcher.drainOnce(), qWaitAny.drainOnce()]);
+      assert.equal(executions.length, 1, `ticket must execute strictly once across concurrent drainers, got ${JSON.stringify(executions)}`);
+      assert.equal(r1.spawned.length + r2.spawned.length, 1);
+      assert.equal(qWatcher.get(enq.ticketId).status, "spawned");
+    } finally {
+      await qWatcher.dispose();
+      await qWaitAny.dispose();
+    }
+  });
+
+  test("R3-1: stale claim lock from dead PID is recovered automatically without stalling drain", async () => {
+    const dataRoot = makeRoot("stale-lock");
+    const q = new SpawnQueue({
+      dataRoot,
+      pollMs: 60_000,
+      probe: async () => ({
+        ok: true,
+        freeMb: 5000,
+        reserveMb: 2048,
+        commitFreeMb: 9000,
+        cpuPct: 15,
+        lagMs: 2,
+        liveWorkers: 0,
+        estimatedMb: 600,
+        requiredFreeMb: 2648,
+        sampledAt: Date.now(),
+        reasons: [],
+      }),
+    });
+    const enq = q.enqueue({
+      source: "leader-dispatch",
+      kind: "agy",
+      leaderId: "terminal-2047",
+      reasons: ["test"],
+      payload: { jobDir: "E:/Work/scratch/leader/stale", worker: "terminal-2398" },
+    });
+    // Plant a stale lockfile owned by a dead PID.
+    const lockFile = path.join(q.queueDir, "queue.lock");
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, at: Date.now() - 60_000 }), "utf8");
+    const ran = [];
+    q.registerExecutor("leader-dispatch", async (ticket) => {
+      ran.push(ticket.ticketId);
+      return { ok: true };
+    });
+    try {
+      const res = await q.drainOnce();
+      assert.deepEqual(ran, [enq.ticketId]);
+      assert.equal(res.spawned.length, 1);
+      assert.equal(fs.existsSync(lockFile), false, "lockfile must be cleaned up after claim");
+    } finally {
+      await q.dispose();
+    }
+  });
+
+  test("R3-1: two independent child processes racing drainOnce on the same queueDir execute the ticket strictly once", async () => {
+    const { spawn } = await import("node:child_process");
+    const dataRoot = makeRoot("cross-proc-race");
+    const q = new SpawnQueue({ dataRoot, pollMs: 60_000 });
+    const enq = q.enqueue({
+      source: "leader-dispatch",
+      kind: "agy",
+      leaderId: "terminal-2047",
+      reasons: ["cross-proc race"],
+      payload: { jobDir: "E:/Work/scratch/leader/xproc", worker: "terminal-2401" },
+    });
+    q.stop();
+
+    const runLog = path.join(dataRoot, "runs.jsonl");
+    const workerScript = `
+      const fs = require("node:fs");
+      const { SpawnQueue } = require(${JSON.stringify(path.resolve("scripts/lib/spawn-queue.cjs"))});
+      const q = new SpawnQueue({
+        dataRoot: ${JSON.stringify(dataRoot)},
+        pollMs: 60000,
+        probe: async () => ({ ok: true, freeMb: 5000, reserveMb: 2048, commitFreeMb: 9000, cpuPct: 10, lagMs: 2, liveWorkers: 0, estimatedMb: 600, requiredFreeMb: 2648, sampledAt: Date.now(), reasons: [] }),
+      });
+      q.registerExecutor("leader-dispatch", async (ticket) => {
+        fs.appendFileSync(${JSON.stringify(runLog)}, JSON.stringify({ pid: process.pid, ticketId: ticket.ticketId }) + "\\n");
+        await new Promise((r) => setTimeout(r, 80));
+        return { ok: true, pid: process.pid };
+      });
+      q.drainOnce().then(() => { q.stop(); process.exit(0); }).catch((e) => { console.error(e); process.exit(1); });
+    `;
+    const runChild = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["-e", workerScript], { stdio: "pipe", windowsHide: true });
+        let stderr = "";
+        child.stderr.on("data", (d) => { stderr += String(d); });
+        child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`child exit ${code}: ${stderr}`))));
+      });
+
+    await Promise.all([runChild(), runChild(), runChild()]);
+    const lines = fs.readFileSync(runLog, "utf8").trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(lines.length, 1, `expected strictly 1 execution across 3 racing processes, got ${JSON.stringify(lines)}`);
+    assert.equal(lines[0].ticketId, enq.ticketId);
+    const snap = q.get(enq.ticketId);
+    assert.equal(snap.status, "spawned");
+  });
 });
