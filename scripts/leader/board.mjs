@@ -10,6 +10,7 @@ import { headlessJobProgress, isHeadlessRound, judgeHeadlessRound } from "./head
 import { reportHeadOf } from "./report-head.mjs";
 import { formatGateSummary, pendingGatesOf } from "./job-gates.mjs";
 import { scanLeaderJobs } from "./job-ready.mjs";
+import { boardStatus } from "./autonomy-run.mjs";
 
 const HOUR_MS = 3600 * 1000;
 const MAX_LINES = 40;
@@ -240,8 +241,12 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
             : headlessDeadWhy
               ? `worker ${last.worker?.terminal} (headless ${progress.cli ?? "omp"}) FAILED/DIED in round ${last.n} (${headlessDeadWhy}): inspect and dispatch a new round`
               : blockingText(job, last, spawnError)) + overrideSuffix(job);
-    const blocking = pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking;
-    const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || Boolean(spawnError) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
+    // A pilot job has no worker: its row is the case verdict (read-only), kept apart from the administrative state.
+    const pilot = job.autonomy?.mode === "pilot" ? boardStatus(job) : null;
+    const blocking = pilot
+      ? `pilot ${pilot.verdict} (${pilot.reasonCode}), scope internal-only`
+      : pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking;
+    const needsMe = pilot ? pilot.needsMe : ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || Boolean(spawnError) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
     rows.push({
       job: job.job ?? path.basename(dir),
       ...(leader ? {} : { leader: typeof job.leader?.terminal === "string" ? job.leader.terminal : null }),
@@ -258,6 +263,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       ...(pendingGates.length ? { pendingGates } : {}),
       ...(spawnError ? { spawnError } : {}),
       headlessDead: Boolean(headlessDeadWhy),
+      ...(pilot ? { autonomy: { mode: "pilot", verdict: pilot.verdict, reasonCode: pilot.reasonCode, scope: "internal-only" } } : {}),
     });
   }
   rows.sort((a, b) => rankOf(a) - rankOf(b) || b.ageHours - a.ageHours || (a.job < b.job ? -1 : 1));

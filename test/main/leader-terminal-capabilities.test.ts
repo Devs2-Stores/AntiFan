@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import type { TerminalManager } from '../../src/main/browser/terminal-manager';
 import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import {
+  assertQueuedJobDispatchable,
   registerTerminalCapabilities,
   resolveHomeBaseTerminal,
   isLiveSplitOf,
@@ -31,6 +32,7 @@ import {
   makeControlPlaneId,
   type RuntimeLease,
 } from '../../src/shared/control-plane-contracts';
+import type { ISpawnQueue, SpawnTicket } from '../../src/main/spawn/spawn-queue';
 
 /**
  * Leader scope of the terminal capability surface, against the production reach predicates and a
@@ -1762,5 +1764,106 @@ describe('Leader scope of the terminal capabilities', () => {
         assert.deepStrictEqual(calls.writes, [], 'no blocked self-wake path may write to the PTY');
       });
     });
+  });
+});
+
+describe('Queued spawns of autonomy pilot jobs', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-queued-jobs-'));
+  after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const jobFolder = (job?: unknown, pilot = false): string => {
+    const dir = fs.mkdtempSync(path.join(root, 'job-'));
+    if (job !== undefined) fs.writeFileSync(path.join(dir, 'job.json'), typeof job === 'string' ? job : JSON.stringify(job), 'utf8');
+    if (pilot) fs.writeFileSync(path.join(dir, '.pilot'), '', 'utf8');
+    return dir;
+  };
+  const refuses = (ticket: Pick<SpawnTicket, 'jobDir' | 'payload'>, message: string): void => {
+    assert.throws(() => assertQueuedJobDispatchable(ticket), { message });
+  };
+
+  it('refuses a pilot job, an unknown autonomy mode, an unreadable job and two job paths, as the queue does', () => {
+    const plain = jobFolder({ job: 'plain', state: 'open' });
+    assert.doesNotThrow(() => assertQueuedJobDispatchable({ jobDir: plain, payload: { jobDir: path.join(plain, '.') } }));
+    assert.doesNotThrow(() => assertQueuedJobDispatchable({ payload: { jobDir: jobFolder({ job: 'watched', autonomy: { mode: 'observe' } }) } }));
+    assert.doesNotThrow(() => assertQueuedJobDispatchable({ payload: { jobDir: jobFolder() } }), 'an event-only folder has no job.json');
+    assert.doesNotThrow(() => assertQueuedJobDispatchable({ jobDir: null, payload: {} }));
+    refuses({ payload: { jobDir: jobFolder({ job: 'pilot' }, true) } }, 'Cannot queue a pilot job');
+    refuses({ jobDir: jobFolder(undefined, true), payload: {} }, 'Cannot queue a pilot job');
+    refuses({ payload: { jobDir: jobFolder({ job: 'pilot', autonomy: { mode: 'pilot' } }) } }, 'Cannot queue a pilot job or an unrecognized autonomy mode');
+    refuses({ payload: { jobDir: jobFolder({ job: 'odd', autonomy: null }) } }, 'Cannot queue a pilot job or an unrecognized autonomy mode');
+    refuses({ payload: { jobDir: jobFolder('{"job":') } }, 'Unreadable job in spawn queue');
+    refuses({ payload: { jobDir: jobFolder('[]') } }, 'Unreadable job in spawn queue');
+    refuses({ payload: { jobDir: 42 } }, 'Unreadable job in spawn queue');
+    refuses({ jobDir: plain, payload: { jobDir: jobFolder({ job: 'other' }) } }, 'Conflicting spawn queue job paths');
+  });
+
+  it('fails a queued dispatch or worker create of a pilot job before any dispatch or pane', async () => {
+    type Executor = (ticket: SpawnTicket) => Promise<Record<string, unknown>>;
+    const executors = new Map<string, Executor>();
+    const queue = {
+      registerExecutor: (source: string, fn: Executor) => {
+        executors.set(source, fn);
+        return () => executors.delete(source);
+      },
+    } as unknown as ISpawnQueue;
+    const dispatched: string[] = [];
+    const panes: string[] = [];
+    const projectId = makeControlPlaneId('project');
+    const workspaceId = makeControlPlaneId('workspace');
+    const lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId,
+      workspaceId,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      getActiveLease: () => lease,
+    });
+    const manager = {
+      listSessions: () => [],
+      getSession: () => undefined,
+      getActiveSessionId: () => '',
+      createSession: async () => {
+        panes.push('base');
+        return 'terminal-minted';
+      },
+      createSplitSession: async () => {
+        panes.push('split');
+        return 'split-minted';
+      },
+    } as unknown as TerminalManager;
+    registerTerminalCapabilities(catalogue, manager, undefined, {
+      spawnQueue: queue,
+      installedHooksStale: () => [],
+      freeMemoryBytes: () => Number.MAX_SAFE_INTEGER,
+      executeQueuedLeaderDispatch: async (ticket) => {
+        dispatched.push(ticket.ticketId);
+        return { ok: true };
+      },
+    });
+    const ticket = (source: string, jobDir: string): SpawnTicket => ({
+      ticketId: `ticket-${source}`,
+      source,
+      kind: 'agy',
+      status: 'spawning',
+      createdAt: 0,
+      jobDir,
+      payload: { jobDir, mode: 'leader-worker', parentId: 'terminal-lead' },
+    }) as unknown as SpawnTicket;
+
+    const pilot = jobFolder({ job: 'pilot' }, true);
+    for (const source of ['leader-dispatch', 'terminal.create']) {
+      const execute = executors.get(source);
+      assert.ok(execute, `${source} has an executor`);
+      await assert.rejects(execute(ticket(source, pilot)), { message: 'Cannot queue a pilot job' });
+    }
+    assert.deepStrictEqual(dispatched, [], 'no dispatch for a pilot job');
+    assert.deepStrictEqual(panes, [], 'no pane for a pilot job');
+
+    const plain = jobFolder({ job: 'plain', state: 'open' });
+    const execute = executors.get('leader-dispatch');
+    assert.ok(execute);
+    assert.deepStrictEqual(await execute(ticket('leader-dispatch', plain)), { ok: true });
+    assert.deepStrictEqual(dispatched, ['ticket-leader-dispatch']);
   });
 });

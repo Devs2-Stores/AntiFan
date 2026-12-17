@@ -785,6 +785,19 @@ export async function runWakeOnce(opts, deps = {}) {
   const now = typeof deps.now === "function" ? deps.now() : Date.now();
   const jobs = (deps.jobCache ?? jobsCache(opts.jobsRoot)).snapshot(opts.leader);
   const sync = syncFleetToInbox(opts, deps, now, jobs.owned);
+  if (!opts.peek && !opts.dryRun && !opts.inboxOnly && jobs.all.some(({ job }) => job.autonomy?.mode === "pilot" && job.state === "open")) {
+    let events;
+    try {
+      const { recoveryAlerts } = await import("./autonomy-shift.mjs");
+      const { autonomyRoot } = await import("./autonomy-host.mjs");
+      events = recoveryAlerts(autonomyRoot(), opts.leader, jobs.all, now);
+    } catch {
+      // An unavailable check must not read as "no handoff pending".
+      events = [{ kind: "escalation", key: `autonomy-check-${new Date(now).toISOString().slice(0, 10)}`,
+        detail: "Autonomy recovery check unavailable. Run autonomy reconcile for each open pilot request." }];
+    }
+    if (events.length) appendInboxEvents(opts.inboxFile, events, { leader: opts.leader, now, readInbox: deps.readInbox });
+  }
   const diskEvents = (deps.readInbox ?? readInbox)(opts.inboxFile);
   const allEvents = sync.previewEvents.length ? [...diskEvents, ...sync.previewEvents] : diskEvents;
   const cursor = readCursor(opts.cursorFile);

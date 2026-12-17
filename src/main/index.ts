@@ -6409,6 +6409,17 @@ async function createWindow(): Promise<void> {
           })),
         });
       },
+      // Main's own view of each Leader pane, written for the opt-in autonomy ledger only once that ledger
+      // asked for it (`<dataRoot>/leader/autonomy/observe-main`). Evidence for its reader, never a command.
+      paneObservation: {
+        session: (id) => {
+          const session = terminalManager.getSession(id);
+          return session
+            ? { ownerKey: terminalManager.sessionOwnerKey(id), shellPid: session.pty?.pid, state: session.state }
+            : undefined;
+        },
+        workspaces: (projectId) => projectRegistry.listWorkspaces(projectId).map((workspace) => workspace.rootPath),
+      },
     });
   }
   // The bootstrap host got everything that existed when it was built; the control plane

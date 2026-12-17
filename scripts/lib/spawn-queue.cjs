@@ -436,6 +436,30 @@ function readSpawnQueueSnapshot(options = {}) {
   };
 }
 
+// A ticket can outlive the process which queued it. Inspect both references,
+// including on drain, before handing control to any pane-creating executor.
+function assertQueueable(request) {
+  const dirs = new Set();
+  for (const value of [request.jobDir, request.payload?.jobDir]) {
+    if (!value) continue;
+    const dir = path.resolve(value);
+    if (dirs.has(dir)) continue;
+    dirs.add(dir);
+    if (fs.existsSync(path.join(dir, '.pilot'))) throw new Error('Cannot queue a pilot job');
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(path.join(dir, 'job.json'), 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') continue; // event-only folder, not necessarily a Leader job
+      throw new Error('Unreadable job in spawn queue');
+    }
+    if (Object.hasOwn(job, 'autonomy') && job.autonomy?.mode !== 'observe') {
+      throw new Error('Cannot queue a pilot job or an unrecognized autonomy mode');
+    }
+  }
+  if (dirs.size > 1) throw new Error('Conflicting spawn queue job paths');
+}
+
 function persistJobSpawnEvent(ticket, record) {
   if (!ticket || !ticket.jobDir || !record) return;
   const ev = record.event;
@@ -446,6 +470,7 @@ function persistJobSpawnEvent(ticket, record) {
     const raw = fs.readFileSync(jobFile, 'utf8');
     const job = JSON.parse(raw);
     if (!job || typeof job !== 'object' || job.schema !== 'leader-job/1' || job.state === 'closed') return;
+    if (job.autonomy?.mode === 'pilot' || fs.existsSync(path.join(ticket.jobDir, '.pilot'))) return;
     const recordAt = Number(record.at) || Date.now();
     const prevAt = Number.isFinite(job.spawnError?.at) ? Number(job.spawnError.at) : null;
     if (ev === 'spawned' || ev === 'cancelled') {
@@ -763,6 +788,7 @@ class SpawnQueue {
     if (kind === 'headless') {
       throw new Error('headless workers were removed; dispatch without --headless');
     }
+    assertQueueable(request);
     const now = this.nowFn();
     const state = readQueueState(this.queueFile, now);
     const { expiredTickets } = this._expireAndRecover(state, now);
@@ -1101,6 +1127,7 @@ class SpawnQueue {
 
       let outcome;
       try {
+        assertQueueable(claimTicket);
         outcome = await executor(claimTicket, probe);
       } catch (err) {
         const failAt = this.nowFn();

@@ -1451,6 +1451,49 @@ function resolveLeaderMaxLiveWorkers(env: NodeJS.ProcessEnv = process.env): numb
   return DEFAULT_LEADER_MAX_LIVE_WORKERS;
 }
 
+/**
+ * Refuse a queued spawn for an autonomy pilot job before any pane exists. A pilot is dispatched only by a
+ * live, verified Leader through `assess` then `dispatch`, and a ticket can outlive both the process and the
+ * checks that queued it, so each executor re-reads the job itself instead of trusting the ticket. Same rule
+ * and messages as `assertQueueable` in `scripts/lib/spawn-queue.cjs`, which the queue applies at enqueue
+ * and drain: a `.pilot` entry or an `autonomy` field other than `{ mode: 'observe' }` refuses, a folder
+ * without `job.json` is an event-only folder and passes, and the ticket and its payload name one folder.
+ * Stricter where that rule would guess: a job path that is not a string, a marker that cannot be checked
+ * and a job file that is not an object all refuse. A plain throw fails the ticket; it is never requeued.
+ */
+export function assertQueuedJobDispatchable(ticket: Pick<SpawnTicket, 'jobDir' | 'payload'>): void {
+  const dirs = new Set<string>();
+  for (const value of [ticket.jobDir, ticket.payload?.jobDir]) {
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string') throw new Error('Unreadable job in spawn queue');
+    const dir = path.resolve(value);
+    if (dirs.has(dir)) continue;
+    dirs.add(dir);
+    let marked = true;
+    try {
+      fs.lstatSync(path.join(dir, '.pilot'));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Unreadable job in spawn queue');
+      marked = false;
+    }
+    if (marked) throw new Error('Cannot queue a pilot job');
+    let job: unknown;
+    try {
+      job = JSON.parse(fs.readFileSync(path.join(dir, 'job.json'), 'utf8'));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw new Error('Unreadable job in spawn queue');
+    }
+    if (typeof job !== 'object' || job === null || Array.isArray(job)) throw new Error('Unreadable job in spawn queue');
+    if (Object.hasOwn(job, 'autonomy')) {
+      const autonomy: unknown = Reflect.get(job, 'autonomy');
+      const mode = typeof autonomy === 'object' && autonomy !== null ? Reflect.get(autonomy, 'mode') : undefined;
+      if (mode !== 'observe') throw new Error('Cannot queue a pilot job or an unrecognized autonomy mode');
+    }
+  }
+  if (dirs.size > 1) throw new Error('Conflicting spawn queue job paths');
+}
+
 function buildLeaderDispatchCliArgs(payload: Record<string, unknown>): string[] {
   const args: string[] = [];
   const add = (flag: string, value: unknown): void => {
@@ -1782,6 +1825,7 @@ export function registerTerminalCapabilities(
   });
   let boundQueue: ISpawnQueue | null = null;
   const executeQueuedTerminalCreate = async (ticket: SpawnTicket): Promise<Record<string, unknown>> => {
+    assertQueuedJobDispatchable(ticket);
     const payload = ticket.payload ?? {};
     const mode = typeof payload.mode === 'string' ? payload.mode : 'leader-worker';
     if (mode === 'leader-worker') {
@@ -1874,6 +1918,7 @@ export function registerTerminalCapabilities(
     return { sessionId: id };
   };
   const executeQueuedLeaderDispatch = async (ticket: SpawnTicket): Promise<Record<string, unknown>> => {
+    assertQueuedJobDispatchable(ticket);
     if (deps.executeQueuedLeaderDispatch) {
       return await deps.executeQueuedLeaderDispatch(ticket);
     }
