@@ -11,6 +11,7 @@ import { boundJobs, caseVerdict, inventory, jobsRoot } from './autonomy-report.m
 import { appendInboxEvents, defaultDirs, inboxFileOf } from './fleet-watch.mjs';
 import { findReadyJobs } from './job-ready.mjs';
 import { checkLoadAdmission } from './load-gate.mjs';
+import { roundEstimates } from './ops-history.mjs';
 
 // The wake cache reports job directories with forward slashes; the inventory does not.
 const sameDir = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -72,6 +73,7 @@ export function shiftPlan(root, shift, session, loadOk, preferred = null) {
   const stopped = stoppedPolicies(root);
   const now = Date.now();
   const ready = eligibleJobs(entries, tickets, now);
+  const estimates = roundEstimates(entries, now);
   const contexts = shift.caseKeys.map(key => {
     const spec = readCase(root, key);
     const owner = readOwner(root, key);
@@ -86,11 +88,13 @@ export function shiftPlan(root, shift, session, loadOk, preferred = null) {
     const valid = jobs.every(({ dir, job }) => isPilot(dir, job) && job.autonomy.epoch === owner.epoch && matchesLeader(job, owner.actor)
       && job.autonomy.workspaceDigest === digest(session.workspace));
     const selected = preferred?.caseKey === key ? open.find(e => e.job.job === preferred.job) : open.find(e => ready.has(e.job.job));
+    const rounds = steps.filter(s => s.kind === 'work').length;
     return { ...target, actor, owner, kind: 'work', dueAt: spec.dueAt, authority: valid && !stopped.has(spec.policyId),
+      ...(rounds ? estimates.followup : estimates.work),
       isolated: true, activity: jobs.every(e => ['open', 'closed'].includes(e.job.state)) ? 'idle' : 'busy',
-      ready: !!open.length, dependenciesMet: !!selected && ready.has(selected.job.job), loadOk, costVnd: 0,
+      ready: !!open.length && !attempted(target), dependenciesMet: !!selected && ready.has(selected.job.job), loadOk, costVnd: 0,
       gates: jobs.flatMap(e => e.job.gates ?? []), ticket: hasTicket(jobs, tickets), unresolvedEffects: !!unresolved.length,
-      rounds: steps.filter(s => s.kind === 'work').length, reviews: steps.filter(s => s.kind === 'review').length };
+      rounds, reviews: steps.filter(s => s.kind === 'review').length };
   });
   return planSteps(shift, contexts, Date.now());
 }

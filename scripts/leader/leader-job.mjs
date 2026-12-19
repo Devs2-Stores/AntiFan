@@ -37,6 +37,8 @@ import { checkLoadAdmission } from "./load-gate.mjs";
 import { WorktreeError, createJobWorktree, removeJobWorktree, worktreeDirtyEntries } from "./job-worktree.mjs";
 import { attachProof, bindCase, caseVerdict, checkBinding, isPilot, pilotCommand, publishPilot } from "./autonomy-run.mjs";
 import { acknowledgeGuidance, prepareGuidance } from "./autonomy-learning.mjs";
+import { jobRef, readOperations } from "./ops-inbox.mjs";
+import { setVerification } from "./ops-warnings.mjs";
 
 const _leaderRequire = createRequire(import.meta.url);
 const {
@@ -219,7 +221,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "allow-agent-pane", "no-send", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict", "validate", "no-quota", "refresh-quota", "no-files", "relogin", "replace-task", "auto-create-worker", "require-verify"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "allow-agent-pane", "no-send", "force", "force-load", "all", "owner-refs", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict", "validate", "no-quota", "refresh-quota", "no-files", "relogin", "replace-task", "auto-create-worker", "require-verify"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -598,10 +600,25 @@ Commands
        worker). A closed job that still has a live worker is listed too: close those terminals.
        Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds,
        plus deps, depChain and blockingDeps when the job declares --after dependencies.
-  needs-me [--leader T] [--all] [--stale-hours N] [--text]
+  needs-me [--leader T] [--all] [--stale-hours N] [--text] [--owner-refs]
        Read-only board of the Leader's jobs: pending mid-round questions (<job>/questions/) appear at the top of the list,
        followed by who waits for the user, dead workers, stale jobs, plus 'ready' (open jobs whose deps are all done)
        and 'blocked-by-deps' groups. --text prints one screen.
+       --owner-refs adds jobRef to private JSON rows; use with --all for closed jobs within this Leader.
+  owner-inbox [--leader T | --shift ID]
+       Read-only, redacted decisions across Leaders. --leader filters jobs; --shift requires the live participant
+       and uses autonomy next (incl. estimated slack and admitted alternatives). Never approves or dispatches.
+       WARN survives close. After repair, independently verify the same tracked check on a new handover, or install
+       <dataRoot>/leader/autonomy/warning-resolutions/<id>.json and .json.sig signed by the offline owner:
+       {"operation":"resolve-warning","subject":"<id>","payload":{"decision":"resolved","decidedAt":<UTC ms>}}.
+       This retires that inbox item only. It cannot change verification, a gate, or acceptance.
+       Without filters, includes pending offline trials from <dataRoot>/leader/autonomy/kaizen.
+       Run node scripts/leader/kaizen-trial.mjs --help for the isolated comparison command.
+  shared-lessons [--leader CONSUMER] [--kind adhoc|storefront|dashboard|sheet]
+       Read peer measurement patterns before planning. Only aggregated closed, proof-backed cases; no project text,
+       Core claims or permissions. Consumer defaults to this terminal. LEADER_LEARN=off disables sharing.
+  skill-proposals [--leader T]
+       Recurring failures across distinct requests, with proposed skill guidance and a check. Never applies edits.
   ready [--leader TERMINAL]
        List open jobs whose job.json.deps are all done (verified, user-approved or closed), each with the assess command
        that prints its dispatch (cli, tier, model, effort and brief judged from the job's task).
@@ -6181,7 +6198,7 @@ async function cmdVerifySheet(flags) {
   if (job.subject.noSheet) {
     // Nothing exists to compare against: the honest verdict is "not applicable", which
     // is deliberately not a passing status for a job that does require a sheet check.
-    round.verification.sheet = { status: "N/A", changedCells: [], foreign: [], added: [], removed: [], notes: ["no sheet for this issue"], at: Date.now() };
+    setVerification(round, "sheet", { status: "N/A", changedCells: [], foreign: [], added: [], removed: [], notes: ["no sheet for this issue"], at: Date.now() });
     const res = applyVerification(job, round);
     saveJob(dir, job);
     emit({ cmd: "verify-sheet", ok: true, job: job.job, round: round.n, status: "N/A", applicable: false, notes: round.verification.sheet.notes, state: job.state, missing: res.missing });
@@ -6204,7 +6221,7 @@ async function cmdVerifySheet(flags) {
   if (afterText !== null) fs.writeFileSync(path.join(dir, `sheet-after.r${round.n}.csv`), afterText);
   const originalText = prior ? fs.readFileSync(path.join(dir, job.snapshotBefore), "utf8") : undefined;
   const v = verifySheet({ beforeText: before, afterText, cols: job.subject.cols, claimed: claimedCells(rep), readError, originalText });
-  round.verification.sheet = { ...v, at: Date.now(), from: "verify-sheet" };
+  setVerification(round, "sheet", { ...v, at: Date.now(), from: "verify-sheet" });
   const res = applyVerification(job, round);
   saveJob(dir, job);
   for (const n of v.notes) process.stderr.write(`sheet round ${round.n}: ${n}\n`);
@@ -6406,7 +6423,7 @@ function cmdRecord(flags) {
       entry.override = { reason, verifySheetStatus: cur?.from === "verify-sheet" ? cur.status : null, at };
     }
   }
-  round.verification[kind] = entry;
+  setVerification(round, kind, entry);
   if (job.autonomy) autonomyCall(() => attachProof(job, round, kind, path.resolve(proofFile)));
   const res = applyVerification(job, round);
   // Warn-only: what the worker did (transcript) vs what its report claims. Never blocks the record.
@@ -7588,6 +7605,31 @@ function cmdGates(flags) {
   return EXIT.OK;
 }
 
+async function cmdOperations(cmd, flags) {
+  const allowed = new Set(["leader"]);
+  if (cmd === "owner-inbox") allowed.add("shift");
+  if (cmd === "shared-lessons") allowed.add("kind");
+  for (const [key, values] of flags) {
+    if (!allowed.has(key) || values.length !== 1 || !values[0]) throw new CliError(EXIT.USAGE, `Invalid ${cmd} option (see --help)`);
+  }
+  const leader = one(flags, "leader") ?? (cmd === "shared-lessons" ? process.env.ANTIFAN_TERMINAL_SESSION_ID : undefined);
+  const shift = one(flags, "shift");
+  const kind = one(flags, "kind");
+  if ((leader && !/^[\w.-]{1,128}$/.test(leader)) || (cmd === "shared-lessons" && !leader) ||
+      (shift && (leader || !/^[\w.:-]{1,128}$/.test(shift))) || (kind && !VERIFY_KINDS.includes(kind))) {
+    throw new CliError(EXIT.USAGE, `Invalid ${cmd} selector (see --help)`);
+  }
+  let result;
+  try {
+    result = await readOperations(cmd, { leader, kind, shift });
+  } catch {
+    // Never echo untrusted job text, file names or parse errors into an aggregate response.
+    throw new CliError(EXIT.REFUSED, "Cannot verify operations data or shift participant; reconcile locally");
+  }
+  emit({ cmd, ok: true, ...result });
+  return EXIT.OK;
+}
+
 function cmdNeedsMe(flags) {
   const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
   if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
@@ -7602,6 +7644,7 @@ function cmdNeedsMe(flags) {
   const leaderQueueSnap = readSpawnQueueSnapshot({ queueDir: spawnQueueDirOf(flags), leaderId: leader });
   const activeLeaderTickets = [...leaderQueueSnap.pending, ...leaderQueueSnap.spawning];
   const enriched = applyQuestionsToBoard(enrichNeedsMeBoard(board, { ...snapshot, queuedTickets: activeLeaderTickets }), snapshot);
+  if (one(flags, "owner-refs") === true) for (const row of enriched.rows) row.jobRef = jobRef(row.job);
   const queueSummary = readLeaderQueueSummary(flags, includeClosed ? null : leader);
   const queueLines = formatSpawnQueueLines(queueSummary);
   const configDir = one(flags, "config-dir") || defaultDirs().configDir;
@@ -8868,6 +8911,9 @@ const COMMANDS = {
   close: cmdClose,
   "worktree-clean": cmdWorktreeClean,
   "needs-me": cmdNeedsMe,
+  "owner-inbox": flags => cmdOperations("owner-inbox", flags),
+  "shared-lessons": flags => cmdOperations("shared-lessons", flags),
+  "skill-proposals": flags => cmdOperations("skill-proposals", flags),
   ready: cmdReady,
   lessons: cmdLessons,
   restore: cmdRestore,

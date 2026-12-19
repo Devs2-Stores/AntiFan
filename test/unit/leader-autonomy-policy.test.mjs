@@ -96,6 +96,32 @@ test("only the independent branch may proceed even when a blocked resource sorts
   assert.throws(() => planSteps(shift, [context(), context()], now));
 });
 
+test("estimated slack orders alternatives only after authority, gate, admission and resource checks", (t) => {
+  const { start, context } = world(t, [10, 10, 20, 30, 40, 50, 60]);
+  const shift = start();
+  const contexts = [
+    { ...context(0), gates: [{ state: "pending" }] }, context(1),
+    { ...context(2), dueAt: now + hour / 2 },
+    { ...context(3), estimateMs: 2 * hour, samples: 7 },
+    { ...context(4), authority: false, estimateMs: 5 * hour },
+    { ...context(5), ticket: true }, { ...context(6), dependenciesMet: false },
+  ];
+  const rows = planSteps(shift, contexts, now);
+  const find = n => rows.find(row => row.caseKey === hex(n));
+  assert.deepEqual(rows.filter(r => r.action === "run").map(r => r.caseKey), [hex(4), hex(3)]);
+  assert.equal(find(1).action, "ask");
+  assert.deepEqual(find(1).alternatives, [hex(4), hex(3)]);
+  assert.equal(find(2).alternateCaseKey, hex(4));
+  assert.equal(find(4).slackMs, -hour);
+  assert.equal(find(5).action, "hold");
+  assert.equal(find(6).action, "hold");
+  assert.equal(find(7).action, "wait");
+  for (const row of planSteps({ ...shift, heldAt: now }, contexts, now)) {
+    assert.equal(row.action, "hold");
+    assert.ok(!row.alternatives?.length && !row.alternateCaseKey);
+  }
+});
+
 test("hold needs no lock, reports the in-flight writer and stops every next send until a new approval", (t) => {
   const { root, start, context } = world(t, [10, 11]);
   const shift = start();

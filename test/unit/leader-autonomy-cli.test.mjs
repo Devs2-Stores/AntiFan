@@ -125,6 +125,25 @@ function enroll(action = 'inspect') {
   return { ...f, shift, caseKey, jobDir, job, snapshot, assess, dispatch, target, plan, age };
 }
 
+test('shift next and owner inbox use actual work durations before the fixed warning window without overriding a pending gate', () => {
+  const { jobs, run, jobDir, shift, caseKey, t } = enroll();
+  const history = path.join(jobs, 'history');
+  fs.mkdirSync(history);
+  const rounds = [70, 75, 80].map((minutes, i) => ({ n: i + 1, kind: 'work',
+    dispatchedAt: t - 6_000_000, settledAt: t - 6_000_000 + minutes * 60_000 }));
+  fs.writeFileSync(path.join(history, 'job.json'), JSON.stringify({ schema: 'leader-job/1', job: 'history',
+    subject: { kind: 'adhoc' }, state: 'closed', rounds, leader: { terminal: 'peer' } }));
+  run(CLI, 'gate-create', '--job', jobDir, '--title', 'private question');
+  const { decisions, alerts } = run(ac, 'next', '--shift', shift.shiftId);
+  assert.deepEqual(decisions.map(d => [d.action, d.reasonCode, d.warning, d.estimateMs, d.samples]),
+    [['ask', 'GATE_PENDING', 'DUE_SOON', 4_800_000, 3]]);
+  assert.ok(alerts.some(a => a.reasonCode === 'DUE_SOON'));
+  const { items } = run(CLI, 'owner-inbox', '--shift', shift.shiftId);
+  assert.ok(items.some(i => i.caseKey === caseKey && i.type === 'DEADLINE_RISK' && i.estimateMs === 4_800_000));
+  assert.equal(items.filter(i => i.type === 'GATE_PENDING').length, 1);
+  assert.doesNotMatch(JSON.stringify(items), /private question/);
+});
+
 test('signed file action: stale assessment, hold, changed input, replay, measured acceptance and reopen', () => {
   const { workspace, caseKey, job, jobDir, assess, dispatch, snapshot, run, invoke, signed, file, target, shift } = enroll('stage');
   const original = path.join(workspace, 'input.txt');
