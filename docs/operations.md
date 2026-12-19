@@ -167,6 +167,35 @@ timeliness or reopens in either cohort. Eligibility is a recommendation, not a g
 Keep data local; present records due for expiry to the owner within 90 days of the
 decision. Do not delete evidence or roll back writers while effects are unresolved.
 
+### Owner decisions and shared evidence
+
+Use `node scripts/leader/leader-job.mjs owner-inbox` for a redacted queue across
+Leaders. Match `jobRef` privately with `needs-me --leader TERMINAL --all --owner-refs`;
+never paste the private board into another project. `INCOMPLETE_DATA` means reconcile
+locally, not “nothing pending”. A closed job can still owe verification. For a tracked
+WARN, remeasure after a new handover; for a legacy warning without proof, see the
+signed `resolve-warning` format in `leader-job.mjs --help`. Retiring a warning is
+neither product acceptance nor a gate approval.
+
+`owner-inbox --shift ID` is for a verified shift participant. Estimated slack can
+change the order and advance a warning, not relax the minimum warning window.
+Reassess any suggested alternative before dispatch: an old preview is not permission.
+`shared-lessons` is a peer view of measured check patterns, not a transfer of Core
+claims or proof of causality. `skill-proposals` is a review queue, not a skill editor.
+
+### Comparing duration estimates offline
+
+Run `node scripts/leader/kaizen-trial.mjs --help` for the isolated cycle. Give it
+an absolute jobs directory and a separate private state directory. Use
+`<dataRoot>/leader/autonomy/kaizen` for proposals intended for the global inbox;
+use a disposable directory for experiments. Never share state between inventories.
+The [trial](../scripts/leader/kaizen-trial.mjs) compares the current forecast and
+a median on the same later rounds. The metric is absolute prediction error, not
+minutes saved. Review tail error as well as the mean: a more accurate typical
+estimate can still understate a long job. Rejections remain in `kaizen-trials.json`;
+no result changes dispatch, alert thresholds or permissions. Reconcile a stranded
+lock with its writer before another cycle.
+
 ### Offline opportunity scan
 
 Run `node scripts/leader/opportunity-scan.mjs preview` with an absolute
@@ -236,6 +265,17 @@ node scripts/run-electron.cjs scripts/smoke-media-freeze.cjs
 - Single-flight auto-heal re-measures terminal project/workspace before replacing stale anchors. Caller-explicit tab targets never silently retarget; non-read calls interrupted during transport recovery report `EXECUTION_UNCERTAIN` rather than replaying blindly. Attachment reuse re-adopts the host's live `authorityRevision` via `antifan.cli.renewSession`.
 - Diagnostics export redacts secrets, cookies, authorization headers, and raw HTML/response bodies by default (`redactStringValues`).
 - Uninstall preserves user browser profiles unless explicitly selected.
+
+### Isolated performance measurements
+
+After compiling, use `npm run benchmark:terminal-latency` for trusted input and
+warm switches through a rendered xterm row, not physical display latency. Keep
+`ANTIFAN_INSTANCE_RECORD` unset. If a PTY is unavailable, compare both builds
+with `ANTIFAN_BENCH_TRANSPORT=pipe` and label these as stdio, not PTY measurements.
+See the [benchmark](../test/e2e/terminal-latency-bench.cjs) for renderer selection.
+`npm run benchmark:mcp-startup -- --help` describes the loopback comparison.
+Include the first authenticated call alongside startup and idle memory: lazy
+transport loading can move latency to that call rather than eliminate it.
 
 ## Super Core (Local Evidence / Provenance Store)
 
