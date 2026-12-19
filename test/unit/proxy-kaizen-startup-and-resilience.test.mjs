@@ -15,6 +15,18 @@ const ROOT = path.resolve(__dirname, '../..');
 const PROXY = path.join(ROOT, 'scripts', 'antifan-omp-mcp.cjs');
 const AGENT = path.join(ROOT, 'scripts', 'antifan-agent.cjs');
 const SUPER_CORE_DIST = path.join(ROOT, 'packages', 'super-core', 'dist', 'index.js');
+const { buildLaneEnv } = require('../../scripts/lane-env.cjs');
+
+// Don't let a developer's attachment, discovery paths or tool profile reach the child.
+function proxyEnv(root) {
+  return {
+    ...buildLaneEnv(root, process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    NODE_DISABLE_COMPILE_CACHE: '1',
+    SUPER_CORE_DB: ':memory:',
+    ANTIFAN_BRIDGE_HOST: '127.0.0.1',
+    ANTIFAN_DISABLE_CORE_PREWARM: '1',
+  };
+}
 
 function encodeContentLengthFrame(obj) {
   const json = JSON.stringify(obj);
@@ -48,12 +60,12 @@ function createContentLengthParser() {
   };
 }
 
-function runNodeEvalAsync(script, env = {}, timeoutMs = 10_000) {
+function runNodeEvalAsync(script, env, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', script], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
+      env: { ...proxyEnv(env.ANTIFAN_DATA_ROOT), ...env },
     });
     let stdout = '';
     let stderr = '';
@@ -84,10 +96,7 @@ function spawnStdioProxy(extraEnv = {}, extraArgs = []) {
     cwd: ROOT,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
-      ...process.env,
-      ANTIFAN_DATA_ROOT: tempRoot,
-      ANTIFAN_BRIDGE_HOST: '127.0.0.1',
-      ANTIFAN_DISABLE_CORE_PREWARM: '1',
+      ...proxyEnv(tempRoot),
       ANTIFAN_CORE_INLINE: '1',
       ...extraEnv,
     },
@@ -275,8 +284,18 @@ async function createMockBridge(handlers = {}) {
   };
 }
 
-test('lazy-load: requiring proxy, creating server, and listing tools avoids heavy SDK/ws/agent/audits', () => {
+test('lazy-load: initialize, list, local refusal and shutdown stay off the bridge and Core paths', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-proxy-load-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const script = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const read = fs.readFileSync;
+    let annotationReads = 0;
+    fs.readFileSync = function(file, ...args) {
+      if (String(file).endsWith('mcp-annotations.json')) annotationReads++;
+      return read.call(this, file, ...args);
+    };
     const Module = require('node:module');
     const origLoad = Module._load;
     const loaded = [];
@@ -287,10 +306,22 @@ test('lazy-load: requiring proxy, creating server, and listing tools avoids heav
     (async () => {
       const proxy = require(${JSON.stringify(PROXY)});
       const server = proxy.createMcpServer();
+      await server._dispatchRequest('initialize', { protocolVersion: '2025-11-25' }, 1);
+      assert.equal(annotationReads, 0, 'initialize must not read publication metadata');
       const tools = await proxy.listTools();
+      const tabs = tools.tools.find(tool => tool.name === 'anti.browser.tabs.list');
+      assert.equal(tabs.annotations.readOnlyHint, true);
+      assert.deepEqual(await proxy.listTools(), tools);
+      assert.equal(annotationReads, 1, 'repeat lists share the same metadata snapshot');
+      const refusal = await server._dispatchRequest('tools/call', { name: 'anti.browser.navigate', arguments: {} }, 2);
+      assert.equal(refusal.isError, true);
+      assert.match(refusal.content[0].text, /INVALID_ARGUMENT/);
+      proxy.shutdown();
       const forbidden = loaded.filter((req) =>
         req.includes('@modelcontextprotocol/sdk') ||
         req === 'ws' ||
+        /^(?:node:)?(?:https?|tls|crypto|worker_threads|sqlite)$/.test(req) ||
+        req.includes('super-core') ||
         req.includes('antifan-agent.cjs') ||
         req.includes('audits.mjs')
       );
@@ -307,6 +338,7 @@ test('lazy-load: requiring proxy, creating server, and listing tools avoids heav
   `;
   const out = execFileSync(process.execPath, ['-e', script], {
     cwd: ROOT,
+    env: proxyEnv(root),
     encoding: 'utf8',
   });
   const parsed = JSON.parse(out.trim());
@@ -335,9 +367,84 @@ test('lazy-load: requiring proxy, creating server, and listing tools avoids heav
   `;
   const agentOut = execFileSync(process.execPath, ['-e', agentScript], {
     cwd: ROOT,
+    env: proxyEnv(root),
     encoding: 'utf8',
   });
   assert.equal(agentOut.trim(), 'OK');
+});
+
+test('concurrent first calls without tools/list share a pairing retry and report the loaded build', async () => {
+  const exchanges = [];
+  const dispatches = [];
+  const bridge = await createMockBridge({
+    onPairingExchange(body) {
+      exchanges.push(body);
+      if (exchanges.length === 1) return { status: 503, body: { error: 'CHALLENGE_QUEUE_DEPLETED' } };
+    },
+    onWsMessage(msg, _ws, ctx) {
+      if (msg.method !== 'antifan.capability.dispatch') return false;
+      dispatches.push(msg.params);
+      ctx.sendOk({ data: [{ id: msg.params.params.all ? 'all-tabs' : 'local-tabs' }] });
+      return true;
+    },
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-proxy-first-'));
+  try {
+    const { stdout } = await runNodeEvalAsync(`
+      const fs = require('node:fs');
+      const file = ${JSON.stringify(PROXY)};
+      const proxy = require(file);
+      // Emulate an on-disk upgrade between startup and the very first pairing.
+      const read = fs.readFileSync;
+      fs.readFileSync = (path, ...args) => path === file ? Buffer.from('new build') : read(path, ...args);
+      const server = proxy.createMcpServer();
+      Promise.all([
+        server._dispatchRequest('tools/call', { name: 'anti_browser_tabs_list', arguments: { all: true } }, 1),
+        server._dispatchRequest('tools/call', { name: 'anti.browser.tabs.list', arguments: {} }, 2),
+      ]).then((results) => console.log(JSON.stringify(results)))
+        .catch((err) => { console.error(err); process.exitCode = 1; })
+        .finally(() => proxy.shutdown());
+    `, {
+      ANTIFAN_DATA_ROOT: root,
+      ANTIFAN_BRIDGE_PORT: String(bridge.port),
+      ANTIFAN_SESSION_GRANT: 'read',
+    });
+    const results = JSON.parse(stdout);
+    assert.deepEqual(results.map((result) => JSON.parse(result.content[0].text)), [[{ id: 'all-tabs' }], [{ id: 'local-tabs' }]]);
+    assert.deepEqual(exchanges.map(({ code }) => code), ['chal-1', 'chal-2']);
+    const digest = require('node:crypto').hash('sha256', fs.readFileSync(PROXY), 'hex').slice(0, 16);
+    assert.deepEqual(exchanges.map(({ proxyBuild }) => proxyBuild), [digest, digest]);
+    assert.deepEqual(dispatches.map(({ name }) => name), ['anti.browser.tabs.list', 'anti.browser.tabs.list']);
+    assert.equal(new Set(dispatches.map(({ requestId }) => requestId)).size, 2);
+  } finally {
+    await bridge.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cold stdio benchmark stays unpaired through idle and completes a real first dispatch', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-proxy-bench-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const benchmark = path.join(ROOT, 'scripts', 'benchmark-mcp-startup.cjs');
+  const output = execFileSync(process.execPath, [benchmark, '--runs', '1', '--proxy', PROXY], {
+    cwd: root,
+    env: {
+      ...proxyEnv(root), TMPDIR: root, TMP: root, TEMP: root,
+      // A machine-local profile or existing bootstrap must not leak into a run.
+      ANTIFAN_ALLOWED_CAPABILITIES: '[]',
+      ANTIFAN_MCP_BOOTSTRAP: JSON.stringify({ port: 0, secret: 'invalid', attachmentId: 'invalid' }),
+    },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  const { candidate } = JSON.parse(output);
+  const [sample] = candidate.samples;
+  assert.deepEqual(sample.idleModules, []);
+  assert.equal(sample.idleBridgeRequests, 0);
+  assert.equal(sample.dispatches, 1);
+  assert.ok(sample.renewals >= 1);
+  assert.ok(sample.idleRssMiB > 0 && sample.idleHeapMiB > 0);
+  assert.ok(sample.readyMs >= sample.startupMs && sample.startupMs > 0 && sample.firstCallMs > 0);
 });
 
 test('cold stdio JSON-RPC (newline-delimited): initialize, ping, lists, tools/list size, hints, errors', async () => {
@@ -742,10 +849,16 @@ test('heartbeatPendingTimer stays open during in-flight heavy RPC and closes fas
       (async () => {
         await invoke('anti.browser.tabs.list', {});
         if (${JSON.stringify(scenario)} === 'heavy') {
-          const p = invoke('anti.screenshot.full_page', {});
-          await new Promise((r) => setTimeout(r, 25));
-          const sawHeavy = hasHeavyInFlightRpc();
-          await p;
+          // A cold call may still be binding its tab at 25ms. Observe the
+          // pending window until the bridge replies, not a single wall-clock tick.
+          let sawHeavy = false;
+          const observer = setInterval(() => { sawHeavy ||= hasHeavyInFlightRpc(); }, 25);
+          try {
+            await invoke('anti.screenshot.full_page', {});
+          } finally {
+            clearInterval(observer);
+          }
+          if (hasHeavyInFlightRpc()) throw new Error('Completed RPC is still pending');
           await invoke('anti.browser.tabs.list', { all: true });
           console.log(JSON.stringify({ ok: true, sawHeavy }));
         } else {

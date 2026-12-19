@@ -4,28 +4,44 @@ try {
     require('node:module').enableCompileCache?.();
   }
 } catch {}
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
-const http = require('node:http');
-const https = require('node:https');
-const HTTP_KEEP_ALIVE_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 15000 });
-const HTTPS_KEEP_ALIVE_AGENT = new https.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 15000 });
-const WS_OPEN = 1;
-let _WebSocketCtor = null;
-function getWebSocket() {
-  if (!_WebSocketCtor) _WebSocketCtor = require('ws').WebSocket;
-  return _WebSocketCtor;
+
+// Synchronous first use only. Release the initializer (including any captured
+// inputs) after success; a failed load must remain retryable.
+function lazy(load) {
+  let value;
+  return () => {
+    if (load) {
+      value = load();
+      load = null;
+    }
+    return value;
+  };
 }
 
-// Hash of this script file, computed once at module load so the digest always
-// describes the bytes this process executes — never the on-disk upgrade that a
-// stale process would otherwise self-report as current on re-pair.
-const PROXY_BUILD = (() => {
+const getCrypto = lazy(() => require('node:crypto'));
+const getWebSocket = lazy(() => require('ws').WebSocket);
+const WS_OPEN = 1;
+const KEEP_ALIVE_OPTIONS = { keepAlive: true, maxSockets: 8, keepAliveMsecs: 15000 };
+let httpTransport;
+let httpsAgent;
+function getHttpTransport() {
+  if (!httpTransport) {
+    const http = require('node:http');
+    httpTransport = { http, agent: new http.Agent(KEEP_ALIVE_OPTIONS) };
+  }
+  return httpTransport;
+}
+
+// Capture the running bytes before an on-disk upgrade can replace them. Only
+// pairing needs the digest; after that first hash retain just the build id.
+const getProxyBuild = (() => {
   try {
-    return crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex').slice(0, 16);
+    const bytes = fs.readFileSync(__filename);
+    return lazy(() => getCrypto().hash('sha256', bytes, 'hex').slice(0, 16));
   } catch {
-    return undefined;
+    return () => undefined;
   }
 })();
 
@@ -85,7 +101,7 @@ function argumentForms(forms) {
   return forms && Array.isArray(forms.anyOf) ? forms.anyOf : [];
 }
 
-const definitions = [
+const getDefinitions = lazy(() => [
   ['anti.browser.tabs.list', 'List tabs', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
   ['anti.browser.tabs.get', 'Get tab row', { tabId: { type: 'string' }, projectId: { type: 'string' } }, [], [], 'tabId'],
   ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load', 'dom-stable'] }, waitForSelector: { type: 'string' }, timeoutMs: { type: 'number' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, workspacePath: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
@@ -293,7 +309,7 @@ const definitions = [
   ['anti.project.list', 'Find projects by name/path, workspacePath or shopHost', { query: { type: 'string' }, workspacePath: { type: 'string' }, shopHost: { type: 'string' }, includeUnregistered: { type: 'boolean' } }],
   ['connector.list', 'Discover tools granted app-wide', {}],
   ['connector.call', 'Call an app-wide connector tool', { provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' } }, ['provider', 'tool']],
-];
+]);
 
 // Deprecated duplicate aliases hidden from tools/list to trim session prompt size while preserving
 // backward-compatible tools/call and invoke() execution with a single stderr deprecation warning.
@@ -350,13 +366,13 @@ function emitDeprecatedToolAliasWarning(rawName, info) {
 
 // MCP annotations (readOnlyHint / destructiveHint / idempotentHint), generated from the catalogue policy by
 // scripts/check-mcp-budget-dominance.mjs (--update-annotations) and verified there on every compile.
-const MCP_ANNOTATIONS = (() => {
+const getToolAnnotations = lazy(() => {
   try {
     return JSON.parse(fs.readFileSync(require('node:path').join(__dirname, 'mcp-annotations.json'), 'utf8'));
   } catch {
     return {};
   }
-})();
+});
 
 let currentAuthorityRevision = null;
 let dynamicBootstrap = null;
@@ -385,6 +401,7 @@ function recordBoundTab(tabId) {
 // tabId — are dispatched exactly as called.
 function ambientTargetFieldFor(method) {
   const canonical = resolveCanonicalToolName(method);
+  const definitions = getDefinitions();
   const row = definitions.find(([defName]) => defName === canonical) || definitions.find(([defName]) => defName === method);
   const field = row && row[5];
   return typeof field === 'string' && field.length > 0 ? field : undefined;
@@ -517,11 +534,7 @@ function resolveBridgeCandidates() {
 // record never costs a connect timeout. Which instance is discovered is the
 // launcher's rule: a pinned ANTIFAN_DATA_ROOT / ANTIFAN_CONFIG_DIR confines the
 // scan to that instance (harnesses and tests pin a tempdir to fail closed).
-let _agentLauncherMod = null;
-function getAgentLauncher() {
-  if (!_agentLauncherMod) _agentLauncherMod = require('./antifan-agent.cjs');
-  return _agentLauncherMod;
-}
+const getAgentLauncher = lazy(() => require('./antifan-agent.cjs'));
 function discoverLocalCandidates() {
   return getAgentLauncher().resolveBridgeCandidates();
 }
@@ -671,12 +684,13 @@ const ARTIFACT_AUTH_FAILURE = /unauthorized|invalid or expired attachment secret
 async function fetchArtifactBuffer(bootstrap, artifactId) {
   function fetchChunk(auth, offset = 0, limit = 1024 * 1024) {
     return new Promise((resolve, reject) => {
+      const { http, agent } = getHttpTransport();
       const options = {
         hostname: '127.0.0.1',
         port: auth.port,
         path: `/api/artifacts/${encodeURIComponent(artifactId)}?offset=${offset}&limit=${limit}`,
         method: 'GET',
-        agent: HTTP_KEEP_ALIVE_AGENT,
+        agent,
         headers: {
           'x-antifan-attachment-secret': auth.secret,
         },
@@ -1105,7 +1119,7 @@ async function callCoreStore(storeMethod, args) {
 // and the catalogue's own binding (core-capabilities.ts) to call the same
 // method. A name missing here is unreachable; a method missing on the store
 // is a phantom.
-const CORE_DISPATCH = Object.freeze({
+const getCoreDispatch = lazy(() => Object.freeze({
   'core.query': ['query', (p) => [p], false],
   'core.context_pack': ['contextPack', (p) => [p], false],
   'core.recommend': ['recommend', (p) => [p], true],
@@ -1170,13 +1184,13 @@ const CORE_DISPATCH = Object.freeze({
   'core.adjudicate_batch': ['adjudicateBatch', (p) => [p], true],
   'core.upsert_session_summary': ['upsertSessionSummary', (p) => [p], true],
   'core.last_summary': ['lastSummary', (p) => [p], false],
-});
+}));
 async function invokeCore(method, params) {
   // Mutability is declared in CORE_DISPATCH, next to each store binding, so a new
   // dispatch entry cannot silently miss a hand-maintained side list — which is how
   // replay_regression and record_observation ended up returning a soft
   // `{available:false}` for a write the caller believed had landed.
-  const entry = CORE_DISPATCH[method];
+  const entry = getCoreDispatch()[method];
   if (!entry) throw new Error(`unknown core capability: ${method}`);
   const [storeMethod, adapt] = entry;
   const reply = await callCoreStore(storeMethod, adapt(params || {}));
@@ -2170,8 +2184,8 @@ function resolveInvocationIdentity(callerRequestId, params) {
     ? String(callerRequestId).trim()
     : null;
   return {
-    requestId: explicitRequest || (caller ? `req-mcp-${caller}` : `req-${crypto.randomUUID()}`),
-    idempotencyKey: explicitKey || (caller ? `idem-mcp-${caller}` : `idem-${crypto.randomUUID()}`),
+    requestId: explicitRequest || (caller ? `req-mcp-${caller}` : `req-${getCrypto().randomUUID()}`),
+    idempotencyKey: explicitKey || (caller ? `idem-mcp-${caller}` : `idem-${getCrypto().randomUUID()}`),
   };
 }
 
@@ -2579,12 +2593,13 @@ function describePairingFailure(err) {
 function httpJsonPost(host, port, requestPath, payload, timeoutMs = PAIRING_ATTEMPT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const postData = JSON.stringify(payload || {});
+    const { http, agent } = getHttpTransport();
     const req = http.request({
       hostname: host,
       port: port,
       path: requestPath,
       method: 'POST',
-      agent: HTTP_KEEP_ALIVE_AGENT,
+      agent,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(postData),
@@ -2651,9 +2666,7 @@ async function performPairingExchange(host, port, options = {}) {
         err.errorCode = 'PAIRING_CHALLENGE_FAILED';
         throw err;
       }
-      // Self-hash read once at module load (PROXY_BUILD at file top): the bytes
-      // this process actually executes, so a later on-disk upgrade cannot make
-      // a stale proxy report a matching build on re-pair.
+      const proxyBuild = getProxyBuild();
       const grantInfo = resolveSessionGrantInfo();
       const declared = readDeclaredIdentityFromEnv();
       const boot = peekBootstrapNonBlocking();
@@ -2671,7 +2684,7 @@ async function performPairingExchange(host, port, options = {}) {
         requestedGrant: grantInfo.grant,
         grantExplicit: grantInfo.explicit,
         defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
-        proxyBuild: PROXY_BUILD,
+        proxyBuild,
         ...(ownerPid !== undefined ? { ownerPid } : {}),
         tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || hintTabId || undefined,
         terminalSessionId,
@@ -2688,7 +2701,7 @@ async function performPairingExchange(host, port, options = {}) {
       if (exchange?.proxyStale === true) {
         process.stderr.write(
           `[AntiFan Pairing] proxy build mismatch: this process is running an older antifan-omp-mcp.cjs ` +
-          `than the bridge ships (proxy ${PROXY_BUILD}, expected ${exchange.proxyBuild}). ` +
+          `than the bridge ships (proxy ${proxyBuild}, expected ${exchange.proxyBuild}). ` +
           `Relaunch the MCP session to pick up current dispatch behavior.\n`
         );
       }
@@ -2996,7 +3009,7 @@ function composeAutohealCause() {
 // have to be unwound if the probe fails.
 function wsRequest(ws, method, params, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const id = `probe-${crypto.randomUUID()}`;
+    const id = `probe-${getCrypto().randomUUID()}`;
     let settled = false;
     function cleanup() {
       clearTimeout(timer);
@@ -3354,7 +3367,7 @@ function wsRpcRaw(ws, method, params, timeoutMs = 5000) {
       })));
       return;
     }
-    const id = `rpc-${crypto.randomUUID()}`;
+    const id = `rpc-${getCrypto().randomUUID()}`;
     let settled = false;
     function cleanup() {
       clearTimeout(timer);
@@ -3866,9 +3879,7 @@ async function autohealPass(options = {}) {
 }
 
 async function ensureDispatchSocket(bootstrap, healOptions) {
-  if (require.main === module && !backgroundServicesStarted) {
-    startBackgroundServices();
-  }
+  if (backgroundFallbackTimer) startBackgroundServices();
   if (dispatchWs && dispatchWs.readyState === WS_OPEN) {
     return dispatchWs;
   }
@@ -4040,7 +4051,7 @@ function autoBindCandidateOf(err) {
  * carries neither the typed marker nor a catalogue text, so it keeps its own message.
  */
 function annotateCatalogueMiss(err, method, mapped) {
-  if (!err || err.code !== 'CAPABILITY_NOT_FOUND' || !definitions.some(([defName]) => defName === method)) return false;
+  if (!err || err.code !== 'CAPABILITY_NOT_FOUND' || !getDefinitions().some(([defName]) => defName === method)) return false;
   try {
     const diagnostic = JSON.parse(err.message);
     const typedMiss = Boolean(diagnostic.details && diagnostic.details.catalogueMiss === true);
@@ -4059,7 +4070,7 @@ function annotateCatalogueMiss(err, method, mapped) {
 function catalogueSkew(registeredNames) {
   const registered = new Set(registeredNames);
   const missing = [];
-  for (const [name] of definitions) {
+  for (const [name] of getDefinitions()) {
     const mapped = CAPABILITY_MAP[name] || name;
     if (mapped.startsWith('core.') || registered.has(mapped)) continue;
     if (!missing.includes(name)) missing.push(name);
@@ -4395,7 +4406,7 @@ function normalizeFallbackResultValue(next, applied) {
     applied.push({ from: `fallbackResult=${raw}`, to: `fallbackResult=${upper}` });
   }
 }
-const VALUE_NORMALIZERS = (() => {
+const getValueNormalizers = lazy(() => {
   const table = {
     'terminal.write': [normalizeTerminalKeys],
     'anti.agent.file_upload': [normalizeFileUploadArgs],
@@ -4406,16 +4417,17 @@ const VALUE_NORMALIZERS = (() => {
     'anti.telemetry.record_fallback': [normalizeFallbackResultValue],
   };
   table['anti.browser.wait'] = table['browser.wait'];
-  for (const [name, , properties] of definitions) {
+  for (const [name, , properties] of getDefinitions()) {
     if (properties && properties.locator) table[name] = [...(table[name] || []), normalizeLocator];
   }
   return Object.freeze(table);
-})();
+});
 
 function normalizeParameterAliases(method, params) {
   const canonical = resolveCanonicalToolName(method);
   const aliases = PARAMETER_ALIASES[canonical] || PARAMETER_ALIASES[method] || [];
-  const normalizers = VALUE_NORMALIZERS[canonical] || VALUE_NORMALIZERS[method] || [];
+  const table = getValueNormalizers();
+  const normalizers = table[canonical] || table[method] || [];
   const source = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
   if (aliases.length === 0 && normalizers.length === 0) return { params: source, aliasApplied: [] };
   const next = { ...source };
@@ -4553,7 +4565,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
   }
   // Required-field contract is enforced before any dispatch (bridge or local):
   // the advertised schema is a promise published by this surface.
-  const advertisedDef = definitions.find(([defName]) => defName === method) || [];
+  const advertisedDef = getDefinitions().find(([defName]) => defName === method) || [];
   const declaredRequired = advertisedDef[3] || [];
   const missingRequiredEarly = declaredRequired.filter((field) => {
     const value = params[field];
@@ -4731,7 +4743,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
     // append. The raw caller name and the post-CAPABILITY_MAP name are both in
     // scope only here, which is why the emitter is not inside invokeCore.
     const coreAttemptStartedAt = Date.now();
-    const coreEntry = CORE_DISPATCH[mappedEarly];
+    const coreEntry = getCoreDispatch()[mappedEarly];
     const isCoreWrite = Boolean(coreEntry && coreEntry[2]);
     const coreAttemptPromise = isCoreWrite
       ? invokeCoreWriteWithP0Gate(mappedEarly, params, coreAttemptStartedAt)
@@ -4880,7 +4892,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
       injectedAmbientTabId = target || null;
       identity = resolveInvocationIdentity(undefined, {});
     }
-    const id = crypto.randomUUID();
+    const id = getCrypto().randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingDispatchCalls.delete(id);
@@ -5758,7 +5770,7 @@ function relaxLocator(spec) {
   }
   return { ...rest, properties };
 }
-const PUBLISH_RELAXATIONS = (() => {
+const getPublishRelaxations = lazy(() => {
   const waitFields = {
     condition: openEnum('|'),
     type: (spec) => {
@@ -5791,18 +5803,18 @@ const PUBLISH_RELAXATIONS = (() => {
       customBreakpoints: ({ description: _d, ...spec }) => ({ ...spec, items: { type: ['integer', 'object'] }, description: '{width,height,mobile,id,name}|int' }),
     },
   };
-  for (const [name, , properties] of definitions) {
+  for (const [name, , properties] of getDefinitions()) {
     if (properties && properties.locator) table[name] = { ...(table[name] || {}), locator: relaxLocator };
   }
   return Object.freeze(table);
-})();
+});
 // Some MCP hosts (such as Antigravity / Agy CLI) validate tool names against
 // `^[a-zA-Z0-9_-]{1,64}$` and drop every dotted capability name at session start.
 // Build a collision-free reverse lookup so underscored names can be published to
 // those clients and mapped back to their canonical dotted names on tools/call.
-const SAFE_TOOL_NAME_TO_CANONICAL = (() => {
+const getSafeToolNames = lazy(() => {
   const map = new Map();
-  for (const [name] of definitions) {
+  for (const [name] of getDefinitions()) {
     const safe = name.replace(/\./g, '_');
     if (safe !== name && !map.has(safe)) map.set(safe, name);
   }
@@ -5810,7 +5822,7 @@ const SAFE_TOOL_NAME_TO_CANONICAL = (() => {
   if (!map.has('anti_file_upload')) map.set('anti_file_upload', 'anti.agent.file_upload');
   if (!map.has('anti.file_upload')) map.set('anti.file_upload', 'anti.agent.file_upload');
   return map;
-})();
+});
 
 const SAFE_TOOL_NAME_CLIENT_RE = /antigravity|jetski|gemini|codeium|windsurf|\bagy\b/i;
 
@@ -5818,7 +5830,7 @@ function resolveCanonicalToolName(name) {
   if (typeof name !== 'string') return name;
   const deprecated = resolveDeprecatedToolAlias(name);
   if (deprecated) return deprecated.canonical;
-  return SAFE_TOOL_NAME_TO_CANONICAL.get(name) || name;
+  return getSafeToolNames().get(name) || name;
 }
 
 function shouldUseSafeToolNames(targetServer = server) {
@@ -5835,7 +5847,7 @@ function shouldUseSafeToolNames(targetServer = server) {
 
 function publishedTool([name, description, properties, required, forms], useSafeNames = false) {
   const aliases = PARAMETER_ALIASES[name] || [];
-  const relaxations = PUBLISH_RELAXATIONS[name] || {};
+  const relaxations = getPublishRelaxations()[name] || {};
   const published = { ...properties };
   for (const [field, relax] of Object.entries(relaxations)) {
     if (published[field]) published[field] = relax(published[field]);
@@ -5849,7 +5861,7 @@ function publishedTool([name, description, properties, required, forms], useSafe
       const names = aliases.filter(([, to]) => to === field).map(([from]) => from);
       return names.length > 0 ? field + ' (or ' + names.join(', ') + ')' : field;
     }).join(', ') + '.';
-  const annotations = MCP_ANNOTATIONS[name];
+  const annotations = getToolAnnotations()[name];
   const baseDesc = typeof description === 'string' ? description.trim() : '';
   const extraNote = argumentFormsNote(forms) + requiredNote;
   const fullDesc = extraNote && baseDesc && !/[.!?]$/.test(baseDesc)
@@ -5871,7 +5883,7 @@ async function listTools(_request, _extra, targetServer) {
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
   const includeTerminalTools = hasAntiFanTerminalContext();
-  const filteredDefs = definitions.filter(([name]) => {
+  const filteredDefs = getDefinitions().filter(([name]) => {
     if (!includeTerminalTools && isTerminalToolName(name)) return false;
     if (allowedCaps || forbiddenCaps) {
       return isCapabilityPermitted(name, allowedCaps, forbiddenCaps);
@@ -6205,15 +6217,13 @@ function resolveImageArtifactResponse(data, artifactPayload, metadataText) {
   return { content };
 }
 
-let backgroundServicesStarted = false;
 let backgroundFallbackTimer = null;
 function startBackgroundServices() {
-  if (backgroundServicesStarted) return;
-  backgroundServicesStarted = true;
-  if (backgroundFallbackTimer) {
-    clearTimeout(backgroundFallbackTimer);
-    backgroundFallbackTimer = null;
-  }
+  clearTimeout(backgroundFallbackTimer);
+  backgroundFallbackTimer = null;
+  // An earlier autoheal has already armed its own heartbeat and noted the
+  // new bridge's birth. Never tear down that socket to start it a second time.
+  if (dynamicBootstrap) return;
   startHeartbeat(getBootstrap());
   captureBridgeStartedAt();
 }
@@ -6252,17 +6262,16 @@ if (require.main === module) {
   server.oninitialized = () => {
     schedulePrewarmCoreWorker();
   };
+  // A pre-attached session must renew even without a tool call. A bare proxy
+  // owns no lease: the first successful pairing starts its heartbeat instead.
+  if (bootstrap || process.env.ANTIFAN_ATTACHMENT_SECRET) {
+    backgroundFallbackTimer = setTimeout(startBackgroundServices, 40);
+    backgroundFallbackTimer.unref?.();
+  }
   // Registration stays deferred until the first tool call: an MCP client process may outlive
   // many projects, so pairing eagerly at start would attach the session to whichever project
   // happens to be active.
   server.connect(new LiteStdioTransport())
-    .then(() => {
-      backgroundFallbackTimer = setTimeout(() => {
-        backgroundFallbackTimer = null;
-        startBackgroundServices();
-      }, 40);
-      backgroundFallbackTimer.unref?.();
-    })
     .catch((error) => {
       stopHeartbeat();
       // Deliberately NOT journaled: a stdio transport-attach failure can happen
@@ -6279,9 +6288,15 @@ module.exports = {
   imageArtifactMetadata,
   fetchArtifactBuffer,
   fetchArtifactBinary,
-  HTTP_KEEP_ALIVE_AGENT,
-  HTTPS_KEEP_ALIVE_AGENT,
-  definitions,
+  get HTTP_KEEP_ALIVE_AGENT() { return getHttpTransport().agent; },
+  get HTTPS_KEEP_ALIVE_AGENT() {
+    if (!httpsAgent) {
+      const https = require('node:https');
+      httpsAgent = new https.Agent(KEEP_ALIVE_OPTIONS);
+    }
+    return httpsAgent;
+  },
+  get definitions() { return getDefinitions(); },
   CAPABILITY_MAP,
   annotateCatalogueMiss,
   catalogueSkew,
@@ -6289,7 +6304,7 @@ module.exports = {
   createStaleAppReporter,
   autoBindCandidateOf,
   failureText,
-  CORE_DISPATCH,
+  get CORE_DISPATCH() { return getCoreDispatch(); },
   invoke,
   normalizeParameterAliases,
   attachAliasApplied,
@@ -6346,7 +6361,6 @@ module.exports = {
 };
 
 const coreAuditPath = require('node:path');
-const coreAuditOs = require('node:os');
 
 function normalizeCoreAuditDataRoot(rawRoot) {
   const resolved = coreAuditPath.resolve(rawRoot);
@@ -6389,6 +6403,7 @@ function resolveCoreAuditDataRoot(env = process.env) {
       if (fs.existsSync(dir)) return coreAuditPath.resolve(dir);
     } catch {}
   }
+  const coreAuditOs = require('node:os');
   const appData = env?.APPDATA || (process.platform === 'win32' ? coreAuditPath.join(coreAuditOs.homedir(), 'AppData', 'Roaming') : coreAuditOs.homedir());
   return coreAuditPath.join(appData, 'AntiFan', 'data');
 }
@@ -6402,7 +6417,7 @@ function coreWriteCanonicalJson(val) {
 
 function coreWriteParamDigest(params) {
   try {
-    return `sha256:${crypto.createHash('sha256').update(coreWriteCanonicalJson(params ?? {}), 'utf8').digest('hex')}`;
+    return `sha256:${getCrypto().createHash('sha256').update(coreWriteCanonicalJson(params ?? {}), 'utf8').digest('hex')}`;
   } catch {
     return undefined;
   }
@@ -6542,7 +6557,7 @@ function buildCoreWriteAuditEvent({ method, params, grant, boot, declared, outco
   return {
     ts: new Date().toISOString(),
     kind: 'core-write',
-    invocationId: `core-${crypto.randomUUID()}`,
+    invocationId: `core-${getCrypto().randomUUID()}`,
     ...(nonEmptyString(boot?.attachmentId) ? { attachmentId: boot.attachmentId } : {}),
     actor: declared.actor,
     identity: {
@@ -6660,7 +6675,7 @@ function shutdown() {
     ) {
       try {
         dispatchWs.send(JSON.stringify({
-          id: `end-${crypto.randomUUID()}`,
+          id: `end-${getCrypto().randomUUID()}`,
           method: 'antifan.cli.endSession',
           params: {
             runId: boot.runId,
@@ -6683,8 +6698,8 @@ function shutdown() {
   if (server) {
     try { server.close(); } catch {}
   }
-  try { HTTP_KEEP_ALIVE_AGENT.destroy(); } catch {}
-  try { HTTPS_KEEP_ALIVE_AGENT.destroy(); } catch {}
+  try { httpTransport?.agent.destroy(); } catch {}
+  try { httpsAgent?.destroy(); } catch {}
 }
 
 process.stdin.on('close', shutdown);

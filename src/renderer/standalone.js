@@ -5581,45 +5581,37 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
 
 function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroughSeq = 0) {
   const sessionList = Array.isArray(allSessions) ? allSessions : [];
-  const activeSessionIds = new Set(sessionList.map((s) => s.id));
+  // Only mounted panes and the newly selected tab need a projection. In particular a
+  // worker's output push need not allocate three id sets or read every preview tail.
+  const paneSessions = new Map();
+  let activeSession;
   // A sleeping session stays in `sessions` (it is not closed) but must not own a
   // live xterm: its PTY is gone, so a pooled pane would be pure cost — and every
   // later touch would rebuild it, defeating the whole feature. A split session never
   // owns a pooled pane either: the lower pane is its only surface, and a hidden pool
   // pane would fit to the main pane and resize the split PTY to that height.
-  const sleepingSessionIds = new Set(sessionList.filter((s) => s.state === 'sleeping').map((s) => s.id));
-  const splitSessionIds = new Set(sessionList.filter((s) => s.splitOf).map((s) => s.id));
+  for (const s of sessionList) {
+    if (s.id === currentActiveId) activeSession = s;
+    if (s.state !== 'sleeping' && !s.splitOf && (s.id === currentActiveId || rawTerminalPool.has(s.id))) {
+      paneSessions.set(s.id, s);
+    }
+  }
   for (const [id, item] of terminalPool.entries()) {
-    if (!activeSessionIds.has(id) || sleepingSessionIds.has(id) || splitSessionIds.has(id)) {
+    if (!paneSessions.has(id)) {
       releaseTerminalPane(id, item);
     }
   }
-  const activeSession = sessionList.find((s) => s.id === currentActiveId);
 
-  for (const s of sessionList) {
-    if (sleepingSessionIds.has(s.id) || splitSessionIds.has(s.id)) {
-      // Sleeping and split sessions are released above and never rebuilt here.
-      continue;
-    }
+  for (const s of paneSessions.values()) {
+    const item = rawTerminalPool.get(s.id);
+    if (item?.hasAuthoritativeState) continue;
     const sessionSnapshot = s.id === currentActiveId
       ? (typeof snapshot === 'string' ? snapshot : (typeof s.buffer === 'string' ? s.buffer : ''))
       : (typeof s.buffer === 'string' ? s.buffer : '');
     const seq = s.id === currentActiveId ? (snapshotThroughSeq || s.snapshotThroughSeq || 0) : (s.snapshotThroughSeq || 0);
-    // Only the active session materializes an xterm eagerly. Every background session —
-    // including a freshly minted empty worker (terminal.create) — stays lazy until first
-    // activation so background spawns never allocate xterm DOM, fire ResizeObserver refits,
-    // or issue getFullBuffer/resizeTerminalTo/syncTerminalView IPCs while the user types.
-    const exists = rawTerminalPool.has(s.id);
-    const isEager = s.id === currentActiveId;
-    if (!exists && !isEager) {
-      // Lazy background session: defer pane creation and transcript parsing until first activation
-      continue;
-    }
-
-    const item = rawTerminalPool.get(s.id);
     if (!item) {
       getOrCreateTerminalPane(s.id, sessionSnapshot, seq, true);
-    } else if (!item.hasAuthoritativeState) {
+    } else {
       item.hasAuthoritativeState = true;
       atomicHydratePane(item, s.id, sessionSnapshot, seq);
     }
@@ -5635,11 +5627,11 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       setPaneWebgl(item, false);
     } else if (isNowActive) {
       const justBecameActive = !wasActive;
-      item.paneEl.classList.add('active');
+      if (justBecameActive) item.paneEl.classList.add('active');
       item.hiddenSinceMs = null;
       const needsActivationFit = justBecameActive || !item.lastActivatedSeq;
       if (needsActivationFit) item.lastActivatedSeq = ++terminalPaneActivationSeq;
-      setPaneWebgl(item, true);
+      if (justBecameActive || !item.webglAddon) setPaneWebgl(item, true);
       if (needsActivationFit) item.isProgrammaticScroll = true;
       if (item.needsRehydrate) {
         // Hidden panes buffer contiguous output in pendingQueue; replay only the
@@ -5761,10 +5753,8 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
         if (userActivationIntentIsFresh()) focusMainPane();
         else restoreUserFocus();
       }
-    } else {
-      item.paneEl.classList.remove('active');
-      if (item.hiddenSinceMs == null) item.hiddenSinceMs = Date.now();
-      setPaneWebgl(item, false);
+    } else if (item.hiddenSinceMs == null) {
+      item.hiddenSinceMs = Date.now();
     }
   }
   ensureTerminalParkSweep();
@@ -8235,13 +8225,28 @@ function activateTabLocally(targetId) {
     confirmedId: pendingActiveRequest?.confirmedId ?? activeId,
   };
   pendingActiveRequest = request;
+  const previousId = activeId;
   activeId = resolvedId;
   forEachTabWrap((el) => {
     el.classList.toggle('active', el.getAttribute('data-session-id') === activeId);
   });
   syncTerminalPool(sessions, activeId);
-  // The strip shows the active tab's project, so a switch from another project redraws it.
-  if (tabStripActive) renderTabs();
+  if (tabStripActive) {
+    // A switch inside the displayed project only changes the two tab highlights, its
+    // remembered tab and the scroll position. A pending frame can contain a move or
+    // rename, so in that case reconcile the latest projection before accepting clicks.
+    const group = stripGroupsByKey.get(stripShownGroupKey);
+    if (!renderTabsScheduledPending && !stripSelectedGroupKey && !promotionPending
+      && previousId === lastRenderedActiveId
+      && group?.items.some((s) => s.id === previousId && !s.splitOf)
+      && group.items.some((s) => s.id === activeId && !s.splitOf)) {
+      stripLastActiveByGroup.set(group.key, activeId);
+      lastRenderedActiveId = activeId;
+      revealActiveTab();
+    } else {
+      renderTabs();
+    }
+  }
   // A popout is a second surface on the same window, not a shell of its own: selecting a tab here
   // is this window's selection, and main holds the one active session every surface follows. The
   // report is also what keeps a popout's own binding current, so a route that resolves "this
@@ -11532,6 +11537,7 @@ let revealedActiveKey = '';
 let renderTabsCallCount = 0;
 let skippedRedundantTabRenders = 0;
 let hasRenderedTabsAtLeastOnce = false;
+let lastRenderedActiveId = '';
 let lastRenderedSessionFingerprint = '';
 let renderTabsScheduledFrame = 0;
 let renderTabsScheduledPending = false;
@@ -11556,6 +11562,8 @@ function cancelScheduledRenderTabs() {
 }
 
 const SESSION_PROJECTION_VOLATILE_KEYS = new Set([
+  'active', // Main's per-row echo; only the resolved activeId controls selection.
+  'bufferLength',
   'buffer',
   'snapshot',
   'snapshotThroughSeq',
@@ -11573,10 +11581,9 @@ const SESSION_PROJECTION_VOLATILE_KEYS = new Set([
  * session broadcasts from Main can skip redundant DOM reconciliation while any metadata
  * flip (`leader`, `workerOf`, `role`, `state`, `name`, `category`, etc.) always repaints.
  */
-function computeSessionProjectionFingerprint(list, currentActiveId) {
+function computeSessionProjectionFingerprint(list) {
   const arr = Array.isArray(list) ? list : [];
   const parts = [
-    currentActiveId || '',
     terminalTabLayout || '',
     tabSearchQuery || '',
     stripSelectedGroupKey || '',
@@ -11635,7 +11642,6 @@ function renderTabs() {
   cancelScheduledRenderTabs();
   renderTabsCallCount += 1;
   hasRenderedTabsAtLeastOnce = true;
-  lastRenderedSessionFingerprint = computeSessionProjectionFingerprint(sessions, activeId);
   const currentWraps = new Map();
   forEachTabWrap((el) => {
     const sid = el.getAttribute('data-session-id');
@@ -11935,7 +11941,12 @@ function renderTabs() {
   }
   reorderTabChildren(ordered);
   renderTabStrip(stripGroup, currentWraps, isSidebarLayout);
+  lastRenderedActiveId = activeId;
+  lastRenderedSessionFingerprint = computeSessionProjectionFingerprint(sessions);
+  revealActiveTab();
+}
 
+function revealActiveTab() {
   // Directly scroll tabs bar if the newly active tab is clipped (no window-level scrolling).
   // The axis follows the tab-strip layout: the horizontal strip scrolls on X, the
   // sidebar scrolls on Y. Mutating `scrollLeft` while the sidebar is active is a
@@ -12408,8 +12419,8 @@ api?.onTerminalSession((state) => {
     closeKeepGroupKey = '';
   }
   reconcileSplitPanes();
-  const nextProjectionFingerprint = computeSessionProjectionFingerprint(sessions, activeId);
-  if (!hasRenderedTabsAtLeastOnce || renderTabsScheduledPending || nextProjectionFingerprint !== lastRenderedSessionFingerprint) {
+  if (!hasRenderedTabsAtLeastOnce || renderTabsScheduledPending || activeId !== lastRenderedActiveId
+    || computeSessionProjectionFingerprint(sessions) !== lastRenderedSessionFingerprint) {
     scheduleRenderTabs();
   } else {
     skippedRedundantTabRenders += 1;
