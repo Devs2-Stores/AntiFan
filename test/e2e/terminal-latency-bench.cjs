@@ -1,5 +1,5 @@
 /**
- * After compiling: node scripts/run-electron.cjs test/e2e/terminal-latency-bench.cjs --no-eval
+ * After compiling: npm run benchmark:terminal-latency
  * For A/B, keep the same compiled Main/preload and point ANTIFAN_BENCH_RENDERER_DIR at
  * each checkout's src/renderer (including its generated classic scripts and node_modules).
  * Clear ANTIFAN_INSTANCE_RECORD in the launcher's environment. Never boots the desktop
@@ -15,7 +15,6 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain } = require('electron');
 const transport = process.env.ANTIFAN_BENCH_TRANSPORT || 'pty';
@@ -26,17 +25,17 @@ const compiled = path.resolve(process.env.ANTIFAN_COMPILED_ROOT || path.join(__d
 const renderer = path.resolve(process.env.ANTIFAN_BENCH_RENDERER_DIR || path.join(compiled, 'src/renderer'));
 const samples = 30;
 const timeoutMs = 120_000;
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'af-terminal-latency-'));
+// Chromium holds profile files open through Electron's exit event on Windows.
+// The launcher's test-file-roots preload removes this lane after Electron exits.
+const lane = process.env.ANTIFAN_TEST_LANE_DIR;
+assert.ok(lane, 'Use npm run benchmark:terminal-latency for an isolated test lane');
+const root = fs.mkdtempSync(path.join(lane, 'af-terminal-latency-'));
 app.setPath('userData', root);
 app.setPath('sessionData', root);
 app.setAppLogsPath(root);
 process.env.ANTIFAN_DATA_ROOT = root;
 process.env.ANTIFAN_CONFIG_DIR = root;
 process.env.ANTIFAN_USER_DATA = root;
-process.once('exit', () => {
-  try { fs.rmSync(root, { recursive: true, maxRetries: 3 }); }
-  catch (error) { console.warn('Temporary benchmark profile cleanup:', error.code); }
-});
 
 const { TerminalManager, SessionRecord } = require(path.join(compiled, 'src/main/browser/terminal-manager.js'));
 const tm = TerminalManager.getInstance();
