@@ -77,6 +77,49 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), false);
   });
 
+  it('keeps the project list still while worker transcripts grow and a same-project switch races its echo', async () => {
+    const h = await loadManager();
+    const push = (selected: string, seq: number, name = 'Worker') => h.emitSession({
+      activeSessionId: selected,
+      sessions: [
+        { id: 'a1', name: 'One', active: selected === 'a1', state: 'running', ...project('pa', 'alpha') },
+        { id: 'a2', name: 'Two', active: selected === 'a2', state: 'running', ...project('pa', 'alpha') },
+        { id: 'b1', name, active: selected === 'b1', state: 'running', ...project('pb', 'beta'),
+          buffer: `line ${seq}`, bufferLength: seq * 100, snapshotThroughSeq: seq },
+      ],
+    });
+    push('a1', 1);
+    const before = h.read<number>('renderTabsCallCount');
+    push('a1', 2);
+    assert.equal(h.read('renderTabsCallCount'), before, 'transcript byte counts are not tab metadata');
+    h.queryWrap('a2')!.querySelector('.terminal-tab')!.click();
+    push('a1', 3);
+    push('a2', 4);
+    assert.equal(h.read('renderTabsCallCount'), before, 'a local switch and echo need no project redraw');
+    assert.ok(h.queryWrap('a2')!.classList.contains('active'));
+    assert.ok(!h.queryWrap('a1')!.classList.contains('active'));
+    assert.equal(h.mainPane.querySelector('.terminal-session-pane.active')?.getAttribute('data-session-id'), 'a2');
+
+    push('a2', 5, 'Renamed');
+    assert.equal(h.read('renderTabsCallCount'), before + 1, 'metadata must still invalidate the projection');
+    header(h, 'project:pb').dispatch('click');
+    assert.equal(h.queryWrap('b1')!.querySelector('.terminal-tab-title')?.textContent, 'Renamed');
+    header(h, 'project:pa').dispatch('click');
+    assert.equal(h.getActiveId(), 'a2', 'returning to the project restores the locally selected tab');
+  });
+
+  it('does not lose a pending project reassignment when clicking a still-visible tab', async () => {
+    const h = await loadManager();
+    const a = { id: 'a', name: 'A', state: 'running', ...project('pa', 'alpha') };
+    const b = { ...a, id: 'b', name: 'B' };
+    h.emitSession({ sessions: [a, b], activeSessionId: 'a' });
+    h.assign("setRenderTabsCoalescingMode('raf'); requestAnimationFrame = () => 1");
+    h.emitSession({ sessions: [a, { ...b, ...project('pb', 'beta') }], activeSessionId: 'a' });
+    h.queryWrap('b')!.querySelector('.terminal-tab')!.click();
+    assert.deepEqual(stripIds(h), ['b']);
+    assert.ok(header(h, 'project:pb').classList.contains('is-strip-selected'));
+  });
+
   it('switches to a project\'s terminal on a header click instead of opening its Web', async () => {
     const harness = await loadManager();
     seed(harness, [
